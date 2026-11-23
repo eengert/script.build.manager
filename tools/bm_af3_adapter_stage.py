@@ -12,7 +12,8 @@ from tools import bm_af3_cache as cache
 from tools import bm_profile_isolation as fs
 from tools import bm_test_app as host
 
-AREA = '.bm-af3-adapter-config-v1'
+# v1 holds the sealed journal and slot for the previous candidate; each candidate gets its own journal.
+AREA = '.bm-af3-adapter-config-v2'
 CONFIG = 'adapter_config.py'
 SLOT = 'configuration.slot'
 RECORD = 'transaction.json'
