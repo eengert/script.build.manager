@@ -527,6 +527,53 @@ class TestKodiRuntimeSkinSettingsBackend(unittest.TestCase):
             backend.set_setting("skin.foo", "mode", "string", "Standard")
         xbmc.executebuiltin.assert_called_once_with("Skin.SetString(mode,Standard)", True)
 
+    def test_bool_false_write_accepts_kodis_assigned_value_response(self):
+        # Native AF3 regression: Kodi answers SetSkinSettingValue with the
+        # value it assigned, so a successful write of False returns False.
+        backend, xbmc = self._backend([
+            {"jsonrpc": "2.0", "result": False, "id": 1},
+            {"jsonrpc": "2.0", "result": {"value": False}, "id": 1},
+        ])
+        xbmcvfs = self._vfs(
+            "<settings><setting id=\"feature\" type=\"bool\">false</setting></settings>"
+        )
+        with patch.dict(sys.modules, {"xbmc": xbmc, "xbmcvfs": xbmcvfs}):
+            backend.set_setting("skin.foo", "feature", "bool", False)
+        xbmc.executebuiltin.assert_called_once_with("Skin.Reset(feature)", True)
+
+    def test_bool_write_response_contradicting_request_is_failure(self):
+        for requested, answered in ((False, True), (True, False)):
+            with self.subTest(requested=requested):
+                backend, xbmc = self._backend([
+                    {"jsonrpc": "2.0", "result": answered, "id": 1},
+                ])
+                with patch.dict(sys.modules, {"xbmc": xbmc}):
+                    with self.assertRaises(SkinError):
+                        backend.set_setting("skin.foo", "feature", "bool", requested)
+                xbmc.executebuiltin.assert_not_called()
+
+    def test_bool_false_write_still_fails_when_readback_disagrees(self):
+        backend, xbmc = self._backend([
+            {"jsonrpc": "2.0", "result": False, "id": 1},
+            {"jsonrpc": "2.0", "result": {"value": True}, "id": 1},
+        ])
+        with patch.dict(sys.modules, {"xbmc": xbmc}):
+            with self.assertRaises(SkinError):
+                backend.set_setting("skin.foo", "feature", "bool", False)
+
+    def test_bool_false_write_still_fails_when_persistence_unverified(self):
+        backend, xbmc = self._backend([
+            {"jsonrpc": "2.0", "result": False, "id": 1},
+            {"jsonrpc": "2.0", "result": {"value": False}, "id": 1},
+        ])
+        xbmcvfs = self._vfs(
+            "<settings><setting id=\"feature\" type=\"bool\">true</setting></settings>"
+        )
+        backend._PERSISTENCE_TIMEOUT = 0.05
+        with patch.dict(sys.modules, {"xbmc": xbmc, "xbmcvfs": xbmcvfs}):
+            with self.assertRaises(SkinError):
+                backend.set_setting("skin.foo", "feature", "bool", False)
+
     def test_af3_setting_falls_back_to_kodi_lowercase_id(self):
         backend, xbmc = self._backend([
             {"jsonrpc": "2.0", "error": {"code": -32602}, "id": 1},

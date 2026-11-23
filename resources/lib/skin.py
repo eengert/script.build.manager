@@ -847,10 +847,14 @@ class KodiRuntimeSkinSettingsBackend:
                 )
             self._wait_for_persistence(addon_id, key, kind, value)
             return
+        # Kodi's SetSkinSettingValue returns the value it assigned, not an
+        # ACK: a bool write of False answers False, and that is a successful
+        # write.  A bool answer must equal the requested value; the typed
+        # read-back below remains the proof of the final state.
         successful = (
-            result is True
-            or result == "OK"
-            or (kind == "string" and result == value)
+            result == "OK"
+            or (kind == "bool" and result is value)
+            or (kind == "string" and (result is True or result == value))
         )
         if not successful:
             raise SkinError(
