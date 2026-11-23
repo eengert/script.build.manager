@@ -11,8 +11,8 @@ import zipfile
 from tests import test_bm_test_app as support
 from tools import bm_test_app as host
 
-CANDIDATE = host.PROJECT / ".qualification-evidence/af3-zip-binding-20261121/adapter-candidate.zip"
-CANDIDATE_SHA = "76ce64952561dd79df53f76c0efae28a28ad9074b1254e00852f99b0954acceb"
+CANDIDATE = host.PROJECT / ".qualification-evidence/af3-config-fix-package-13aa8f23b584/adapter-candidate.zip"
+CANDIDATE_SHA = "0a6eb99bb668570c7896d7ba67217bb6be5a61116608b4f7adaac0b383618ef5"
 RPC = {"host": "127.0.0.1", "port": 8080, "username": "kodi"}
 
 
@@ -49,7 +49,7 @@ class ExactZipBindingTests(unittest.TestCase):
     def test_exact_release_and_candidate_verify(self):
         self.assertTrue(self.source.verify(self.services)["installed_equals_manifest"])
         self.assertEqual(self.source.receipt()["adapter_tree_sha256"],
-                         "61772ae0f3838e258f0e1bc7fc8a4df90e5810e7e8770e0a78e271034bc12db6")
+                         "f577a9f371205a80662eb1ff5534c425dc7cdace43616fa9b7eb08325db8403c")
         binding = host._parse_adapter_config(self.config)["PLATFORM_SOURCE_BINDING"]
         parsed, _ = host._adapter._platform_sources(binding, self.product, self.driver)
         self.assertEqual(len(parsed["product"]), 88)
@@ -99,7 +99,7 @@ class ExactZipBindingTests(unittest.TestCase):
         original_product = {e["path"]: e for e in self.stage["build_manager"]["files"]}
         git = host.GitSource(host.PROJECT, self.services.git_exe, self.services.git_runner)
         identity = git.resolve_commit(self.stage["candidate"]["commit"])
-        for name in ("addon.xml", host._AF3_ZIP_EXCLUDED):
+        for name in ("addon.xml", host._AF3_ZIP_EXCLUDED, *host._AF3_ZIP_DELTAS):
             blob = original_product[name]["git_blob"]
             path = self.product / name
             path.parent.mkdir(parents=True, exist_ok=True)

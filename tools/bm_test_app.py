@@ -3858,9 +3858,22 @@ _AF3_HEALTH_JOURNAL_SHA = "576aeb430b5d86fcdacb1c6be837ecf2f1d57c9653b4f5e800814
 
 
 _AF3_ZIP_COMMIT = "dcdae7bcf69df9cac5e078c7fb086ded518cdc0d"
-_AF3_ZIP_PATH = PROJECT / ".qualification-evidence/private-beta-local-package-dcdae7bcf69d/script.build.manager-0.1.0.zip"
-_AF3_ZIP_SHA = "07a53b6d72025376436fc9a78be08a34ae63bc5d7d17f91e0ed7535497abc050"
-_AF3_ZIP_TREE = "4c004f2c672830a4879e4fb93b3a3c68072d2ef548057bcd725b8833437628c8"
+# Historical release (dcdae7b bytes), the build installed during the failed native run.
+_AF3_ZIP_HISTORICAL_SHA = "07a53b6d72025376436fc9a78be08a34ae63bc5d7d17f91e0ed7535497abc050"
+_AF3_ZIP_HISTORICAL_TREE = "4c004f2c672830a4879e4fb93b3a3c68072d2ef548057bcd725b8833437628c8"
+# Active release: the historical release plus exactly one product delta, skin.py
+# (commit 13aa8f2, bool skin-setting write acknowledgement). Built by the guarded
+# offline release workflow; evidence in af3-config-fix-package-13aa8f23b584.
+_AF3_ZIP_PATH = PROJECT / ".qualification-evidence/af3-config-fix-package-13aa8f23b584/script.build.manager-0.1.0.zip"
+_AF3_ZIP_SHA = "6774786b2e4ece2a738349558242d3e9fca257284e9a8742ddf2a97d99bd792e"
+_AF3_ZIP_TREE = "ae2cf5ecdc6b86309dc105ff5ff61e34fda2b4407ae978b4c49ffd784edab777"
+_AF3_ZIP_DELTAS = {
+    "resources/lib/skin.py": (
+        "0a4f21905169a37488292e653571fe84b022182475e58bccafbc5055b96ca601",
+        36759,
+        "c1a8b9f418e7dc77430cc176a5990855ec960cd9",
+    ),
+}
 _AF3_ZIP_STAGE = PROJECT / (
     ".qualification-evidence/a15-journal-present-stage-20261120T182140Z/"
     "stage-20261120T182335Z-dcdae7bcf69d/stage_manifest.json"
@@ -3920,6 +3933,13 @@ def _af3_zip_projection(release, stage):
                 # The transformed bytes are bound to the ZIP, not a Git blob.
                 entry.pop("git_blob")
                 entry.update(sha256=digest, size=len(data))
+            elif name in _AF3_ZIP_DELTAS:
+                # One explicitly pinned product delta, bound by bytes and Git blob.
+                pinned_sha, pinned_size, pinned_blob = _AF3_ZIP_DELTAS[name]
+                if (digest != pinned_sha or len(data) != pinned_size
+                        or git_object_id(b"blob", data, stage["candidate"]["object_format"]) != pinned_blob):
+                    raise ValueError("ZIP delta")
+                entry.update(sha256=digest, size=len(data), git_blob=pinned_blob)
             elif (digest != entry["sha256"] or len(data) != entry["size"]
                   or git_object_id(b"blob", data, stage["candidate"]["object_format"]) != entry["git_blob"]):
                 raise ValueError("ZIP source")

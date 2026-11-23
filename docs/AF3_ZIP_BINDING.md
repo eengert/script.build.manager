@@ -53,3 +53,17 @@ stopped-state recovery.
 Use the existing approved credential integration if the session calls for it.
 Never place a password in a command argument. Complete the authorized scenario
 through graceful quit and collision-safe cache restoration.
+
+## Active release after the skin-write correction (13aa8f2)
+
+The active sealed ZIP is the historical dcdae7b release plus exactly one product
+delta, `resources/lib/skin.py`, pinned in `_AF3_ZIP_DELTAS` by SHA-256, size and
+Git blob. The historical ZIP and tree pins are retained as
+`_AF3_ZIP_HISTORICAL_*`. The baseline stage manifest and its original adapter
+(`da73b03e...`) are unchanged. The regenerated adapter candidate differs from the
+previous candidate only in the generated `adapter_config.py` binding.
+
+Evidence: `.qualification-evidence/af3-config-fix-package-13aa8f23b584/`
+(stage manifest, guarded release rehearsal receipt, ZIP, adapter candidate and
+`SHA256SUMS`). The ZIP was built twice with identical bytes. Nothing has been
+staged, installed or launched; native health for this candidate is unverified.

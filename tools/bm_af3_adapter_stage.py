@@ -17,9 +17,9 @@ CONFIG = 'adapter_config.py'
 SLOT = 'configuration.slot'
 RECORD = 'transaction.json'
 ORIGINAL = 'c24e53e29173c822828533b06ea382c8dd96b001643651405cb4a166bead604b'
-CANDIDATE = 'cc5691368481e5fc178b0a78b694d26dadce51056828a0740829ce7391e43d43'
-ARCHIVE = '76ce64952561dd79df53f76c0efae28a28ad9074b1254e00852f99b0954acceb'
-CANDIDATE_TREE = '61772ae0f3838e258f0e1bc7fc8a4df90e5810e7e8770e0a78e271034bc12db6'
+CANDIDATE = 'fd23c49caa3578fe6c53f269d0579054d32ddfbffdb1506399657bcb656a785e'
+ARCHIVE = '0a6eb99bb668570c7896d7ba67217bb6be5a61116608b4f7adaac0b383618ef5'
+CANDIDATE_TREE = 'f577a9f371205a80662eb1ff5534c425dc7cdace43616fa9b7eb08325db8403c'
 
 
 def stable_metadata(row):
@@ -164,7 +164,7 @@ def run(action):
 
     stopped()
     cache.pinned(target.root / 'Contents/MacOS/Kodi', 159486800, cache.EXE_SHA)
-    raw = cache.pinned(cache.EVIDENCE / 'af3-zip-binding-20261121/adapter-candidate.zip', 2 << 20, ARCHIVE)
+    raw = cache.pinned(cache.EVIDENCE / 'af3-config-fix-package-13aa8f23b584/adapter-candidate.zip', 2 << 20, ARCHIVE)
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         candidate = archive.read(host.DRIVER_ID + '/' + CONFIG)
     return transact(target, action, candidate, original_sha=ORIGINAL, candidate_sha=CANDIDATE,
