@@ -7,23 +7,46 @@ lifecycle code are unchanged.
 
 ## 1. Offline transfer utility (`tools/bm_item8_transfer.py`)
 
-Uses the production `ArtifactStore`, `BuildLibrary.register` and
-`PrivateOverlayStore`. It never calls `select()`, never touches applied,
-publication or transaction state, and never prints a value. Before any write it
-refuses: symlinks/unexpected entries or a non-pinned artifact set in the source;
-an overlay no admitted policy accepts; a destination that is not the
-Test.app portable profile (or an explicit isolated root in tests), is not marked
-disposable, has a different `services.deviceuuid`, has a running Kodi, an active
-frozen/restart transaction, or any build/version/entry/overlay collision or
-differing artifact bytes. A mid-stage failure keeps the journal and every partial
-file (`StagingIncomplete`); nothing is auto-cleaned. `unstage` verifies the
-profile is exactly as staged, restores `registry.json` byte-for-byte and *moves*
-added files to an evidence directory. Demonstrated in isolated temporary
-directories only: `tests/test_item8_transfer.py` (15 tests).
+Corrected after the independent NOT PASS review of `cc66332`. It uses the production
+`BuildLibrary.register`; everything else touching the destination goes through
+directory descriptors opened without following links. It never calls `select()` at
+the destination, never touches applied, publication or transaction state, and never
+prints a value.
 
-The disposable marker `portable_data/.bm-disposable-profile.json` is written only
-by the swap procedure below. The accepted live profile has none, so the tool
-refuses it.
+* **Source is untrusted.** `inspect_source` snapshots every source file once and
+  requires the snapshot to equal, byte for byte, material regenerated from the pinned
+  public archive (envelope, registry, frozen graph, artifacts and their metadata,
+  overlay) for exactly one policy: sentinel-only, or the pending-review `mdblist.user`
+  variant when `admit_variant=True`. Self-reported provenance is only cross-checked.
+  Only the in-memory snapshot is published (no re-read of the source).
+* **Destination is authenticated and re-verified before every write:** exact path
+  (Test.app portable profile, or an explicit isolated root in tests), device/inode of
+  every directory, `services.deviceuuid`, a strictly validated disposable marker, an
+  idle Kodi, and no frozen/restart transaction. The marker is written only by
+  `write_disposable_marker` after the swap; it binds the portable directory's
+  identity and requires the untouched `portable_data.af3-preserved` sibling, owner
+  and mode 0600. Process state must be *conclusively* "not running"; an error or
+  ambiguity refuses.
+* **Artifacts are exact ZIP+metadata pairs.** A lone ZIP, a lone metadata file or any
+  difference refuses before writing. Identical pre-existing pairs are marked
+  `identical`, never owned, never removed.
+* **Durable operation record.** An append-only, hash-chained, size-bounded journal
+  records the authenticated destination identity, the intended writes with per-file
+  ownership, a validated registry backup, then `begin`/`done` per write.
+  `complete` is written only after final verification. A `begin` without `done`
+  remains visible as an interrupted write; nothing is guessed or cleaned up.
+* **Unstage** requires a `complete` journal and re-authenticates the destination
+  (identity must equal the journalled one). Paths are rebuilt from fixed rules and
+  journal content is never path authority (absolute/traversal paths are refused).
+  Files are *moved* to a new evidence directory; interrupted unstage is tracked
+  (`unstage-intent` / `unstage-begin` / `unstage-done`) and resumes deterministically,
+  refusing when evidence and destination disagree. The registry backup is validated
+  before anything moves.
+
+Limitation: a hostile same-user process swapping a verified directory between a check
+and the next call is detected at the next write and at completion, not prevented.
+Demonstrated only in isolated temporary directories: `tests/test_item8_transfer.py`
+(31 tests, including an adversarial regression for each reviewed blocker).
 
 ## 2. Fake-value decision (proposed variant, `tools/bm_item8_fixture_variant.py`)
 
