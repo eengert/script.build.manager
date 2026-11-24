@@ -198,19 +198,40 @@ class _Journal:
         finally:
             os.close(parent)
         self.records = []
+        self.dirty = False                 # a failed append may have left a partial line
+        parent_sync = _open_dir(self.path.parent)
+        try:
+            os.fsync(parent_sync)          # journal directory entry durable in its verified parent
+        except OSError:
+            _refuse('JOURNAL_PATH_INVALID')
+        finally:
+            os.close(parent_sync)
 
     def append(self, **fields):
         if len(self.records) >= MAX_RECORDS:
             _refuse('JOURNAL_FULL')
         rec = dict(fields, seq=len(self.records))
+        line = (json.dumps(rec, sort_keys=True) + '\n').encode()
+        if self.dirty:
+            line = b'\n' + line           # keep partial evidence; never splice onto it
+        self.dirty = True
         fd = os.open('journal.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600,
                      dir_fd=self.fd)
         try:
-            os.write(fd, (json.dumps(rec, sort_keys=True) + '\n').encode())
+            view = memoryview(line)
+            while view:
+                try:
+                    n = os.write(fd, view)
+                except InterruptedError:
+                    continue
+                if n <= 0:
+                    raise OSError('journal write made no progress')
+                view = view[n:]
             os.fsync(fd)
         finally:
             os.close(fd)
         os.fsync(self.fd)
+        self.dirty = False                 # durable only after every byte is written and synced
         self.records.append(rec)
 
     def find(self, kind):
@@ -609,9 +630,9 @@ def stage(source, userdata, journal, *, expected_device_uuid, admit_variant=Fals
             _write_file(dest, journal, rel, data)
         _register(dest, journal, info, plan, _sha(pre_registry))
         _final_check(dest, info, plan, pre_registry, pre_protected)
+        journal.append(kind='complete')                       # durable BEFORE the marker is removed
         os.unlink(INCOMPLETE_MARKER, dir_fd=dest.fds['addon'])
         os.fsync(dest.fds['addon'])
-        journal.append(kind='complete')
         return {'entry_id': info['entry_id'], 'policy': info['policy'],
                 'created_files': sum(1 for r in journal.find('done'))}
     except TransferRefused as exc:

@@ -449,6 +449,108 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.records()[-1]['kind'], 'failed')
         self.assertTrue(any(r['kind'] == 'intent' and 'identity' in r and 'plan' in r for r in self.records()))
 
+    # ---- completion durability ---------------------------------------------------------
+    MARKER = property(lambda self: self.user / AD / t.INCOMPLETE_MARKER)
+
+    def _assert_fail_closed(self):
+        self.assertTrue(self.MARKER.is_file())
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_INCOMPLETE_STAGE'):
+            self.stage(name='j-next')
+
+    def test_interrupt_before_marker_creation_mutates_nothing(self):
+        before = self.tree()
+        real = t._create_at
+
+        def stop(dirfd, name, data, mode=0o600):
+            if name == t.INCOMPLETE_MARKER:
+                raise KeyboardInterrupt
+            return real(dirfd, name, data, mode)
+
+        with patch.object(t, '_create_at', stop):
+            with self.assertRaises(KeyboardInterrupt):
+                self.stage()
+        self.assertEqual(self.tree(), before)
+
+    def test_interrupt_after_marker_creation_retains_marker_and_refuses_next_stage(self):
+        with patch.object(t, '_write_file', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.stage()
+        self._assert_fail_closed()
+
+    def test_interrupt_before_durable_completion_retains_marker_and_refuses_next_stage(self):
+        real = t._Journal.append
+
+        def stop(jself, **f):
+            if f.get('kind') == 'complete':
+                raise KeyboardInterrupt
+            return real(jself, **f)
+
+        with patch.object(t._Journal, 'append', stop):
+            with self.assertRaises(KeyboardInterrupt):
+                self.stage()
+        self.assertNotIn('complete', [r['kind'] for r in self.records()])
+        self._assert_fail_closed()
+
+    def test_interrupt_after_durable_completion_before_marker_removal_keeps_marker(self):
+        real = os.unlink
+
+        def stop(path, *a, **k):
+            if path == t.INCOMPLETE_MARKER:
+                raise KeyboardInterrupt
+            return real(path, *a, **k)
+
+        with patch.object(t.os, 'unlink', stop):
+            with self.assertRaises(KeyboardInterrupt):
+                self.stage()
+        self.assertEqual(self.records()[-1]['kind'], 'complete')
+        self._assert_fail_closed()
+
+    def test_success_leaves_valid_durable_completion_and_no_marker(self):
+        self.stage()
+        self.assertFalse(self.MARKER.exists())
+        text = (self.tmp / 'j' / 'journal.jsonl').read_text()
+        self.assertTrue(text.endswith('\n'))
+        self.assertEqual(json.loads(text.splitlines()[-1])['kind'], 'complete')
+
+    def _complete_write(self, behaviour):
+        real = os.write
+
+        def w(fd, data):
+            if bytes(data).startswith(b'{"kind": "complete"'):
+                return behaviour(fd, data, real)
+            return real(fd, data)
+        return patch.object(t.os, 'write', w)
+
+    def test_short_writes_are_completed_before_completion_is_reported(self):
+        with self._complete_write(lambda fd, d, real: real(fd, bytes(d)[:7])):
+            self.stage()
+        self.assertEqual(self.records()[-1]['kind'], 'complete')   # every line parses
+        self.assertFalse(self.MARKER.exists())
+
+    def _failed_completion(self, behaviour):
+        with self._complete_write(behaviour):
+            with self.assertRaises(t.StagingIncomplete):
+                self.stage()
+        self.assertTrue(self.MARKER.is_file())
+        self.assertNotIn('"kind": "complete"', (self.tmp / 'j' / 'journal.jsonl').read_text())
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_INCOMPLETE_STAGE'):
+            self.stage(name='j-next')
+
+    def test_zero_length_completion_write_fails_closed(self):
+        self._failed_completion(lambda fd, d, real: 0)
+
+    def test_failed_completion_write_fails_closed(self):
+        def fail(fd, d, real):
+            raise OSError('io')
+        self._failed_completion(fail)
+
+    def test_partial_completion_write_is_preserved_not_repaired(self):
+        def partial_then_fail(fd, d, real):
+            real(fd, bytes(d)[:9])
+            raise OSError('io')
+        self._failed_completion(partial_then_fail)
+        self.assertIn('{"kind": \n{"error"', (self.tmp / 'j' / 'journal.jsonl').read_text())
+
 
 if __name__ == '__main__':
     unittest.main()
