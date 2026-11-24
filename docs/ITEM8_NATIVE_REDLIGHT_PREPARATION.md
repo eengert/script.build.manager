@@ -32,9 +32,13 @@ transaction state, and never prints a value.
 * **Journal.** An append-only, bounded journal outside the destination records the
   destination identity, the intended write set and BEGIN/DONE per write; `complete`
   only after final verification. A BEGIN without DONE is evidence of an uncertain
-  partial write. A fail-closed marker `.bm-transfer-incomplete` is placed in the
-  destination before the first write and removed only on success, so a failed or
-  interrupted stage blocks any further staging into that profile.
+  partial write. A permanent, single-use attempt marker `.bm-transfer-attempted` is created
+  durably in the destination before the first write and is never removed by the tool.
+  It means "attempted", not "incomplete": any later stage into that profile (any fixture,
+  after success, failure or interruption) is refused with `DEST_STAGE_ALREADY_ATTEMPTED`,
+  including for a malformed or symlinked marker entry. Only the journal's `complete`
+  record establishes success; the marker alone proves nothing. One staging attempt per
+  fresh disposable profile.
 
 **Recovery is whole-profile restoration only.** No file-level rollback or unstage is
 supported. An interrupted or uncertain disposable profile is preserved as evidence;

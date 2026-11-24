@@ -61,7 +61,7 @@ _AD = 'addon_data/' + ADDON
 PROTECTED = ('selection.json', 'applied.json', 'applied-publication.json')
 LIB_STATE = ('registry.json',) + PROTECTED
 MAX_RECORDS = 256
-INCOMPLETE_MARKER = '.bm-transfer-incomplete'
+ATTEMPT_MARKER = '.bm-transfer-attempted'   # permanent, single-use: one staging attempt per profile
 _REL_RES = (
     re.compile(r'^' + re.escape(_AD) + r'/frozen-artifacts/artifacts/[0-9a-f]{64}\.(zip|json)$'),
     re.compile(r'^' + re.escape(_AD) + r'/build-library/builds/[0-9a-f]{64}\.json$'),
@@ -604,8 +604,8 @@ def stage(source, userdata, journal, *, expected_device_uuid, admit_variant=Fals
         dest.close()
         raise
     try:
-        if _exists_at(dest.fds['addon'], INCOMPLETE_MARKER):
-            _refuse('DEST_INCOMPLETE_STAGE')                   # a previous stage never finished
+        if _exists_at(dest.fds['addon'], ATTEMPT_MARKER):
+            _refuse('DEST_STAGE_ALREADY_ATTEMPTED')         # one attempt per fresh profile, success or not
         plan = _classify(dest, info)
         pre_registry = dest.read(_AD + '/build-library/registry.json')
         pre_protected = {n: (_sha(d) if (d := _lib_file(dest, n)) is not None else None) for n in PROTECTED}
@@ -620,9 +620,9 @@ def stage(source, userdata, journal, *, expected_device_uuid, admit_variant=Fals
                        build_version=info['build_version'], overlay_id=info['overlay_id'], plan=plan,
                        files={rel: _sha(data) for rel, data in _planned_files(info)},
                        pre_registry_sha=_sha(pre_registry), pre_protected=pre_protected)
-        # Fail-closed marker: present until final verification passes. It is the only
-        # thing the tool ever removes from the destination, and only on success.
-        _create_at(dest.fds['addon'], INCOMPLETE_MARKER,
+        # Permanent attempt marker, durable before the first mutation. Never removed by the
+        # tool; success is established only by the journal's complete record.
+        _create_at(dest.fds['addon'], ATTEMPT_MARKER,
                    (json.dumps({'journal': str(journal.path)}) + '\n').encode())
         for rel, data in _planned_files(info):
             if plan.get(rel) != 'absent' or rel.endswith('/builds/%s.json' % info['entry_id']):
@@ -630,9 +630,7 @@ def stage(source, userdata, journal, *, expected_device_uuid, admit_variant=Fals
             _write_file(dest, journal, rel, data)
         _register(dest, journal, info, plan, _sha(pre_registry))
         _final_check(dest, info, plan, pre_registry, pre_protected)
-        journal.append(kind='complete')                       # durable BEFORE the marker is removed
-        os.unlink(INCOMPLETE_MARKER, dir_fd=dest.fds['addon'])
-        os.fsync(dest.fds['addon'])
+        journal.append(kind='complete')                       # evidence of success; the marker is never removed
         return {'entry_id': info['entry_id'], 'policy': info['policy'],
                 'created_files': sum(1 for r in journal.find('done'))}
     except TransferRefused as exc:

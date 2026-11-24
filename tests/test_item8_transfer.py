@@ -94,21 +94,13 @@ class TransferTests(unittest.TestCase):
         for name, data in (('selection.json', SELECTION), ('applied.json', APPLIED),
                            ('applied-publication.json', PUBLICATION)):
             self.assertEqual((self.lib / name).read_bytes(), data)
-        self.assertFalse((self.user / AD / t.INCOMPLETE_MARKER).exists())   # removed only on success
+        self.assertTrue((self.user / AD / t.ATTEMPT_MARKER).is_file())   # permanent attempt marker
         self.assertTrue(self.records()[-1]['kind'] == 'complete')
 
     def test_journal_and_results_carry_no_private_value(self):
         self.stage(self.var_src, admit_variant=True)
         blob = ''.join(p.read_text() for p in (self.tmp / 'j').rglob('*') if p.is_file())
         self.assertNotIn(variant.VARIANT_VALUE, blob)
-
-    def test_variant_and_base_coexist_and_share_pinned_artifacts(self):
-        self.stage(name='j1')
-        self.stage(self.var_src, name='j2', admit_variant=True)
-        ids = sorted(e.build_id for e in BuildLibrary(str(self.lib)).list_builds())
-        self.assertEqual(ids, sorted([base.BUILD, variant.BUILD]))
-        plan = self.records('j2')[0]['plan']
-        self.assertEqual(sum(1 for v in plan.values() if v == 'identical'), 12)
 
     def test_variant_is_refused_unless_explicitly_admitted_and_base_policy_is_unchanged(self):
         before = self.tree()
@@ -181,7 +173,7 @@ class TransferTests(unittest.TestCase):
     def test_second_stage_of_same_fixture_is_refused_without_changes(self):
         self.stage()
         before = self.tree()
-        with self.assertRaisesRegex(t.TransferRefused, 'COLLISION'):
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_STAGE_ALREADY_ATTEMPTED'):
             self.stage(name='j2')
         self.assertEqual(self.tree(), before)
 
@@ -347,7 +339,7 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(len(begins - dones), 1)                   # the interrupted write is visible
         self.assertEqual(kinds[-1], 'failed')
         self.assertNotIn('complete', kinds)
-        self.assertTrue((self.user / AD / t.INCOMPLETE_MARKER).is_file())   # fail-closed marker retained
+        self.assertTrue((self.user / AD / t.ATTEMPT_MARKER).is_file())   # fail-closed marker retained
         self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
 
     def test_interrupted_registration_leaves_open_begin_records_and_evidence(self):
@@ -368,7 +360,7 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(any(r.endswith('registry.json') for r in dones))
         art = self.user / AD / 'frozen-artifacts' / 'artifacts'
         self.assertEqual(len(list(art.glob('*.zip'))), 6)               # retained, not cleaned up
-        self.assertTrue((self.user / AD / t.INCOMPLETE_MARKER).is_file())
+        self.assertTrue((self.user / AD / t.ATTEMPT_MARKER).is_file())
         self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
 
     # ---- write-time confinement ------------------------------------------------------------------
@@ -442,7 +434,7 @@ class TransferTests(unittest.TestCase):
             with self.assertRaises(t.StagingIncomplete):
                 self.stage()
         before = self.tree()
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_INCOMPLETE_STAGE'):
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_STAGE_ALREADY_ATTEMPTED'):
             self.stage(name='j2')
         self.assertEqual(self.tree(), before)                         # nothing repaired, nothing deleted
         self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
@@ -450,11 +442,11 @@ class TransferTests(unittest.TestCase):
         self.assertTrue(any(r['kind'] == 'intent' and 'identity' in r and 'plan' in r for r in self.records()))
 
     # ---- completion durability ---------------------------------------------------------
-    MARKER = property(lambda self: self.user / AD / t.INCOMPLETE_MARKER)
+    MARKER = property(lambda self: self.user / AD / t.ATTEMPT_MARKER)
 
     def _assert_fail_closed(self):
         self.assertTrue(self.MARKER.is_file())
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_INCOMPLETE_STAGE'):
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_STAGE_ALREADY_ATTEMPTED'):
             self.stage(name='j-next')
 
     def test_interrupt_before_marker_creation_mutates_nothing(self):
@@ -462,7 +454,7 @@ class TransferTests(unittest.TestCase):
         real = t._create_at
 
         def stop(dirfd, name, data, mode=0o600):
-            if name == t.INCOMPLETE_MARKER:
+            if name == t.ATTEMPT_MARKER:
                 raise KeyboardInterrupt
             return real(dirfd, name, data, mode)
 
@@ -491,26 +483,72 @@ class TransferTests(unittest.TestCase):
         self.assertNotIn('complete', [r['kind'] for r in self.records()])
         self._assert_fail_closed()
 
-    def test_interrupt_after_durable_completion_before_marker_removal_keeps_marker(self):
-        real = os.unlink
-
-        def stop(path, *a, **k):
-            if path == t.INCOMPLETE_MARKER:
-                raise KeyboardInterrupt
-            return real(path, *a, **k)
-
-        with patch.object(t.os, 'unlink', stop):
-            with self.assertRaises(KeyboardInterrupt):
-                self.stage()
-        self.assertEqual(self.records()[-1]['kind'], 'complete')
-        self._assert_fail_closed()
-
-    def test_success_leaves_valid_durable_completion_and_no_marker(self):
+    def test_success_retains_marker_and_valid_completion_evidence(self):
         self.stage()
-        self.assertFalse(self.MARKER.exists())
+        self.assertTrue(self.MARKER.is_file())                    # permanent attempt marker
         text = (self.tmp / 'j' / 'journal.jsonl').read_text()
         self.assertTrue(text.endswith('\n'))
         self.assertEqual(json.loads(text.splitlines()[-1])['kind'], 'complete')
+
+    def test_second_attempt_with_different_fixture_refuses_after_success_without_mutation(self):
+        self.stage()
+        before = self.tree()
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_STAGE_ALREADY_ATTEMPTED'):
+            self.stage(src=self.var_src, name='j2', admit_variant=True)
+        self.assertEqual(self.tree(), before)
+
+    def test_marker_is_never_removed_by_stage(self):
+        real = os.unlink
+
+        def guard(path, *a, **k):
+            self.assertNotEqual(path, t.ATTEMPT_MARKER)
+            return real(path, *a, **k)
+        with patch.object(t.os, 'unlink', guard):
+            self.stage()
+        self.assertTrue(self.MARKER.is_file())
+
+    def test_fsync_failure_or_interrupt_at_each_completion_boundary_cannot_reopen_admission(self):
+        real = os.fsync
+        counter = []
+
+        def counting(fd):
+            counter.append(1)
+            return real(fd)
+        with patch.object(t.os, 'fsync', counting):
+            self.stage()
+        total = len(counter)                                  # every sync of a full successful run
+        for exc_type in (OSError, KeyboardInterrupt):
+            for n in range(total - 9, total + 1):            # the completion boundaries
+                self.setUp()
+                calls = []
+
+                def f(fd, _calls=calls, _n=n, _exc=exc_type):
+                    _calls.append(1)
+                    if len(_calls) == _n:
+                        raise _exc('injected')
+                    return real(fd)
+                with self.subTest(exc=exc_type.__name__, fail_at=n):
+                    with patch.object(t.os, 'fsync', f):
+                        try:
+                            self.stage()
+                        except (OSError, KeyboardInterrupt, t.StagingIncomplete):
+                            pass
+                    self.assertTrue(self.MARKER.exists())
+                    before = self.tree()
+                    with self.assertRaisesRegex(t.TransferRefused, 'DEST_STAGE_ALREADY_ATTEMPTED'):
+                        self.stage(src=self.var_src, name='jx', admit_variant=True)
+                    self.assertEqual(self.tree(), before)
+
+    def test_unexpected_marker_entries_fail_closed(self):
+        for make in (lambda m: m.write_bytes(b''), lambda m: m.write_text('garbage'),
+                     lambda m: m.symlink_to('/nonexistent'), lambda m: m.mkdir()):
+            self.setUp()
+            self.MARKER.parent.mkdir(parents=True, exist_ok=True)
+            make(self.MARKER)
+            before = self.tree()
+            with self.assertRaisesRegex(t.TransferRefused, 'DEST_STAGE_ALREADY_ATTEMPTED'):
+                self.stage()
+            self.assertEqual(self.tree(), before)
 
     def _complete_write(self, behaviour):
         real = os.write
@@ -525,7 +563,7 @@ class TransferTests(unittest.TestCase):
         with self._complete_write(lambda fd, d, real: real(fd, bytes(d)[:7])):
             self.stage()
         self.assertEqual(self.records()[-1]['kind'], 'complete')   # every line parses
-        self.assertFalse(self.MARKER.exists())
+        self.assertTrue(self.MARKER.exists())
 
     def _failed_completion(self, behaviour):
         with self._complete_write(behaviour):
@@ -533,7 +571,7 @@ class TransferTests(unittest.TestCase):
                 self.stage()
         self.assertTrue(self.MARKER.is_file())
         self.assertNotIn('"kind": "complete"', (self.tmp / 'j' / 'journal.jsonl').read_text())
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_INCOMPLETE_STAGE'):
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_STAGE_ALREADY_ATTEMPTED'):
             self.stage(name='j-next')
 
     def test_zero_length_completion_write_fails_closed(self):
