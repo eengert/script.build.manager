@@ -7,59 +7,45 @@ lifecycle code are unchanged.
 
 ## 1. Offline transfer utility (`tools/bm_item8_transfer.py`)
 
-Corrected after the independent NOT PASS review of `cc66332`. It uses the production
-`BuildLibrary.register`; everything else touching the destination goes through
-directory descriptors opened without following links. It never calls `select()` at
-the destination, never touches applied, publication or transaction state, and never
-prints a value.
+Qualification tooling for a *disposable* profile only. It stages one reviewed fixture
+and nothing else; it never selects a build, never touches applied, publication or
+transaction state, and never prints a value.
 
-* **Source is untrusted.** `inspect_source` snapshots every source file once and
-  requires the snapshot to equal, byte for byte, material regenerated from the pinned
-  public archive (envelope, registry, frozen graph, artifacts and their metadata,
-  overlay) for exactly one policy: sentinel-only, or the pending-review `mdblist.user`
-  variant when `admit_variant=True`. Self-reported provenance is only cross-checked.
-  Only the in-memory snapshot is published (no re-read of the source).
-* **Destination is authenticated and re-verified before every write:** exact path
-  (Test.app portable profile, or an explicit isolated root in tests), device/inode of
-  every directory, `services.deviceuuid`, a strictly validated disposable marker, an
-  idle Kodi, and no frozen/restart transaction. The marker is written only by
-  `write_disposable_marker` after the swap; it binds the portable directory's
-  identity and requires the untouched `portable_data.af3-preserved` sibling, owner
-  and mode 0600. Process state must be *conclusively* "not running"; an error or
-  ambiguity refuses.
-* **Artifacts are exact ZIP+metadata pairs.** A lone ZIP, a lone metadata file or any
-  difference refuses before writing. Identical pre-existing pairs are marked
-  `identical`, never owned, never removed.
-* **Durable operation record.** An append-only, hash-chained, size-bounded journal
-  records the authenticated destination identity, the intended writes with per-file
-  ownership, a validated registry backup, then `begin`/`done` per write.
-  `complete` is written only after final verification. A `begin` without `done`
-  remains visible as an interrupted write; nothing is guessed or cleaned up.
-* **Publication is descriptor-anchored.** The entry and registry bytes are the ones
-  production `BuildLibrary.register` produced in an isolated scratch library during
-  admission; they are published only through the pinned library descriptor (production
-  `_atomic` writer, under the library lock, registry re-checked immediately before
-  replacement). A pathname substituted after authentication never receives a write.
-  The evidence directory is likewise created through a verified parent descriptor.
-* **Unstage** requires a `complete` journal and re-authenticates the destination
-  (identity must equal the journalled one). Paths are rebuilt from fixed rules and
-  journal content is never path authority (absolute/traversal paths are refused).
-  Authority is re-derived, not read from the journal: the fixture is regenerated from
-  the pinned archive, ownership is limited to claimed-absent files whose current bytes
-  equal the canonical fixture bytes, and the registry must equal its exact post-stage
-  content before it is replaced. Files are *moved* to a new evidence directory;
-  interrupted unstage is tracked (`unstage-intent` / `unstage-begin` / `unstage-done`)
-  and a resume first re-verifies every recorded `unstage-done` (evidence bytes and file
-  identity, destination absence, registry phase, evidence-directory identity) before
-  any new mutation. `unstage-complete` follows a full final verification.
-  *Simpler alternative for Supervisor decision:* drop `unstage` and restore by renaming
-  the preserved original back (section 5). It would remove this recovery machinery but
-  changes the current contract, so it was not applied.
+* **Source is untrusted.** The source is snapshotted once and must equal, byte for
+  byte, material regenerated from the pinned public archive for exactly one policy
+  (sentinel-only, or the pending-review `mdblist.user` variant with `admit_variant`).
+  Only the snapshot is published.
+* **Destination is authenticated and re-verified before every write:** exact path,
+  device/inode of every directory, `services.deviceuuid`, a strictly validated
+  disposable marker (`write_disposable_marker`, which binds the portable directory
+  identity and requires the untouched `portable_data.af3-preserved` sibling), an idle
+  Kodi (a conclusive "not running" only) and no frozen/restart transaction. The
+  accepted live profile carries no marker, so it is refused.
+* **Writes are descriptor-anchored.** All destination I/O uses no-follow directory
+  descriptors. The entry and registry bytes are those production
+  `BuildLibrary.register` produced in an isolated scratch library during admission and
+  are published only through the pinned library descriptor (production `_atomic`
+  writer, under the library lock, registry re-checked immediately before replacement).
+  A pathname substituted after authentication never receives a write.
+* **Artifacts are exact ZIP+metadata pairs;** collisions and any lone/different file
+  refuse before writing; identical pre-existing pairs are never rewritten.
+* **Journal.** An append-only, bounded journal outside the destination records the
+  destination identity, the intended write set and BEGIN/DONE per write; `complete`
+  only after final verification. A BEGIN without DONE is evidence of an uncertain
+  partial write. A fail-closed marker `.bm-transfer-incomplete` is placed in the
+  destination before the first write and removed only on success, so a failed or
+  interrupted stage blocks any further staging into that profile.
+
+**Recovery is whole-profile restoration only.** No file-level rollback or unstage is
+supported. An interrupted or uncertain disposable profile is preserved as evidence;
+the original AF3 profile is restored by the swap procedure in section 5, with
+independent identity and full-inventory verification of the restored original. This
+document authorizes no live profile operation.
 
 Limitation: a hostile same-user process swapping a verified directory between a check
 and the next call is detected at the next write and at completion, not prevented.
 Demonstrated only in isolated temporary directories: `tests/test_item8_transfer.py`
-(38 tests, including an adversarial regression for each reviewed blocker).
+(24 tests).
 
 ## 2. Fake-value decision (proposed variant, `tools/bm_item8_fixture_variant.py`)
 
@@ -140,15 +126,17 @@ Let `P=/Applications/Kodi Build Manager Test.app/Contents/Resources/Kodi/portabl
 2. Backup: `ditto "$P" "$BACKUP/portable_data"` (outside the app), then compute a
    full-tree SHA-256 inventory of `$P` and of the backup (regular files, modes,
    symlink targets); they must be identical. Record `services.deviceuuid`.
-3. Swap: `mv "$P" "$P.af3-preserved"` then `ditto "$P.af3-preserved" "$P"`; write
-   `$P/.bm-disposable-profile.json`; apply the interface edits of section 3 to the
+3. Swap: `mv "$P" "$P.af3-preserved"` then `ditto "$P.af3-preserved" "$P"`; call
+   `tools.bm_item8_transfer.write_disposable_marker(P, expected_device_uuid=...)`; apply the interface edits of section 3 to the
    clone only. The preserved original is never launched.
 4. Stage: `tools.bm_item8_transfer.stage(...)` into the clone with `expected_device_uuid`
    and a new journal directory outside the profile.
 5. Restoration after the run (even if uncertain): quit Kodi, verify no process, then
    `mv "$P" "$EVIDENCE/portable_data.redlight-run"` and `mv "$P.af3-preserved" "$P"`;
-   recompute the inventory of `$P` and require equality with the pre-run inventory.
-   Nothing is deleted.
+   recompute the inventory of `$P` and require equality with the pre-run inventory
+   *and* with the independent backup from step 2, and re-check `services.deviceuuid`.
+   Nothing is deleted. This swap is the only recovery mechanism; there is no file-level
+   rollback.
 6. Uncertain transaction: leave the clone, journal and logs in the evidence directory
    untouched; do not clear it; still restore the original by rename.
 

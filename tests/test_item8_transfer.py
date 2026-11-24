@@ -72,10 +72,6 @@ class TransferTests(unittest.TestCase):
         kw = dict(self.kw, **extra)
         return t.stage(src or self.base_src, self.user, self.tmp / name, **kw)
 
-    def unstage(self, name='j', ev='evidence', **extra):
-        kw = dict(self.kw, **extra)
-        return t.unstage(self.tmp / name, self.user, self.tmp / ev, **kw)
-
     def tree(self):
         return {str(p.relative_to(self.portable)): sha(p.read_bytes())
                 for p in sorted(self.portable.rglob('*')) if p.is_file() and not p.is_symlink()}
@@ -89,19 +85,6 @@ class TransferTests(unittest.TestCase):
     def records(self, name='j'):
         return [json.loads(l) for l in (self.tmp / name / 'journal.jsonl').read_text().splitlines()]
 
-    def rewrite_journal(self, name, mutate):
-        """Re-seal a journal with a valid hash chain after ``mutate(records)``."""
-        recs = self.records(name)
-        mutate(recs)
-        prev, out = '0' * 64, []
-        for i, r in enumerate(recs):
-            body = {k: v for k, v in r.items() if k not in ('hash', 'seq', 'prev')}
-            body.update(seq=i, prev=prev)
-            r = dict(body, hash=sha(t._canonical_json(body).encode()))
-            prev = r['hash']
-            out.append(json.dumps(r, sort_keys=True))
-        (self.tmp / name / 'journal.jsonl').write_text('\n'.join(out) + '\n')
-
     # ---- preserved behaviour ------------------------------------------------------------
     def test_stage_registers_entry_overlay_and_artifacts_and_preserves_protected_state(self):
         result = self.stage()
@@ -111,7 +94,7 @@ class TransferTests(unittest.TestCase):
         for name, data in (('selection.json', SELECTION), ('applied.json', APPLIED),
                            ('applied-publication.json', PUBLICATION)):
             self.assertEqual((self.lib / name).read_bytes(), data)
-        self.assertEqual(t.verify_staged(self.tmp / 'j', self.user, **self.kw), [])
+        self.assertFalse((self.user / AD / t.INCOMPLETE_MARKER).exists())   # removed only on success
         self.assertTrue(self.records()[-1]['kind'] == 'complete')
 
     def test_journal_and_results_carry_no_private_value(self):
@@ -209,25 +192,6 @@ class TransferTests(unittest.TestCase):
         with self.assertRaisesRegex(t.TransferRefused, 'OVERLAY_EXISTS'):
             self.stage()
         self.assertEqual((d / (base.OVERLAY + '.json')).read_text(), '{"keep":"me"}')
-
-    def test_unstage_restores_registry_exactly_and_moves_added_files_to_evidence(self):
-        self.stage()
-        self.unstage()
-        self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
-        self.assertEqual(len(BuildLibrary(str(self.lib)).list_builds()), 0)
-        self.assertFalse((PrivateOverlayStore(self.user).directory / (base.OVERLAY + '.json')).exists())
-        self.assertEqual(len(list((self.tmp / 'evidence').iterdir())), 15)  # 12 artifact + entry + overlay + lock
-        for name, data in (('selection.json', SELECTION), ('applied.json', APPLIED)):
-            self.assertEqual((self.lib / name).read_bytes(), data)
-        self.assertEqual(self.records()[-1]['kind'], 'unstage-complete')
-
-    def test_unstage_refuses_when_profile_changed_after_staging(self):
-        self.stage()
-        (self.lib / 'selection.json').write_bytes(b'{"changed":true}')
-        with self.assertRaisesRegex(t.TransferRefused, 'UNSTAGE_STATE_NOT_AS_STAGED'):
-            self.unstage()
-        self.assertFalse((self.tmp / 'evidence').exists())
-        self.assertEqual(len(BuildLibrary(str(self.lib)).list_builds()), 1)
 
     # ---- blocker 1: destination escape and authentication --------------------------------
     def test_symlinked_artifact_ancestor_cannot_redirect_staging_into_a_sibling(self):
@@ -339,7 +303,7 @@ class TransferTests(unittest.TestCase):
         published = (self.user / AD / 'frozen-artifacts' / 'artifacts' / (digest + '.zip')).read_bytes()
         self.assertEqual(sha(published), digest)
 
-    # ---- blocker 3: artifact pairs, ownership, unsafe unstage ---------------------------------
+    # ---- artifact pairs ---------------------------------------------------------------------
     def _artifact_dir(self):
         d = self.user / AD / 'frozen-artifacts' / 'artifacts'
         d.mkdir(parents=True, exist_ok=True)
@@ -353,7 +317,7 @@ class TransferTests(unittest.TestCase):
             self.stage()
         self.assertFalse((art / (digest + '.json')).exists())
 
-    def test_metadata_without_zip_is_refused_and_never_removed_by_unstage(self):
+    def test_metadata_without_zip_is_refused_and_left_untouched(self):
         art, digest = self._artifact_dir(), base.PACKAGES['script.module.certifi'][1]
         meta = self.base_src / 'artifacts-store' / 'artifacts' / (digest + '.json')
         (art / (digest + '.json')).write_bytes(meta.read_bytes())
@@ -362,82 +326,7 @@ class TransferTests(unittest.TestCase):
         self.assertTrue((art / (digest + '.json')).exists())
         self.assertFalse((art / (digest + '.zip')).exists())
 
-    def test_preexisting_identical_pair_is_never_owned_or_removed(self):
-        self.stage(name='j1')                                   # first fixture owns all shared artifacts
-        self.stage(self.var_src, name='j2', admit_variant=True) # second shares them: ownership 'identical'
-        self.unstage('j2', 'ev2')
-        art = self.user / AD / 'frozen-artifacts' / 'artifacts'
-        self.assertEqual(len(list(art.glob('*.zip'))), 6)       # shared pairs survived the second unstage
-        self.assertEqual(len(list(art.glob('*.json'))), 6)
-
-    def test_unstage_refuses_unsafe_conditions_and_changes_nothing(self):
-        self.stage()
-        before = self.tree()
-        (self.portable / t.DISPOSABLE_MARKER).rename(self.tmp / 'marker.saved')
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_NOT_MARKED_DISPOSABLE'):
-            self.unstage()
-        (self.tmp / 'marker.saved').rename(self.portable / t.DISPOSABLE_MARKER)
-        tx = self.user / AD / 'restart_transaction.json'
-        tx.write_text('{}')
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_TRANSACTION_ACTIVE'):
-            self.unstage()
-        tx.unlink()
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_KODI_RUNNING'):
-            self.unstage(process_probe=lambda: True)
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_PROCESS_STATE_INCONCLUSIVE'):
-            self.unstage(process_probe=lambda: None)
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_IDENTITY_MISMATCH'):
-            self.unstage(expected_device_uuid='other')
-        self.assertFalse((self.tmp / 'evidence').exists())
-        self.assertEqual(self.tree(), before)
-
-    def test_unstage_refuses_when_destination_identity_changed_since_staging(self):
-        self.stage()
-        os.rename(self.user / AD / 'build-library', self.user / AD / 'build-library.moved')
-        shutil.copytree(self.user / AD / 'build-library.moved', self.user / AD / 'build-library')
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_IDENTITY_CHANGED'):
-            self.unstage()
-
-    def test_journal_content_is_never_path_authority(self):
-        self.stage()
-        victim = self.tmp / 'victim.txt'
-        victim.write_text('keep')
-
-        def inject(recs):
-            plan = recs[0]['plan']
-            plan[str(victim)] = plan.pop(next(iter(plan)))
-        self.rewrite_journal('j', inject)
-        before = self.tree()
-        with self.assertRaisesRegex(t.TransferRefused, 'JOURNAL_PATH_INVALID'):
-            self.unstage()
-        self.assertEqual(victim.read_text(), 'keep')
-        self.assertEqual(self.tree(), before)
-        # a broken hash chain is refused outright
-        text = (self.tmp / 'j' / 'journal.jsonl').read_text().replace('"complete"', '"completf"', 1)
-        (self.tmp / 'j' / 'journal.jsonl').write_text(text)
-        with self.assertRaisesRegex(t.TransferRefused, 'JOURNAL_INVALID'):
-            self.unstage()
-
-    def test_traversal_path_in_a_resealed_journal_is_refused(self):
-        self.stage()
-
-        def inject(recs):
-            plan = recs[0]['plan']
-            plan['addon_data/script.build.manager/../../../x.json'] = 'absent'
-        self.rewrite_journal('j', inject)
-        with self.assertRaisesRegex(t.TransferRefused, 'JOURNAL_PATH_INVALID'):
-            self.unstage()
-
-    def test_invalid_registry_backup_is_refused_before_any_file_is_moved(self):
-        self.stage()
-        (self.tmp / 'j' / 'pre' / 'registry.json').write_bytes(b'{"schema_version":1,"entries":{"x":{}}}')
-        before = self.tree()
-        with self.assertRaisesRegex(t.TransferRefused, 'REGISTRY_BACKUP_INVALID'):
-            self.unstage()
-        self.assertEqual(self.tree(), before)
-        self.assertFalse((self.tmp / 'evidence').exists())
-
-    # ---- blocker 4: durable, honest operation record -------------------------------------------
+    # ---- journal and fail-closed incomplete staging -----------------------------------------------
     def test_partial_stage_records_begin_without_done_and_is_never_marked_complete(self):
         real = t._create_at
         count = []
@@ -458,9 +347,7 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(len(begins - dones), 1)                   # the interrupted write is visible
         self.assertEqual(kinds[-1], 'failed')
         self.assertNotIn('complete', kinds)
-        self.assertEqual(t.verify_staged(self.tmp / 'j', self.user, **self.kw), ['STAGE_NOT_COMPLETE'])
-        with self.assertRaisesRegex(t.TransferRefused, 'UNSTAGE_NOT_APPLICABLE'):
-            self.unstage()
+        self.assertTrue((self.user / AD / t.INCOMPLETE_MARKER).is_file())   # fail-closed marker retained
         self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
 
     def test_interrupted_registration_leaves_open_begin_records_and_evidence(self):
@@ -481,21 +368,10 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(any(r.endswith('registry.json') for r in dones))
         art = self.user / AD / 'frozen-artifacts' / 'artifacts'
         self.assertEqual(len(list(art.glob('*.zip'))), 6)               # retained, not cleaned up
+        self.assertTrue((self.user / AD / t.INCOMPLETE_MARKER).is_file())
         self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
 
-    def test_interrupted_unstage_is_tracked_and_resumes_without_guessing(self):
-        self.stage()
-        self._interrupt_unstage(3)
-        kinds = [r['kind'] for r in self.records()]
-        self.assertIn('unstage-intent', kinds)
-        self.assertNotIn('unstage-complete', kinds)
-        self.unstage(ev='ignored')                                   # resume: same evidence directory
-        self.assertEqual(self.records()[-1]['kind'], 'unstage-complete')
-        self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
-        self.assertEqual(len(list((self.tmp / 'evidence').iterdir())), 15)
-        self.assertFalse((self.tmp / 'ignored').exists())
-
-    # ---- second correction: write-time confinement, exact registry state, resume verification ----
+    # ---- write-time confinement ------------------------------------------------------------------
     def _swap_library(self):
         """Replace the library directory with a different real directory holding a copy.
 
@@ -554,91 +430,24 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self._snap(repl), snapshot)
         self.assertEqual((repl / 'registry.json').read_bytes(), EMPTY_REGISTRY)
 
-    def test_evidence_directory_is_created_only_through_a_verified_parent(self):
-        self.stage()
-        outside = self.tmp / 'outside'
-        outside.mkdir()
-        os.symlink(outside, self.tmp / 'evlink')
-        with self.assertRaises(t.TransferRefused):
-            t.unstage(self.tmp / 'j', self.user, self.tmp / 'evlink' / 'ev', **self.kw)
-        self.assertEqual(list(outside.iterdir()), [])
-        self.assertFalse(any(r['kind'] == 'unstage-intent' for r in self.records()))
+    def test_incomplete_stage_fails_closed_and_is_never_repaired_or_completed_by_a_rerun(self):
+        real = t._create_at
 
-    def test_registry_metadata_modified_after_staging_blocks_unstage_and_is_preserved(self):
-        self.stage()
-        path = self.lib / 'registry.json'
-        raw = json.loads(path.read_text())
-        key = next(iter(raw['entries']))
-        raw['entries'][key]['display_name'] = 'operator edit'
-        edited = json.dumps(raw).encode()
-        path.write_bytes(edited)
+        def boom(dirfd, name, data, mode=0o600):
+            if name.endswith('.zip') and sha(data) == base.PACKAGES['script.module.idna'][1]:
+                raise OSError('disk full')
+            return real(dirfd, name, data, mode)
+
+        with patch.object(t, '_create_at', boom):
+            with self.assertRaises(t.StagingIncomplete):
+                self.stage()
         before = self.tree()
-        with self.assertRaisesRegex(t.TransferRefused, 'UNSTAGE_STATE_NOT_AS_STAGED'):
-            self.unstage()
-        self.assertEqual(path.read_bytes(), edited)
-        self.assertEqual(self.tree(), before)
-        self.assertFalse((self.tmp / 'evidence').exists())
-
-    def test_file_ownership_claims_in_a_resealed_journal_cannot_move_non_canonical_files(self):
-        self.stage(name='j1')
-        self.stage(self.var_src, name='j2', admit_variant=True)       # shared artifacts are 'identical' here
-        art = self.user / AD / 'frozen-artifacts' / 'artifacts'
-        digest = base.PACKAGES['script.module.certifi'][1]
-        target = art / (digest + '.zip')
-        target.write_bytes(b'operator-modified shared artifact')
-        rel = AD + '/frozen-artifacts/artifacts/' + digest + '.zip'
-
-        def claim(recs):
-            recs[0]['plan'][rel] = 'absent'
-        self.rewrite_journal('j2', claim)
-        with self.assertRaises(t.TransferRefused):
-            self.unstage('j2', 'ev2')
-        self.assertEqual(target.read_bytes(), b'operator-modified shared artifact')
-
-    def _interrupt_unstage(self, fail_on):
-        """Fail the ``fail_on``-th file move; earlier moves are complete and journalled."""
-        real, count = t._move_one, []
-
-        def flaky(*a, **k):
-            count.append(1)
-            if len(count) == fail_on:
-                raise OSError('interrupted')
-            return real(*a, **k)
-
-        with patch.object(t, '_move_one', flaky):
-            with self.assertRaises(OSError):
-                self.unstage()
-
-    def test_resume_refuses_when_a_completed_move_s_saved_evidence_was_modified(self):
-        self.stage()
-        self._interrupt_unstage(3)
-        done = [r['rel'] for r in self.records() if r['kind'] == 'unstage-done']
-        self.assertTrue(done)
-        first = sorted((self.tmp / 'evidence').iterdir())[0]
-        first.write_bytes(b'modified evidence')
-        with self.assertRaises(t.TransferRefused):
-            self.unstage()
-        self.assertEqual(first.read_bytes(), b'modified evidence')
-        self.assertNotIn('unstage-complete', [r['kind'] for r in self.records()])
-
-    def test_resume_refuses_when_a_completed_move_reappears_or_registry_phase_is_wrong(self):
-        self.stage()
-        self._interrupt_unstage(3)
-        done = [r['rel'] for r in self.records() if r['kind'] == 'unstage-done'][0]
-        recreated = self.user / done
-        recreated.parent.mkdir(parents=True, exist_ok=True)
-        recreated.write_bytes(b'something new appeared here')
-        with self.assertRaises(t.TransferRefused):
-            self.unstage()
-        self.assertEqual(recreated.read_bytes(), b'something new appeared here')
-
-    def test_resume_with_intact_evidence_completes_after_full_reverification(self):
-        self.stage()
-        self._interrupt_unstage(3)
-        self.unstage()
-        self.assertEqual(self.records()[-1]['kind'], 'unstage-complete')
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_INCOMPLETE_STAGE'):
+            self.stage(name='j2')
+        self.assertEqual(self.tree(), before)                         # nothing repaired, nothing deleted
         self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
-        self.assertEqual(len(list((self.tmp / 'evidence').iterdir())), 15)
+        self.assertEqual(self.records()[-1]['kind'], 'failed')
+        self.assertTrue(any(r['kind'] == 'intent' and 'identity' in r and 'plan' in r for r in self.records()))
 
 
 if __name__ == '__main__':
