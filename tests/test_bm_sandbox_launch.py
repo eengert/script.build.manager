@@ -1,36 +1,56 @@
 """Offline tests for the sandbox launcher. Kodi is never launched; Operations is faked."""
+import hashlib
+import inspect
 import os
 import shutil
+import signal
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tools import bm_sandbox_launch as L
 
-PROFILE = L.REVIEWED_PROFILE
 EXE = L.TARGET_EXE
-PSHA = L._regular_file_sha(PROFILE)[0]
+POLICY = Path(L.REVIEWED_PROFILE).read_bytes()
+PID = 4242
+START = 'Mon Nov 24 10:00:00 2026'
+EXE_ID = L.FileId('e' * 64, 10, 1, 2, 3)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
 
 
 class FakeOps(L.Operations):
     def __init__(self, **kw):
-        self.files = {PROFILE: (PSHA, 10), EXE: ('e' * 64, 10), L.SANDBOX_EXEC: ('s' * 64, 10)}
+        self.adm = L.Admission('profile-A', L.PINNED_POLICY_SHA256, EXE_ID.sha256)
+        self.policy = POLICY
+        self.ids = {EXE: EXE_ID, L.SANDBOX_EXEC: L.FileId('s' * 64, 1, 1, 1, 1)}
         self.stopped = True
         self.spawn_error = False
-        self.pid = 4242
         self.exe = EXE
         self.argv_ = (EXE, '-p')
-        self.sandbox = {4242: True}
-        self.procs = []
+        self.start = {PID: START}
+        self.sandbox = {PID: True, 4300: True}
+        self.children = []                 # [(pid, exe, start)]
         self.spawned = []
-        self.exec_after = 0          # calls before the exec becomes visible
+        self.exec_after = 0
+        self.root_in_census = True
         self.__dict__.update(kw)
 
-    def file_identity(self, path):
-        return self.files.get(path)
+    def admission(self): return self.adm
+    def read_policy(self): return self.policy
+    def file_id(self, path): return self.ids.get(path)
 
     def preflight_stopped(self):
         if not self.stopped:
@@ -40,164 +60,257 @@ class FakeOps(L.Operations):
         self.spawned.append(tuple(argv))
         if self.spawn_error:
             raise OSError('x')
-        return self.pid
+        return PID
 
     def executable(self, pid):
+        if pid != PID:
+            return None
         if self.exec_after > 0:
             self.exec_after -= 1
             return '/usr/bin/sandbox-exec'
         return self.exe
 
-    def argv(self, pid):
-        return self.argv_
+    def argv(self, pid): return self.argv_
+    def start_time(self, pid): return self.start.get(pid)
+    def sandboxed(self, pid): return self.sandbox.get(pid)
 
-    def sandboxed(self, pid):
-        return self.sandbox.get(pid)
-
-    def kodi_processes(self, root):
-        return self.procs
-
-
-ADM = {'kind': L.ADMISSION_KIND, 'verified_independently': True, 'profile_sha256': PSHA}
+    def census(self, root):
+        base = [(PID, self.exe, self.start.get(PID, START))] if self.root_in_census else []
+        return base + list(self.children)
 
 
-def readm(prior):
-    return {'kind': L.RELAUNCH_KIND, 'verified_independently': True, 'profile_sha256': PSHA,
-            'prior_launch_id': prior['launch_id']}
+def go(ops, **kw):
+    c = Clock()
+    return L.launch(ops, clock=c, sleep=c.sleep, **kw)
 
 
-class LauncherTests(unittest.TestCase):
-    def test_success_uses_exact_sandbox_exec_argv_and_records_identity(self):
-        ops = FakeOps(procs=[(4300, '/x/helper')], sandbox={4242: True, 4300: True})
-        r = L.launch(ops, ADM)
-        self.assertEqual((r.status, r.code, r.pid), ('OK', 'OK', 4242))
-        self.assertEqual(ops.spawned, [(L.SANDBOX_EXEC, '-f', PROFILE, EXE, '-p')])
-        self.assertEqual(r.record['profile_sha256'], PSHA)
-        self.assertTrue(r.record['sandbox_status_observed'])
-        self.assertEqual(r.network_enforcement_demonstrated, 'NOT_ASSESSED')   # separate evidence
-        self.assertEqual(r.record['processes'], [{'pid': 4300, 'executable': '/x/helper', 'sandboxed': True}])
+class AdmissionTests(unittest.TestCase):
+    def test_production_refuses_without_trusted_verifier_and_never_spawns(self):
+        with patch.object(subprocess, 'Popen') as popen:
+            r = L.launch(L.ProductionOperations())
+        self.assertEqual((r.status, r.code), ('STOP', 'ADMISSION_UNAVAILABLE'))
+        popen.assert_not_called()
 
-    def test_missing_or_invalid_admission_refuses_without_spawn(self):
-        for adm, code in ((None, 'ADMISSION_MISSING'), ({}, 'ADMISSION_INVALID'),
-                          (dict(ADM, verified_independently=False), 'ADMISSION_INVALID'),
-                          (dict(ADM, extra=1), 'ADMISSION_INVALID'),
-                          (dict(ADM, kind='other'), 'ADMISSION_INVALID')):
+    def test_caller_cannot_supply_admission_or_policy_or_profile(self):
+        params = inspect.signature(L.launch).parameters
+        self.assertEqual(set(params), {'ops', 'prior', 'clock', 'sleep'})
+        with self.assertRaises(TypeError):
+            L.launch(FakeOps(), {'verified_independently': True})
+        with self.assertRaises(TypeError):
+            L.launch(FakeOps(), admission={}, profile='/tmp/x.sb')
+
+    def test_admission_must_match_pinned_policy_and_measured_executable(self):
+        self.assertEqual(go(FakeOps(adm=None)).code, 'ADMISSION_UNAVAILABLE')
+        self.assertEqual(go(FakeOps(adm={'verified': True})).code, 'ADMISSION_UNAVAILABLE')
+        self.assertEqual(go(FakeOps(adm=L.Admission('p', '0' * 64, EXE_ID.sha256))).code, 'ADMISSION_MISMATCH')
+        self.assertEqual(go(FakeOps(adm=L.Admission('p', L.PINNED_POLICY_SHA256, '1' * 64))).code,
+                         'ADMISSION_MISMATCH')
+
+    def test_relaunch_needs_a_record_this_module_issued_with_matching_continuity(self):
+        first = go(FakeOps())
+        self.assertEqual(first.status, 'OK')
+        for forged in ({'pid': 1}, L.LaunchRecord(profile_identity='profile-A', executable_sha256=EXE_ID.sha256)):
             ops = FakeOps()
-            r = L.launch(ops, adm)
-            self.assertEqual((r.status, r.code), ('STOP', code))
+            self.assertEqual(go(ops, prior=forged).code, 'RELAUNCH_NOT_ADMITTED')
             self.assertEqual(ops.spawned, [])
+        self.assertEqual(go(FakeOps(adm=L.Admission('profile-B', L.PINNED_POLICY_SHA256, EXE_ID.sha256)),
+                            prior=first.record).code, 'RELAUNCH_PROFILE_MISMATCH')
+        self.assertEqual(go(FakeOps(stopped=False), prior=first.record).code, 'PREFLIGHT_FAILED')
+        self.assertEqual(go(FakeOps(), prior=first.record).status, 'OK')
 
-    def test_profile_missing_invalid_or_different_is_refused(self):
-        ops = FakeOps(); del ops.files[PROFILE]
-        self.assertEqual(L.launch(ops, ADM).code, 'PROFILE_INVALID')
-        self.assertEqual(L.launch(FakeOps(), dict(ADM, profile_sha256='0' * 64)).code, 'PROFILE_MISMATCH')
-        self.assertEqual(L.launch(FakeOps(), ADM, profile='relative.sb').code, 'PROFILE_INVALID')
-        self.assertEqual(FakeOps().spawned, [])
 
-    def test_wrong_target_or_missing_executables_are_refused(self):
-        ops = FakeOps(); del ops.files[EXE]
-        self.assertEqual(L.launch(ops, ADM).code, 'TARGET_INVALID')
-        ops = FakeOps(); del ops.files[L.SANDBOX_EXEC]
-        self.assertEqual(L.launch(ops, ADM).code, 'TARGET_INVALID')
+class PolicyAndExecutableTests(unittest.TestCase):
+    def test_pinned_digest_is_the_reviewed_policy(self):
+        self.assertEqual(hashlib.sha256(POLICY).hexdigest(), L.PINNED_POLICY_SHA256)
+
+    def test_spawn_consumes_the_verified_bytes_not_a_path(self):
+        ops = FakeOps()
+        go(ops)
+        self.assertEqual(ops.spawned, [(L.SANDBOX_EXEC, '-p', POLICY.decode(), EXE, '-p')])
+        self.assertNotIn('-f', ops.spawned[0])
+
+    def test_substituted_policy_is_refused_before_spawn(self):
+        ops = FakeOps(policy=POLICY.replace(b'(deny network-outbound)', b'(allow network-outbound)'))
+        self.assertEqual(go(ops).code, 'POLICY_INVALID')
+        self.assertEqual(go(FakeOps(policy=None)).code, 'POLICY_INVALID')
         self.assertEqual(ops.spawned, [])
+
+    def test_missing_target_or_sandbox_exec_refuses(self):
+        ops = FakeOps(); del ops.ids[EXE]
+        self.assertEqual(go(ops).code, 'TARGET_INVALID')
+        ops = FakeOps(); del ops.ids[L.SANDBOX_EXEC]
+        self.assertEqual(go(ops).code, 'TARGET_INVALID')
         self.assertEqual(L.TARGET_EXE, '/Applications/Kodi Build Manager Test.app/Contents/MacOS/Kodi')
         self.assertEqual(L.TARGET_ARGS, ('-p',))
 
-    def test_running_or_inconclusive_state_refuses_without_spawn(self):
-        ops = FakeOps(stopped=False)
-        self.assertEqual(L.launch(ops, ADM).code, 'PREFLIGHT_FAILED')
-        self.assertEqual(ops.spawned, [])
-
-    def test_failed_spawn_is_a_stop(self):
-        self.assertEqual(L.launch(FakeOps(spawn_error=True), ADM).code, 'SPAWN_FAILED')
-        self.assertEqual(L.launch(FakeOps(pid=0), ADM).code, 'SPAWN_FAILED')
-
-    def test_pid_executable_or_argv_mismatch_is_a_stop(self):
-        self.assertEqual(L.launch(FakeOps(exe='/Applications/Kodi.app/Contents/MacOS/Kodi'), ADM).code,
-                         'IDENTITY_MISMATCH')
-        self.assertEqual(L.launch(FakeOps(argv_=(EXE,)), ADM).code, 'IDENTITY_MISMATCH')
-        self.assertEqual(L.launch(FakeOps(argv_=(EXE, '-p', '--extra')), ADM).code, 'IDENTITY_MISMATCH')
-
-    def test_exec_visibility_race_is_retried_but_bounded(self):
-        self.assertEqual(L.launch(FakeOps(exec_after=3), ADM).status, 'OK')
-        self.assertEqual(L.launch(FakeOps(exec_after=10 ** 6), ADM).code, 'IDENTITY_MISMATCH')
-
-    def test_missing_or_failed_sandbox_verification_is_a_stop(self):
-        self.assertEqual(L.launch(FakeOps(sandbox={}), ADM).code, 'SANDBOX_UNVERIFIED')
-        self.assertEqual(L.launch(FakeOps(sandbox={4242: False}), ADM).code, 'SANDBOX_UNVERIFIED')
-
-    def test_unsandboxed_or_unverifiable_child_is_a_stop_with_evidence(self):
-        for state in (False, None):
-            ops = FakeOps(procs=[(4300, '/x/helper')], sandbox={4242: True, 4300: state})
-            r = L.launch(ops, ADM)
-            self.assertEqual((r.status, r.code), ('STOP', 'UNSANDBOXED_PROCESS'))
-            self.assertFalse(r.record['sandbox_status_observed'])
-        ops = FakeOps(procs=[(4300, '?')], sandbox={4242: True, 4300: True})
-        self.assertEqual(L.launch(ops, ADM).code, 'PROCESS_LISTING_FAILED')
-
-    def test_listing_failure_is_a_stop(self):
+    def test_executable_swapped_during_launch_is_detected_not_prevented(self):
         ops = FakeOps()
-        ops.kodi_processes = lambda root: (_ for _ in ()).throw(RuntimeError('ps'))
-        self.assertEqual(L.launch(ops, ADM).code, 'PROCESS_LISTING_FAILED')
+        calls = []
+        real = ops.file_id
 
-    def test_no_unsandboxed_fallback_after_failure(self):
-        ops = FakeOps(sandbox={})
-        L.launch(ops, ADM)
+        def changing(path):
+            if path == EXE:
+                calls.append(1)
+                return EXE_ID if len(calls) == 1 else L.FileId('e' * 64, 10, 1, 99, 3)
+            return real(path)
+        ops.file_id = changing
+        self.assertEqual(go(ops).code, 'IDENTITY_MISMATCH')
+
+    def test_running_executable_mismatch_is_a_stop(self):
+        for kw in (dict(exe='/Applications/Kodi.app/Contents/MacOS/Kodi'), dict(argv_=(EXE,)),
+                   dict(argv_=(EXE, '-p', '--x'))):
+            self.assertEqual(go(FakeOps(**kw)).code, 'IDENTITY_MISMATCH')
+
+
+class ProcessIdentityTests(unittest.TestCase):
+    def test_root_disappearing_during_enumeration_is_not_ok(self):
+        class Vanish(FakeOps):
+            def census(self, root):
+                self.exe = None
+                self.start = {}
+                return []
+        r = go(Vanish())
+        self.assertEqual(r.status, 'STOP')
+
+    def test_root_missing_from_census_or_duplicated_is_a_stop(self):
+        self.assertEqual(go(FakeOps(root_in_census=False)).code, 'ROOT_MISSING')
+        dup = FakeOps(children=[(PID, EXE, START)])
+        self.assertEqual(go(dup).code, 'ROOT_MISSING')
+
+    def test_pid_reuse_or_changed_start_time_is_a_stop(self):
+        class Reuse(FakeOps):
+            def start_time(self, pid):
+                self.n = getattr(self, 'n', 0) + 1
+                return START if self.n <= 2 else 'Mon Nov 24 10:00:09 2026'
+        self.assertEqual(go(Reuse()).status, 'STOP')
+
+    def test_child_vanishing_or_changing_during_checks_is_a_stop(self):
+        ops = FakeOps(children=[(4300, '/x/helper', 'Mon Nov 24 10:00:01 2026')])
+        ops.start[4300] = 'Mon Nov 24 10:00:05 2026'          # census says one identity, process another
+        self.assertEqual(go(ops).code, 'IDENTITY_MISMATCH')
+        ops = FakeOps(children=[(4300, '/x/helper', 'S')])
+        ops.start[4300] = None
+        self.assertEqual(go(ops).code, 'IDENTITY_MISMATCH')
+
+    def test_census_changing_between_looks_is_a_stop(self):
+        class Grow(FakeOps):
+            def census(self, root):
+                self.n = getattr(self, 'n', 0) + 1
+                extra = [(4300 + self.n, '/x/h', 'S')]
+                for p in (4301, 4302, 4303):
+                    self.sandbox[p] = True; self.start[p] = 'S'
+                return super().census(root) + (extra if self.n % 2 == 0 else [])
+        self.assertEqual(go(Grow()).status, 'STOP')
+
+    def test_census_is_bounded(self):
+        kids = [(5000 + i, '/x/h', 'S') for i in range(L.MAX_CENSUS + 1)]
+        self.assertEqual(go(FakeOps(children=kids)).code, 'CENSUS_TOO_LARGE')
+
+    def test_missing_failed_or_unverifiable_sandbox_status_is_a_stop(self):
+        self.assertEqual(go(FakeOps(sandbox={})).code, 'SANDBOX_UNVERIFIED')
+        self.assertEqual(go(FakeOps(sandbox={PID: False})).code, 'SANDBOX_UNVERIFIED')
+        for state in (False, None):
+            ops = FakeOps(children=[(4300, '/x/helper', 'S')], sandbox={PID: True, 4300: state})
+            ops.start[4300] = 'S'
+            r = go(ops)
+            self.assertEqual((r.status, r.code), ('STOP', 'UNSANDBOXED_PROCESS'))
+            self.assertFalse(r.record.sandbox_status_observed)
+        ops = FakeOps(children=[(4300, '?', 'S')]); ops.start[4300] = 'S'
+        self.assertEqual(go(ops).code, 'PROCESS_LISTING_FAILED')
+
+    def test_listing_failure_and_preflight_and_spawn_failures_are_stops(self):
+        ops = FakeOps(); ops.census = lambda root: (_ for _ in ()).throw(RuntimeError('ps'))
+        self.assertEqual(go(ops).code, 'PROCESS_LISTING_FAILED')
+        self.assertEqual(go(FakeOps(stopped=False)).code, 'PREFLIGHT_FAILED')
+        self.assertEqual(go(FakeOps(spawn_error=True)).code, 'SPAWN_FAILED')
+        self.assertEqual(go(FakeOps(start={})).code, 'SPAWN_FAILED')
+
+    def test_success_records_stable_identity_and_leaves_enforcement_unassessed(self):
+        ops = FakeOps(children=[(4300, '/x/helper', 'S')]); ops.start[4300] = 'S'
+        r = go(ops)
+        self.assertEqual((r.status, r.code), ('OK', 'OK'))
+        self.assertEqual(r.network_enforcement_demonstrated, 'NOT_ASSESSED')
+        self.assertEqual(r.record.start, START)
+        self.assertIn((PID, EXE, START), r.record.processes)
         self.assertEqual(len(ops.spawned), 1)
-        self.assertTrue(all(a[0] == L.SANDBOX_EXEC for a in ops.spawned))
-        src = Path(L.__file__).read_text()
-        self.assertNotIn('"/usr/bin/open"', src)
 
-    def test_relaunch_requires_independent_admission_and_consistent_profile(self):
-        first = L.launch(FakeOps(), ADM)
-        prior = first.record
-        self.assertEqual(L.launch(FakeOps(), ADM, prior_record=prior).code, 'RELAUNCH_NOT_ADMITTED')
-        self.assertEqual(L.launch(FakeOps(), ADM, relaunch_admission=readm(prior)).code, 'RELAUNCH_NOT_ADMITTED')
-        bad = dict(readm(prior), prior_launch_id='other')
-        self.assertEqual(L.launch(FakeOps(), ADM, prior_record=prior, relaunch_admission=bad).code,
-                         'RELAUNCH_NOT_ADMITTED')
-        notind = dict(readm(prior), verified_independently=False)
-        self.assertEqual(L.launch(FakeOps(), ADM, prior_record=prior, relaunch_admission=notind).code,
-                         'RELAUNCH_NOT_ADMITTED')
-        drift = dict(prior, profile_sha256='1' * 64)
-        self.assertEqual(L.launch(FakeOps(), ADM, prior_record=drift, relaunch_admission=readm(prior)).code,
-                         'RELAUNCH_PROFILE_MISMATCH')
-        ok = L.launch(FakeOps(), ADM, prior_record=prior, relaunch_admission=readm(prior))
-        self.assertEqual(ok.status, 'OK')
-        running = FakeOps(stopped=False)
-        self.assertEqual(L.launch(running, ADM, prior_record=prior, relaunch_admission=readm(prior)).code,
-                         'PREFLIGHT_FAILED')
 
-    def test_results_carry_only_fixed_codes(self):
-        for code in ('ADMISSION_MISSING', 'SPAWN_FAILED', 'UNSANDBOXED_PROCESS'):
-            self.assertIn(code, L.CODES)
-        r = L.launch(FakeOps(sandbox={}), ADM)
-        self.assertIn(r.code, L.CODES)
-        self.assertNotIn('password', repr(r).lower())
+class TimingTests(unittest.TestCase):
+    def test_success_requires_a_real_stable_window(self):
+        c = Clock()
+        r = L.launch(FakeOps(), clock=c, sleep=c.sleep)
+        self.assertEqual(r.status, 'OK')
+        self.assertGreaterEqual(c.t, L.MIN_STABLE_SECONDS)
+
+    def test_fast_burst_without_elapsed_time_does_not_pass(self):
+        c = Clock()
+        r = L.launch(FakeOps(), clock=c, sleep=lambda s: None)   # time never advances
+        self.assertEqual((r.status, r.code), ('STOP', 'VERIFY_TIMEOUT'))
+
+    def test_exec_visibility_is_retried_only_within_the_deadline(self):
+        self.assertEqual(go(FakeOps(exec_after=3)).status, 'OK')
+        self.assertEqual(go(FakeOps(exec_after=10 ** 6)).code, 'IDENTITY_MISMATCH')
+
+    def test_production_defaults_are_real_monotonic_time_and_sleep(self):
+        d = inspect.signature(L.launch).parameters
+        self.assertIs(d['clock'].default, time.monotonic)
+        self.assertIs(d['sleep'].default, time.sleep)
+        self.assertGreaterEqual(L.VERIFY_DEADLINE_SECONDS, L.MIN_STABLE_SECONDS * 2)
+
+    def test_no_launch_services_or_unsandboxed_fallback_exists(self):
+        ops = FakeOps(sandbox={})
+        go(ops)
+        self.assertTrue(all(a[0] == L.SANDBOX_EXEC and a[3] == EXE for a in ops.spawned))
+        self.assertNotIn('/usr/bin/open', Path(L.__file__).read_text())
 
 
 @unittest.skipUnless(shutil.which('sandbox-exec') and sys.platform == 'darwin', 'macOS only')
 class StatusProbeTests(unittest.TestCase):
-    """The production sandbox-status probe on harmless NON-Kodi processes."""
+    """Production observation helpers on harmless NON-Kodi processes we own exclusively."""
 
-    def test_status_distinguishes_sandboxed_and_plain_processes_and_children(self):
+    def setUp(self):
+        self.owned = []
+        self.addCleanup(self.cleanup)
+
+    def spawn(self, argv):
+        p = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.owned.append(p)                       # registered before anything else can fail
+        return p
+
+    def cleanup(self):
+        for p in self.owned:
+            try:
+                pgid = os.getpgid(p.pid)
+                if pgid == p.pid and pgid != os.getpgrp():    # only a group this test created
+                    os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            p.wait()
+
+    def test_status_start_time_and_descendants_on_owned_processes(self):
         ops = L.ProductionOperations()
-        sleeper = 'import time; time.sleep(8)'
-        sb = subprocess.Popen(['sandbox-exec', '-f', PROFILE, sys.executable, '-I', '-c', sleeper])
-        plain = subprocess.Popen([sys.executable, '-I', '-c', sleeper])
-        sh = subprocess.Popen(['sandbox-exec', '-f', PROFILE, '/bin/sh', '-c',
-                               '%s -I -c "%s" & wait' % (sys.executable, sleeper)])
+        sleeper = 'import time; time.sleep(30)'
+        sb = self.spawn(['sandbox-exec', '-p', POLICY.decode(), sys.executable, '-I', '-c', sleeper])
+        plain = self.spawn([sys.executable, '-I', '-c', sleeper])
+        sh = self.spawn(['sandbox-exec', '-p', POLICY.decode(), '/bin/sh', '-c',
+                         '%s -I -c "%s" & wait' % (sys.executable, sleeper)])
+        time.sleep(1.5)
+        self.assertIs(ops.sandboxed(sb.pid), True)
+        self.assertIs(ops.sandboxed(plain.pid), False)
+        self.assertTrue(ops.start_time(sb.pid))
+        kids = ops.descendants(sh.pid)
+        self.assertTrue(kids)
+        self.assertTrue(all(ops.sandboxed(k) is True for k in kids))
+
+    def test_cleanup_signals_only_owned_groups(self):
+        bystander = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'])
         try:
-            time.sleep(1.5)
-            self.assertIs(ops.sandboxed(sb.pid), True)
-            self.assertIs(ops.sandboxed(plain.pid), False)
-            kids = ops.descendants(sh.pid)
-            self.assertTrue(kids)
-            self.assertTrue(all(ops.sandboxed(k) is True for k in kids))
+            self.spawn([sys.executable, '-I', '-c', 'pass'])
+            self.cleanup()
+            self.assertIsNone(bystander.poll())
         finally:
-            for p in (sb, plain, sh):
-                p.kill(); p.wait()
-            subprocess.run(['pkill', '-f', 'time.sleep\\(8\\)'])
+            bystander.kill(); bystander.wait()
 
 
 if __name__ == '__main__':

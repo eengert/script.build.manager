@@ -5,19 +5,29 @@ launched through it.
 
 ## What it does
 Launches only `/Applications/Kodi Build Manager Test.app/Contents/MacOS/Kodi -p` via
-`/usr/bin/sandbox-exec -f tools/bm_item8_no_network.sb`. No `open`, no LaunchServices, no
-unsandboxed fallback, no in-app-restart substitute. A relaunch is a separate `launch` call that
-needs its own independent relaunch admission, the recorded prior launch id, and the same profile
-SHA-256. Any unverified or unsandboxed process yields `STOP` with a fixed code (the process, if
-started, is left for the operator; the tool does not kill or quit anything).
+`/usr/bin/sandbox-exec -p <policy text>`; the policy bytes are read once, must match the pinned
+SHA-256 in the module, and are the exact bytes handed to `sandbox-exec` (no path is re-read).
+No `open`, no LaunchServices, no unsandboxed fallback, no in-app-restart substitute.
+
+* **Admission authority** comes only from `Operations.admission()`. The caller supplies nothing.
+  **Production returns none, so production launch refuses (`ADMISSION_UNAVAILABLE`): BLOCKED**
+  until an independent fresh-disposable-profile verifier exists and is wired in.
+* A relaunch needs a `LaunchRecord` actually issued by this module in this process, the same
+  profile identity and the same executable digest, and a conclusive stopped-process check.
+* Observation: root PID, executable, argv and process start time are rechecked; the census
+  (bounded to 64) must hold identical and fully `sandbox_check`ed for at least 2 s of real
+  monotonic time within a 15 s deadline; the root must be present at the final look.
+* Executable identity (SHA-256, dev, ino, size, mtime) is compared before spawn and after
+  verification. This **detects** a swap; it does **not** prevent a swap between hashing and exec
+  (macOS has no supported exec-by-descriptor).
+* Any failure is `STOP` with a fixed code; nothing is killed or quit by this tool.
 
 ## Prerequisites (none are created by this module)
 * The first native launch contains **no Red Light** and no fixture transfer.
 * A **fresh Estuary disposable profile**, and an independently verified AF3
   preservation/restoration procedure (backup, identity checks, rename swap, restore + inventory
   equality) — see `docs/ITEM8_NATIVE_REDLIGHT_PREPARATION.md` section 5.
-* A separately produced `fresh-disposable-profile-admission` object; the module only checks its
-  shape and that its `profile_sha256` equals the reviewed profile.
+* An independent verifier behind `Operations.admission()` (does not exist yet; none is simulated).
 * **No secret from the existing Test.app profile may be reused** (web-server credentials, device
   identity, account data).
 

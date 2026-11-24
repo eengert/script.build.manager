@@ -9,8 +9,9 @@ Scope limits (see docs/SANDBOX_LAUNCHER_RUN_CARD.md):
 * Observed sandbox status (``sandbox_check``) is reported separately from demonstrated
   IPv4/IPv6/DNS enforcement; the latter is always ``NOT_ASSESSED`` here.
 * No control channel is created or approved here. TCP 9090 is unauthenticated.
-* Fresh-disposable-profile admission is an input produced by a separate verification; this
-  module only validates its shape and never creates one.
+* Admission authority comes ONLY from ``Operations.admission()``. No caller-supplied value can
+  authorize a spawn. ``ProductionOperations.admission()`` returns None because no independent
+  fresh-disposable-profile verifier exists yet, so production launch refuses (BLOCKED).
 
 Every outcome is a fixed code; nothing from the process, profile or environment is echoed.
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import time
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,17 +32,48 @@ TARGET_EXE = TARGET_APP + "/Contents/MacOS/Kodi"
 TARGET_ARGS = ("-p",)
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 REVIEWED_PROFILE = str(Path(__file__).resolve().with_name("bm_item8_no_network.sb"))
-ADMISSION_KIND = "bm-fresh-disposable-profile-admission-v1"
-RELAUNCH_KIND = "bm-sandbox-relaunch-admission-v1"
-MAX_PROFILE_BYTES = 64 * 1024
-VERIFY_ATTEMPTS = 20
+# Pinned independently of any caller. Changing the reviewed policy requires changing this on purpose.
+PINNED_POLICY_SHA256 = "082697dc8002dee30cc12cc0491ffee70caa6181ae52a6d1e88dc344874458bf"
+MAX_POLICY_BYTES = 64 * 1024
+MAX_EXE_BYTES = 1 << 30
+MAX_CENSUS = 64
+VERIFY_DEADLINE_SECONDS = 15.0      # total bounded startup observation
+VERIFY_INTERVAL_SECONDS = 0.25
+MIN_STABLE_SECONDS = 2.0            # identical, fully sandboxed census must persist this long
 
 CODES = frozenset({
-    "OK", "ADMISSION_MISSING", "ADMISSION_INVALID", "PROFILE_INVALID", "PROFILE_MISMATCH",
-    "TARGET_INVALID", "PREFLIGHT_FAILED", "SPAWN_FAILED", "IDENTITY_MISMATCH",
-    "SANDBOX_UNVERIFIED", "UNSANDBOXED_PROCESS", "PROCESS_LISTING_FAILED",
-    "RELAUNCH_NOT_ADMITTED", "RELAUNCH_PROFILE_MISMATCH", "PRIOR_STILL_RUNNING", "RECORD_INVALID",
+    "OK", "ADMISSION_UNAVAILABLE", "ADMISSION_MISMATCH", "POLICY_INVALID", "TARGET_INVALID",
+    "PREFLIGHT_FAILED", "SPAWN_FAILED", "IDENTITY_MISMATCH", "SANDBOX_UNVERIFIED",
+    "UNSANDBOXED_PROCESS", "PROCESS_LISTING_FAILED", "ROOT_MISSING", "CENSUS_TOO_LARGE",
+    "RELAUNCH_NOT_ADMITTED", "RELAUNCH_PROFILE_MISMATCH", "VERIFY_TIMEOUT", "EXEC_PENDING",
 })
+
+
+@dataclass(frozen=True)
+class Admission:
+    """What an independent verifier asserts about the CURRENT disposable profile."""
+    profile_identity: str
+    policy_sha256: str
+    executable_sha256: str
+
+
+@dataclass(frozen=True)
+class FileId:
+    sha256: str
+    size: int
+    dev: int
+    ino: int
+    mtime_ns: int
+
+
+class LaunchRecord:
+    """Issued only by ``launch``; relaunch accepts only instances this module created."""
+
+    def __init__(self, **fields: Any) -> None:
+        self.__dict__.update(fields)
+
+
+_ISSUED: List[LaunchRecord] = []
 
 
 @dataclass(frozen=True)
@@ -48,21 +81,26 @@ class Result:
     status: str                      # "OK" or "STOP"
     code: str
     pid: Optional[int] = None
-    record: Optional[Dict[str, Any]] = None
+    record: Optional[LaunchRecord] = None
     # Observation of kernel sandbox state only. Enforcement (IPv4/IPv6/DNS) is a separate test.
     network_enforcement_demonstrated: str = "NOT_ASSESSED"
 
 
-def _stop(code: str, pid: Optional[int] = None, record: Optional[Dict[str, Any]] = None) -> Result:
+def _stop(code: str, pid: Optional[int] = None, record: Optional[LaunchRecord] = None) -> Result:
     assert code in CODES
     return Result("STOP", code, pid, record)
 
 
-# ----------------------------------------------------------------------------- operations
 class Operations:
-    """Side effects, isolated so tests never touch Kodi. Production: ``ProductionOperations``."""
+    """Side effects and admission authority, isolated so tests never touch Kodi."""
 
-    def file_identity(self, path: str) -> Optional[Tuple[str, int]]:
+    def admission(self) -> Optional[Admission]:
+        raise NotImplementedError
+
+    def read_policy(self) -> Optional[bytes]:
+        raise NotImplementedError
+
+    def file_id(self, path: str) -> Optional[FileId]:
         raise NotImplementedError
 
     def preflight_stopped(self) -> None:           # raises if running or inconclusive
@@ -77,135 +115,159 @@ class Operations:
     def argv(self, pid: int) -> Optional[Tuple[str, ...]]:
         raise NotImplementedError
 
+    def start_time(self, pid: int) -> Optional[str]:
+        raise NotImplementedError
+
     def sandboxed(self, pid: int) -> Optional[bool]:   # None = unverifiable
         raise NotImplementedError
 
-    def kodi_processes(self, root_pid: int) -> List[Tuple[int, str]]:
-        """Descendants of root_pid plus every other Kodi-family process: (pid, executable)."""
+    def census(self, root_pid: int) -> List[Tuple[int, str, str]]:
+        """Root, its descendants and any other Kodi-family process: (pid, executable, start)."""
         raise NotImplementedError
 
 
-def _regular_file_sha(path: str) -> Optional[Tuple[str, int]]:
+def _read_regular(path: str, limit: int, want_bytes: bool) -> Any:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
         return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_PROFILE_BYTES * 4096:
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
             return None
-        h = hashlib.sha256()
+        h, chunks = hashlib.sha256(), []
         while chunk := os.read(fd, 1 << 20):
             h.update(chunk)
-        return h.hexdigest(), st.st_size
+            if want_bytes:
+                chunks.append(chunk)
+        data = b"".join(chunks)
+        if want_bytes:
+            return data
+        return FileId(h.hexdigest(), st.st_size, st.st_dev, st.st_ino, st.st_mtime_ns)
     except OSError:
         return None
     finally:
         os.close(fd)
 
 
-# ----------------------------------------------------------------------------- admission
-def _check_admission(adm: Any, kind: str, extra: Tuple[str, ...]) -> bool:
-    keys = {"kind", "verified_independently", "profile_sha256", *extra}
-    return (isinstance(adm, dict) and set(adm) == keys and adm["kind"] == kind
-            and adm["verified_independently"] is True
-            and isinstance(adm["profile_sha256"], str) and len(adm["profile_sha256"]) == 64
-            and all(isinstance(adm[k], str) and adm[k] for k in extra))
-
-
-# ----------------------------------------------------------------------------- verification
-def verify_process_tree(ops: Operations, pid: int) -> Result:
-    """Recheck PID identity and sandbox status of the process and every Kodi-family process."""
+def _observe(ops: Operations, pid: int, start: str) -> Result:
+    """One full observation; root must be present, unchanged and sandboxed, census bounded."""
     try:
-        if ops.executable(pid) != TARGET_EXE or ops.argv(pid) != (TARGET_EXE,) + TARGET_ARGS:
+        if ops.start_time(pid) != start:
             return _stop("IDENTITY_MISMATCH", pid)
-        if ops.sandboxed(pid) is not True:
-            return _stop("SANDBOX_UNVERIFIED", pid)
-        procs = ops.kodi_processes(pid)
+        if ops.executable(pid) != TARGET_EXE or ops.argv(pid) != (TARGET_EXE,) + TARGET_ARGS:
+            return _stop("EXEC_PENDING", pid)            # exec not yet visible, or wrong program
+        census = ops.census(pid)
+        if len(census) > MAX_CENSUS:
+            return _stop("CENSUS_TOO_LARGE", pid)
+        if sum(1 for c in census if c[0] == pid) != 1:
+            return _stop("ROOT_MISSING", pid)
+        for cpid, exe, cstart in census:
+            if (type(cpid) is not int or not isinstance(exe, str) or not exe or exe == "?"
+                    or not isinstance(cstart, str) or not cstart):
+                return _stop("PROCESS_LISTING_FAILED", pid)
+            if cpid == pid and (exe != TARGET_EXE or cstart != start):
+                return _stop("IDENTITY_MISMATCH", pid)
+        for cpid, _, cstart in census:
+            if ops.sandboxed(cpid) is not True:
+                return _stop("SANDBOX_UNVERIFIED" if cpid == pid else "UNSANDBOXED_PROCESS", pid)
+            if ops.start_time(cpid) != cstart:             # PID reused or vanished mid-check
+                return _stop("IDENTITY_MISMATCH", pid)
+        final = ops.census(pid)                            # root still present at the final look
+        if sorted(final) != sorted(census):
+            return _stop("PROCESS_LISTING_FAILED", pid)
+        if ops.executable(pid) != TARGET_EXE or ops.start_time(pid) != start:
+            return _stop("ROOT_MISSING", pid)
     except Exception:
         return _stop("PROCESS_LISTING_FAILED", pid)
-    seen = []
-    for cpid, exe in procs:
-        if not isinstance(cpid, int) or not isinstance(exe, str) or not exe or exe == '?':
-            return _stop("PROCESS_LISTING_FAILED", pid)
-        try:
-            state = ops.sandboxed(cpid)
-        except Exception:
-            state = None
-        if state is not True:
-            return _stop("UNSANDBOXED_PROCESS", pid)
-        seen.append({"pid": cpid, "executable": exe, "sandboxed": True})
-    return Result("OK", "OK", pid, {"processes": seen})
+    return Result("OK", "OK", pid, LaunchRecord(census=sorted(census)))
 
 
-# ----------------------------------------------------------------------------- launch
-def launch(ops: Operations, admission: Any, *, profile: str = REVIEWED_PROFILE,
-           prior_record: Optional[Dict[str, Any]] = None, relaunch_admission: Any = None) -> Result:
-    if admission is None:
-        return _stop("ADMISSION_MISSING")
-    if not _check_admission(admission, ADMISSION_KIND, ()):
-        return _stop("ADMISSION_INVALID")
-    prof = ops.file_identity(profile)
-    if not os.path.isabs(profile) or prof is None:
-        return _stop("PROFILE_INVALID")
-    profile_sha = prof[0]
-    if admission["profile_sha256"] != profile_sha:
-        return _stop("PROFILE_MISMATCH")
-    if prior_record is not None or relaunch_admission is not None:
-        if (not isinstance(prior_record, dict) or not isinstance(prior_record.get("launch_id"), str)
-                or not _check_admission(relaunch_admission, RELAUNCH_KIND, ("prior_launch_id",))):
-            return _stop("RELAUNCH_NOT_ADMITTED")
-        if relaunch_admission["prior_launch_id"] != prior_record["launch_id"]:
-            return _stop("RELAUNCH_NOT_ADMITTED")
-        if (relaunch_admission["profile_sha256"] != profile_sha
-                or prior_record.get("profile_sha256") != profile_sha):
-            return _stop("RELAUNCH_PROFILE_MISMATCH")
-    exe = ops.file_identity(TARGET_EXE)
-    if exe is None or ops.file_identity(SANDBOX_EXEC) is None:
+def verify_process_tree(ops: Operations, pid: int, start: str, *, clock: Callable[[], float] = time.monotonic,
+                        sleep: Callable[[float], None] = time.sleep) -> Result:
+    """Bounded monotonic window: the identical, fully sandboxed census must hold for MIN_STABLE_SECONDS."""
+    begin = clock()
+    stable_since, last, pending = None, None, False
+    for _ in range(int(VERIFY_DEADLINE_SECONDS / VERIFY_INTERVAL_SECONDS) + 2):   # also bounds a frozen clock
+        result = _observe(ops, pid, start)
+        now = clock()
+        if result.status != "OK":
+            # The exec becomes visible shortly after spawn; only that state is retried.
+            if not (result.code == "EXEC_PENDING" and last is None):
+                return _stop("IDENTITY_MISMATCH", pid) if result.code == "EXEC_PENDING" else result
+            pending, stable_since = True, None
+        elif result.record.census != last:
+            last, stable_since = result.record.census, now
+        elif now - stable_since >= MIN_STABLE_SECONDS:
+            return result
+        if now - begin >= VERIFY_DEADLINE_SECONDS:
+            return _stop("IDENTITY_MISMATCH" if pending else "VERIFY_TIMEOUT", pid)
+        sleep(VERIFY_INTERVAL_SECONDS)
+    return _stop("IDENTITY_MISMATCH" if pending else "VERIFY_TIMEOUT", pid)
+
+
+def launch(ops: Operations, *, prior: Optional[LaunchRecord] = None,
+           clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> Result:
+    adm = ops.admission()
+    if not isinstance(adm, Admission):
+        return _stop("ADMISSION_UNAVAILABLE")
+    policy = ops.read_policy()
+    if (not isinstance(policy, bytes) or len(policy) > MAX_POLICY_BYTES
+            or hashlib.sha256(policy).hexdigest() != PINNED_POLICY_SHA256):
+        return _stop("POLICY_INVALID")
+    exe_before = ops.file_id(TARGET_EXE)
+    if exe_before is None or ops.file_id(SANDBOX_EXEC) is None:
         return _stop("TARGET_INVALID")
+    if adm.policy_sha256 != PINNED_POLICY_SHA256 or adm.executable_sha256 != exe_before.sha256:
+        return _stop("ADMISSION_MISMATCH")
+    if prior is not None:
+        if not any(prior is r for r in _ISSUED):
+            return _stop("RELAUNCH_NOT_ADMITTED")
+        if prior.profile_identity != adm.profile_identity or prior.executable_sha256 != exe_before.sha256:
+            return _stop("RELAUNCH_PROFILE_MISMATCH")
     try:
         ops.preflight_stopped()
     except Exception:
         return _stop("PREFLIGHT_FAILED")
-    argv = (SANDBOX_EXEC, "-f", profile, TARGET_EXE) + TARGET_ARGS
+    # The verified bytes themselves are the policy (-p): no path is re-read by sandbox-exec.
+    argv = (SANDBOX_EXEC, "-p", policy.decode("utf-8"), TARGET_EXE) + TARGET_ARGS
     try:
         pid = ops.spawn(argv)
+        start = ops.start_time(pid) if isinstance(pid, int) and pid > 0 else None
     except Exception:
         return _stop("SPAWN_FAILED")
-    if not isinstance(pid, int) or pid <= 0:
+    if not start:
         return _stop("SPAWN_FAILED")
-    result = _bounded_verify(ops, pid)
-    record = {"launch_id": hashlib.sha256(("%d:%s:%s" % (pid, profile_sha, exe[0])).encode()).hexdigest()[:32],
-              "pid": pid, "executable": TARGET_EXE, "executable_sha256": exe[0],
-              "profile_sha256": profile_sha, "argv": list(TARGET_ARGS),
-              "processes": (result.record or {}).get("processes", []),
-              "sandbox_status_observed": result.status == "OK"}
+    result = verify_process_tree(ops, pid, start, clock=clock, sleep=sleep)
+    if result.status == "OK" and ops.file_id(TARGET_EXE) != exe_before:
+        result = _stop("IDENTITY_MISMATCH", pid)           # detected after the fact; races not prevented
+    record = LaunchRecord(pid=pid, start=start, executable=TARGET_EXE, executable_sha256=exe_before.sha256,
+                          policy_sha256=PINNED_POLICY_SHA256, profile_identity=adm.profile_identity,
+                          processes=(result.record.census if result.status == "OK" else []),
+                          sandbox_status_observed=result.status == "OK")
     if result.status != "OK":
         return Result("STOP", result.code, pid, record)
+    _ISSUED.append(record)
     return Result("OK", "OK", pid, record)
 
 
-def _bounded_verify(ops: Operations, pid: int, *, sleep: Callable[[float], None] = lambda s: None) -> Result:
-    """sandbox-exec execs in place; allow a bounded number of rechecks until the exec is visible."""
-    result = _stop("IDENTITY_MISMATCH", pid)
-    for _ in range(VERIFY_ATTEMPTS):
-        result = verify_process_tree(ops, pid)
-        if result.status == "OK" or result.code not in ("IDENTITY_MISMATCH",):
-            return result
-        sleep(0.25)
-    return result
-
-
 # ----------------------------------------------------------------------------- production
-class ProductionOperations(Operations):  # NOT exercised against Kodi in this task
+class ProductionOperations(Operations):  # NOT exercised against Kodi; admission deliberately absent
     def __init__(self) -> None:
         from tools import bm_test_app as app
         self._app = app
         self._services = app.Services.production()
         self._lister = self._services.process_lister
 
-    def file_identity(self, path: str) -> Optional[Tuple[str, int]]:
-        return _regular_file_sha(path)
+    def admission(self) -> Optional[Admission]:
+        # BLOCKED: no independent verifier of a fresh disposable profile exists. Not manufactured.
+        return None
+
+    def read_policy(self) -> Optional[bytes]:
+        return _read_regular(REVIEWED_PROFILE, MAX_POLICY_BYTES, True)
+
+    def file_id(self, path: str) -> Optional[FileId]:
+        return _read_regular(path, MAX_EXE_BYTES, False)
 
     def preflight_stopped(self) -> None:
         self._app.identify(self._services, require="not_running")
@@ -227,6 +289,14 @@ class ProductionOperations(Operations):  # NOT exercised against Kodi in this ta
         except Exception:
             return None
 
+    def start_time(self, pid: int) -> Optional[str]:
+        try:
+            out = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=10, shell=False).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out or None
+
     def sandboxed(self, pid: int) -> Optional[bool]:
         import ctypes
         try:
@@ -236,14 +306,6 @@ class ProductionOperations(Operations):  # NOT exercised against Kodi in this ta
         except (OSError, AttributeError):
             return None
 
-    def kodi_processes(self, root_pid: int) -> List[Tuple[int, str]]:
-        listed = self._lister.list_all()
-        view = self._app.classify_processes(listed, self._services.target, 'Kodi')
-        out = {p.pid: p.exe for group in (view.test_app, view.auxiliary, view.inside_bundle_other, view.foreign)
-               for p in group}
-        out.update(self.descendants(root_pid))
-        return sorted(out.items())
-
     def descendants(self, root_pid: int) -> Dict[int, str]:
         text = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
                               timeout=10, shell=False, check=True).stdout
@@ -252,8 +314,19 @@ class ProductionOperations(Operations):  # NOT exercised against Kodi in this ta
             a, b = line.split()
             kids.setdefault(int(b), []).append(int(a))
         found, stack = {}, [root_pid]
-        while stack:
+        while stack and len(found) <= MAX_CENSUS:
             for child in kids.get(stack.pop(), []):
                 found[child] = self.executable(child) or "?"
                 stack.append(child)
         return found
+
+    def census(self, root_pid: int) -> List[Tuple[int, str, str]]:
+        listed = self._lister.list_all()
+        view = self._app.classify_processes(listed, self._services.target, "Kodi")
+        found = {p.pid: p.exe for group in (view.test_app, view.auxiliary, view.inside_bundle_other, view.foreign)
+                 for p in group}
+        found.update(self.descendants(root_pid))
+        root = self.executable(root_pid)
+        if root:
+            found[root_pid] = root
+        return sorted((pid, exe, self.start_time(pid) or "") for pid, exe in found.items())
