@@ -68,6 +68,39 @@ operation blocks a new preservation, including completed records. Retirement
 of evidence/parked profiles requires a separate manual decision; no cleanup
 command is implemented.
 
+## Evidence quarantine of a dirty disposable profile (D-034 support)
+
+`park` still refuses any profile holding transaction, hold, lock or publication artifacts; that
+ordinary rule is unchanged. A stopped disposable test profile that may legitimately hold such
+state (for example after a Red Light Install run, including an interrupted or uncertain one) is
+instead retained with the separate, separately confirmed action:
+
+```
+python3 tools/bm_profile_isolation.py quarantine --operation ID --confirm quarantine --portable
+```
+
+* Same preconditions as `park` (conclusive stopped-process check, verified original preserved,
+  active profile present and distinct from the original, destination absent), same journal,
+  durable intent record, descriptor-anchored exclusive rename and post-rename verification.
+* The only relaxation: the coordinator/transaction/hold guard is skipped **for the disposable
+  tree being moved**. The tree is snapshotted whole (bytes, DB/WAL/SHM, logs, transaction and hold
+  files, metadata) and moved without being opened, cleared, repaired, acknowledged or resumed.
+  The preserved original is never relaxed: it must stay clean and verified against its evidence.
+  A tree the snapshot cannot represent (symlink, special file, multiply linked file) still refuses.
+* The tree is retained at `portable_data.bm-evidence-ID`, never `bm-qualified-ID`. The intent
+  record carries `quarantine: true` (introduced only by the `preserved -> parking` intent, never
+  removable afterwards) and binds that path. Results report `quarantined: true`,
+  `disposable_state_resolved: false`, `qualification: NOT_ASSESSED`: retention does not declare a
+  transaction resolved, Red Light restoration successful, or the profile safe to launch again.
+* `restore` then returns only the independently verified original to `portable_data`. The
+  quarantined tree stays in place; the helper never deletes it. `recover` and `reconcile` work
+  on a quarantined operation with the same non-renaming rules, with the relaxation applied only
+  to the disposable tree. An interrupted quarantine that never renamed reverts to `preserved`
+  and may only be retried as `quarantine`, never downgraded to `park`.
+* Limitation: a torn **intent** record for a quarantine (the `parking` record) is reconciled from
+  the unflagged `preserved` record, whose strict guard refuses a dirty active tree, so that one case
+  stops with all trees and records retained (truthful STOP) rather than guessing.
+
 ## Guards and guarantees
 
 Established `bm_test_app.identify(..., require='not_running')` proves bundle

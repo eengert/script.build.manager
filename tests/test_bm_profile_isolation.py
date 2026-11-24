@@ -774,6 +774,214 @@ class CorrectionTests(unittest.TestCase):
         with self.assertRaises(p.Refusal):self.run_phase('preserve')
 
 
+class QuarantineTests(unittest.TestCase):
+    """Dirty stopped disposable profile: retained byte-for-byte; original restored unchanged."""
+    setUp = IsolationTests.setUp
+    fabricate = IsolationTests.fabricate
+    run_phase = IsolationTests.run_phase
+    fresh = IsolationTests.fresh
+
+    DIRTY = {'frozen_install_transaction.json': b'{"state":"awaiting_restart"}',
+             'restart_transaction.json': b'{"state":"uncertain"}',
+             'activation_hold.json': b'{"hold":"plugin.video.fabricated"}',
+             'diagnostic.log': PRIVATE + b' fabricated log'}
+
+    def dirty(self):
+        self.fresh()
+        data = self.target.bm_data_dir
+        for name, body in self.DIRTY.items():
+            (data / name).write_bytes(body)
+        (data / 'build-library' / 'applied-publication.json').write_bytes(b'{"acknowledged":false}')
+
+    def evidence_path(self):
+        return self.parent / self.helper.paths(OP, True)['parked']
+
+    def snap(self, name):
+        with p.directory(self.parent) as fd:
+            return p.snapshot(fd, name, self.helper.native)
+
+    def verify_at(self, name, evidence):
+        with p.directory(self.parent) as fd:
+            p.verify(fd, name, evidence, self.helper.native)
+
+    def test_clean_round_trip_and_ordinary_park_still_refuses_dirty(self):
+        self.run_phase('preserve')
+        self.dirty()
+        with self.assertRaisesRegex(p.Refusal, 'transaction_or_hold'):
+            self.run_phase('park')
+        self.assertTrue((self.target.bm_data_dir / 'activation_hold.json').exists())
+
+    def test_dirty_profile_is_retained_byte_for_byte_and_original_restored(self):
+        self.run_phase('preserve')
+        self.dirty()
+        dirty = self.snap(self.paths['active'])
+        result = self.run_phase('quarantine')
+        self.assertEqual((result['phase'], result['quarantined'], result['disposable_state_resolved'],
+                          result['qualification']), ('parked', True, False, 'NOT_ASSESSED'))
+        evidence = self.evidence_path()
+        self.assertEqual(evidence.name, 'portable_data.bm-evidence-' + OP)
+        self.assertFalse((self.parent / self.paths['parked']).exists())      # never named "qualified"
+        self.verify_at(evidence.name, dirty)
+        for name, body in self.DIRTY.items():
+            self.assertEqual((evidence / 'userdata/addon_data/script.build.manager' / name).read_bytes(), body)
+        restored = self.run_phase('restore')
+        self.assertEqual((restored['phase'], restored['quarantined']), ('restored', True))
+        self.verify_at(self.paths['active'], self.before)
+        self.assertEqual(p.identity(self.target.portable_data.stat()), self.before[p.digest(b'')]['id'])
+        self.verify_at(evidence.name, dirty)                                  # still retained, unchanged
+        self.assertFalse((self.target.bm_data_dir / 'activation_hold.json').exists())
+
+    def test_refusals_leave_both_trees_untouched(self):
+        self.run_phase('preserve')
+        self.dirty()
+        dirty = self.snap(self.paths['active'])
+        self.evidence_path().mkdir()
+        with self.assertRaisesRegex(p.Refusal, 'destination_collision'):
+            self.run_phase('quarantine')
+        self.evidence_path().rmdir()
+        self.process.running = True
+        with self.assertRaises(bm.HelperError):
+            self.run_phase('quarantine')
+        self.process.running = False
+        self.verify_at(self.paths['active'], dirty)
+        original = self.parent / self.paths['original']
+        victim = next(f for f in original.rglob('*.json') if f.is_file())
+        victim.write_bytes(victim.read_bytes() + b' ')
+        with self.assertRaises((p.Refusal, bm.HelperError)):
+            self.run_phase('quarantine')
+        self.verify_at(self.paths['active'], dirty)
+        self.assertFalse(self.evidence_path().exists())
+
+    def test_missing_active_or_wrong_phase_refuses(self):
+        with self.assertRaises(p.Refusal):
+            self.run_phase('quarantine')                       # nothing preserved yet
+        self.run_phase('preserve')
+        with self.assertRaises((p.Refusal, OSError)):
+            self.run_phase('quarantine')                       # no active profile to retain
+        self.dirty()
+        self.run_phase('quarantine')
+        with self.assertRaises(p.Refusal):
+            self.run_phase('quarantine')                       # already parked
+
+    def test_original_is_never_relaxed(self):
+        self.run_phase('preserve')
+        self.dirty()
+        self.run_phase('quarantine')
+        original = self.parent / self.paths['original'] / 'userdata/addon_data/script.build.manager'
+        (original / 'activation_hold.json').write_bytes(b'x')   # a dirty ORIGINAL is not accepted
+        with self.assertRaises((p.Refusal, bm.HelperError)):
+            self.run_phase('restore')
+        self.assertFalse((self.target.portable_data).exists())
+
+    def test_quarantine_record_cannot_be_downgraded_or_forged(self):
+        self.run_phase('preserve')
+        self.dirty()
+        self.run_phase('quarantine')
+        record = self.parent / self.paths['record']
+        names = sorted(record.glob('*.json'))
+        last = json.loads(names[-1].read_bytes())
+        self.assertTrue(last['quarantine'])
+        forged = dict(last); forged.pop('quarantine'); forged['paths'] = self.helper.paths(OP)
+        forged['phase'] = 'restoring'; forged['previous'] = p.digest(p.encoded(last))
+        forged_file = record / ('%03d.json' % len(names))
+        forged_file.write_bytes(p.encoded(forged))
+        os.chmod(forged_file, 0o600)
+        with self.assertRaises(p.Refusal):
+            self.run_phase('restore')
+        self.assertTrue(self.evidence_path().is_dir())
+
+    def test_failure_boundaries_retain_evidence_and_recover_without_rename(self):
+        points = []
+        for action, intent, final in (('quarantine', 'parking', 'parked'), ('restore', 'restoring', 'restored')):
+            points += [(action, x + intent) for x in ('before_record_', 'after_write_', 'after_file_sync_',
+                                                       'after_record_')]
+            points += [(action, 'before_rename_' + ('park' if action == 'quarantine' else action)),
+                       (action, 'after_rename_' + ('park' if action == 'quarantine' else action)),
+                       (action, 'after_sync_' + ('park' if action == 'quarantine' else action)),
+                       (action, 'before_record_' + final), (action, 'after_write_' + final),
+                       (action, 'after_file_sync_' + final)]
+        for action, point in points:
+            with self.subTest(action=action, point=point):
+                case = QuarantineTests('test_clean_round_trip_and_ordinary_park_still_refuses_dirty')
+                case.setUp()
+                try:
+                    case.run_phase('preserve')
+                    case.dirty()
+                    dirty = case.snap(case.paths['active'])
+                    if action == 'restore':
+                        case.run_phase('quarantine')
+
+                    def fail(where):
+                        if where == point:
+                            raise Crash(point)
+                    case.helper.fault = fail
+                    with self.assertRaises(Crash):
+                        case.run_phase(action)
+                    case.helper.fault = lambda where: None
+                    # exactly one location each for the dirty tree and the original, all verified
+                    with p.directory(case.parent) as fd:
+                        where_dirty = [n for n in ('portable_data', case.evidence_path().name)
+                                       if p.exists(fd, n) and p.identity(p.exists(fd, n)) == dirty[p.digest(b'')]['id']]
+                        self.assertEqual(len(where_dirty), 1)
+                        p.verify(fd, where_dirty[0], dirty, case.helper.native)
+                        where_orig = [n for n in ('portable_data', case.paths['original'])
+                                      if p.exists(fd, n) and p.identity(p.exists(fd, n)) == case.before[p.digest(b'')]['id']]
+                        self.assertEqual(len(where_orig), 1)
+                        p.verify(fd, where_orig[0], case.before, case.helper.native)
+                    with mock.patch.object(case.helper.native, 'rename', side_effect=AssertionError):
+                        files = sorted((case.parent / case.paths['record']).glob('*.json'))
+                        phase = json.loads(files[-1].read_bytes())['phase']
+                        if phase in ('prepared', 'parking', 'restoring'):
+                            self.assertIn(case.run_phase('recover')['phase'], ('preserved', 'parked', 'restored'))
+                        else:
+                            with self.assertRaises(p.Refusal):
+                                case.run_phase('recover')
+                    for name in case.DIRTY:                       # nothing resolved or deleted
+                        found = list(case.parent.glob('portable_data*/userdata/addon_data/script.build.manager/' + name))
+                        self.assertEqual(len(found), 1)
+                finally:
+                    case.doCleanups()
+
+    def test_interrupted_quarantine_reverts_to_preserved_and_may_not_be_downgraded_to_park(self):
+        self.run_phase('preserve')
+        self.dirty()
+        self.helper.fault = lambda w: (_ for _ in ()).throw(Crash(w)) if w == 'before_rename_park' else None
+        with self.assertRaises(Crash):
+            self.run_phase('quarantine')
+        self.helper.fault = lambda w: None
+        self.assertEqual(self.run_phase('recover')['phase'], 'preserved')
+        with self.assertRaises(p.Refusal):
+            self.run_phase('park')
+        self.assertTrue((self.target.bm_data_dir / 'activation_hold.json').exists())
+        self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')
+
+    def test_torn_final_quarantine_record_reconciles_without_moving_profiles(self):
+        self.run_phase('preserve')
+        self.dirty()
+        dirty = self.snap(self.paths['active'])
+        saved = self.helper.save
+
+        def torn(journal, rec, index):
+            if rec['phase'] != 'parked':
+                return saved(journal, rec, index)
+            raw = p.encoded(rec)[:len(p.encoded(rec)) // 2]
+            fd = os.open('%03d.json' % index, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=journal)
+            try:
+                os.write(fd, raw)
+                self.helper.native.sync(fd, regular=True)
+            finally:
+                os.close(fd)
+            self.helper.native.sync(journal)
+            raise Crash('torn')
+        with mock.patch.object(self.helper, 'save', side_effect=torn):
+            with self.assertRaises(Crash):
+                self.run_phase('quarantine')
+        self.assertEqual(self.run_phase('reconcile')['phase'], 'parked')
+        self.verify_at(self.evidence_path().name, dirty)
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        self.verify_at(self.paths['active'], self.before)
+
+
 class BF4Tests(unittest.TestCase):
     setUp = IsolationTests.setUp
     fabricate = IsolationTests.fabricate

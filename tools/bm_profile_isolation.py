@@ -257,10 +257,11 @@ class Isolation:
     def safety(self):
         bm.identify(self.services, require='not_running')
 
-    def paths(self, op):
+    def paths(self, op, quarantine=False):
         need(isinstance(op, str) and re.fullmatch('[0-9a-f]{32}', op), 'operation_invalid')
+        # A quarantined disposable tree is retained EVIDENCE; its name never says "qualified".
         return {'active': 'portable_data', 'original': 'portable_data.bm-original-' + op,
-                'parked': 'portable_data.bm-qualified-' + op,
+                'parked': 'portable_data.bm-%s-%s' % ('evidence' if quarantine else 'qualified', op),
                 'record': '.bm-profile-isolation-' + op}
 
     def preview(self, op):
@@ -270,6 +271,8 @@ class Isolation:
                 'phases': {
                     'preserve': 'active original present; original and parked destinations absent',
                     'park': 'verified original preserved; distinct fresh active present; parked absent',
+                    'quarantine': 'as park, but the stopped disposable tree may hold transactions/holds/publication '
+                                  'evidence; it is retained byte-for-byte as evidence, never resolved or qualified',
                     'restore': 'verified original and parked fresh present; active absent',
                     'recover': 'valid pending intent; exactly one identity-verified source or destination',
                     'reconcile': 'one identifiable torn trailing record; valid prefix and unique verified topology'},
@@ -372,7 +375,9 @@ class Isolation:
                 finally:
                     os.close(nested)
 
-    def clear_transactions(self, fd, name):
+    def clear_transactions(self, fd, name, relaxed=False):
+        if relaxed:       # quarantine only: the stopped DISPOSABLE tree is moved whole, never inspected or cleared
+            return
         rel = ('userdata', 'addon_data', bm.BUILD_MANAGER_ID)
         root = os.open(name, DIR, dir_fd=fd)
         try:
@@ -447,10 +452,20 @@ class Isolation:
         for i, name in enumerate(names):
             raw, _ = self.read_record(journal, name)
             rec = bm.parse_json_strict(raw)
-            need(isinstance(rec, dict) and set(rec) == {'version', 'operation', 'target', 'paths',
-                 'parent', 'bundle', 'phase', 'previous', 'original', 'fresh'}, 'record_invalid')
+            base = {'version', 'operation', 'target', 'paths', 'parent', 'bundle', 'phase', 'previous',
+                    'original', 'fresh'}
+            need(isinstance(rec, dict) and set(rec) in (base, base | {'quarantine'}), 'record_invalid')
+            flagged = 'quarantine' in rec
+            need(not flagged or (rec['quarantine'] is True and rec['phase'] not in ('prepared', 'cancelled')),
+                 'record_invalid')
+            if prior and 'quarantine' in prior:
+                need(flagged, 'record_binding_invalid')            # the flag never disappears
+            elif flagged:
+                need(rec['phase'] == 'parking' and prior and prior['phase'] == 'preserved',
+                     'record_binding_invalid')                     # introduced only by the intent record
             need(rec['version'] == 1 and rec['operation'] == op and rec['target'] == str(self.target.root)
-                 and rec['paths'] == self.paths(op) and rec['parent'] == identity(os.fstat(fd)), 'record_binding_invalid')
+                 and rec['paths'] == self.paths(op, flagged) and rec['parent'] == identity(os.fstat(fd)),
+                 'record_binding_invalid')
             need(rec['phase'] in allowed.get(prior['phase'] if prior else None, set()) and
                  rec['previous'] == (digest(encoded(prior)) if prior else None), 'record_phase_invalid')
             validate_evidence(rec['original'])
@@ -587,7 +602,7 @@ class Isolation:
             raise Refusal('trailing_record_not_torn')
         for key in ('active', 'original', 'parked'):
             if exists(fd, paths[key]) is not None:
-                self.clear_transactions(fd, paths[key])
+                self.clear_transactions(fd, paths[key], relaxed='quarantine' in prior and key != 'original')
         return replacements
 
     def publish_reconciliation(self, repair, name, destination, data, check):
@@ -744,13 +759,13 @@ class Isolation:
         finally:
             os.close(repair)
 
-    def rename(self, fd, source, dest, evidence, phase):
+    def rename(self, fd, source, dest, evidence, phase, relaxed=False):
         self.guard(fd)
         need(exists(fd, dest) is None, 'destination_collision')
         need(exists(fd, source) is not None, 'source_missing')
         need(exists(fd, source).st_dev == os.fstat(fd).st_dev, 'cross_volume')
         verify(fd, source, evidence, self.native)
-        self.clear_transactions(fd, source)
+        self.clear_transactions(fd, source, relaxed)
         self.guard(fd)
         self.fault('before_rename_' + phase)
         self.guard(fd)
@@ -766,7 +781,7 @@ class Isolation:
         self.guard(fd)
 
     def run(self, action, op, *, confirm, portable):
-        need(action in ('preserve', 'park', 'restore', 'recover', 'reconcile'), 'action_invalid')
+        need(action in ('preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile'), 'action_invalid')
         need(confirm == action and portable is True, 'explicit_gate_required')
         paths = self.paths(op)
         self.safety()
@@ -777,7 +792,7 @@ class Isolation:
             self.native.sync(fd)  # establish directory fsync support BEFORE mutation
             if action == 'preserve':
                 need(not any(n.startswith(('.bm-profile-isolation-', 'portable_data.bm-original-',
-                                           'portable_data.bm-qualified-')) for n in os.listdir(fd)),
+                                           'portable_data.bm-qualified-', 'portable_data.bm-evidence-')) for n in os.listdir(fd)),
                      'existing_operation_requires_reconciliation')
                 for k in ('original', 'parked', 'record'):
                     need(exists(fd, paths[k]) is None, 'destination_collision')
@@ -810,19 +825,26 @@ class Isolation:
                     phase = 'preserved'
                 else:
                     rec, index = self.load(journal, op, fd)
+                    paths = rec['paths']          # a quarantined operation retains its evidence location
                     if action != 'recover':
                         verify(fd, paths['original'] if rec['phase'] != 'restored' else paths['active'],
                                rec['original'], self.native)
-                    if action == 'park':
-                        need(rec['phase'] == 'preserved', 'phase_refused')
+                    if action in ('park', 'quarantine'):
+                        quarantine = action == 'quarantine'
+                        need(rec['phase'] == 'preserved' and (quarantine or 'quarantine' not in rec),
+                             'phase_refused')
+                        if quarantine:
+                            paths = self.paths(op, True)
                         need(exists(fd, paths['parked']) is None, 'destination_collision')
-                        self.clear_transactions(fd, paths['active'])
+                        self.clear_transactions(fd, paths['active'], quarantine)
                         fresh = snapshot(fd, paths['active'], self.native, durable=True)
                         need(fresh[digest(b'')]['id'] != rec['original'][digest(b'')]['id'], 'fresh_identity_invalid')
                         intent = dict(rec, phase='parking', fresh=fresh, previous=digest(encoded(rec)))
+                        if quarantine:
+                            intent.update(paths=paths, quarantine=True)
                         self.save(journal, intent, index)
                         rec, index = intent, index + 1
-                        self.rename(fd, paths['active'], paths['parked'], fresh, 'park')
+                        self.rename(fd, paths['active'], paths['parked'], fresh, 'park', quarantine)
                         phase = 'parked'
                     elif action == 'restore':
                         need(rec['phase'] == 'parked', 'phase_refused')
@@ -838,8 +860,12 @@ class Isolation:
                 self.guard(fd)
                 final = dict(rec, phase=phase, previous=digest(encoded(rec)))
                 self.save(journal, final, index)
-                return {'operation': op, 'phase': phase, 'original_verified': True,
-                        'automatic_deletion': False}
+                result = {'operation': op, 'phase': phase, 'original_verified': True,
+                          'automatic_deletion': False}
+                if 'quarantine' in rec:
+                    # Retention is not resolution, success or qualification of the disposable profile.
+                    result.update(quarantined=True, disposable_state_resolved=False, qualification='NOT_ASSESSED')
+                return result
             finally:
                 os.close(journal)
 
@@ -866,9 +892,9 @@ class Isolation:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('preview', 'preserve', 'park', 'restore', 'recover', 'reconcile'))
+    parser.add_argument('action', choices=('preview', 'preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile'))
     parser.add_argument('--operation', required=True, help='32 lowercase hex characters; choose once')
-    parser.add_argument('--confirm', choices=('preserve', 'park', 'restore', 'recover', 'reconcile'))
+    parser.add_argument('--confirm', choices=('preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile'))
     parser.add_argument('--portable', action='store_true')
     args = parser.parse_args(argv)
     try:
