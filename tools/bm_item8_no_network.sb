@@ -1,0 +1,14 @@
+;; PROPOSED enforcement profile for the native Red Light qualification run.
+;; PENDING INDEPENDENT REVIEW. Not yet exercised against Kodi.
+;; Usage (both the pre-restart and post-restart launches, identically):
+;;   sandbox-exec -f tools/bm_item8_no_network.sb \
+;;     "/Applications/Kodi Build Manager Test.app/Contents/MacOS/Kodi" -p
+;; Denies every outbound network operation except to loopback, and denies the
+;; local DNS resolver socket so a name lookup cannot be forwarded on the
+;; process's behalf. Enforcement is by the kernel sandbox, not by observation.
+(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))
+(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
