@@ -35,18 +35,31 @@ prints a value.
   ownership, a validated registry backup, then `begin`/`done` per write.
   `complete` is written only after final verification. A `begin` without `done`
   remains visible as an interrupted write; nothing is guessed or cleaned up.
+* **Publication is descriptor-anchored.** The entry and registry bytes are the ones
+  production `BuildLibrary.register` produced in an isolated scratch library during
+  admission; they are published only through the pinned library descriptor (production
+  `_atomic` writer, under the library lock, registry re-checked immediately before
+  replacement). A pathname substituted after authentication never receives a write.
+  The evidence directory is likewise created through a verified parent descriptor.
 * **Unstage** requires a `complete` journal and re-authenticates the destination
   (identity must equal the journalled one). Paths are rebuilt from fixed rules and
   journal content is never path authority (absolute/traversal paths are refused).
-  Files are *moved* to a new evidence directory; interrupted unstage is tracked
-  (`unstage-intent` / `unstage-begin` / `unstage-done`) and resumes deterministically,
-  refusing when evidence and destination disagree. The registry backup is validated
-  before anything moves.
+  Authority is re-derived, not read from the journal: the fixture is regenerated from
+  the pinned archive, ownership is limited to claimed-absent files whose current bytes
+  equal the canonical fixture bytes, and the registry must equal its exact post-stage
+  content before it is replaced. Files are *moved* to a new evidence directory;
+  interrupted unstage is tracked (`unstage-intent` / `unstage-begin` / `unstage-done`)
+  and a resume first re-verifies every recorded `unstage-done` (evidence bytes and file
+  identity, destination absence, registry phase, evidence-directory identity) before
+  any new mutation. `unstage-complete` follows a full final verification.
+  *Simpler alternative for Supervisor decision:* drop `unstage` and restore by renaming
+  the preserved original back (section 5). It would remove this recovery machinery but
+  changes the current contract, so it was not applied.
 
 Limitation: a hostile same-user process swapping a verified directory between a check
 and the next call is detected at the next write and at completion, not prevented.
 Demonstrated only in isolated temporary directories: `tests/test_item8_transfer.py`
-(31 tests, including an adversarial regression for each reviewed blocker).
+(38 tests, including an adversarial regression for each reviewed blocker).
 
 ## 2. Fake-value decision (proposed variant, `tools/bm_item8_fixture_variant.py`)
 

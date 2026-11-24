@@ -21,6 +21,7 @@ SELECTION = b'{"opaque":"selection-bytes"}'
 APPLIED = b'{"opaque":"applied-bytes"}'
 PUBLICATION = b'{"opaque":"publication-bytes"}'
 AD = 'addon_data/script.build.manager'
+DIGESTS = {h for _v, h in base.PACKAGES.values()}
 
 
 def sha(b):
@@ -463,15 +464,14 @@ class TransferTests(unittest.TestCase):
         self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
 
     def test_interrupted_registration_leaves_open_begin_records_and_evidence(self):
-        real = BuildLibrary.register
-        dest_root = str(self.lib)
+        real = t._create_at
 
-        def boom(this, *a, **k):
-            if this.root == dest_root:
-                raise RuntimeError('boom')
-            return real(this, *a, **k)
+        def boom(dirfd, name, data, mode=0o600):
+            if len(name) == 69 and name[:-5] not in DIGESTS:      # the entry file
+                raise OSError('boom')
+            return real(dirfd, name, data, mode)
 
-        with patch.object(BuildLibrary, 'register', boom):
+        with patch.object(t, '_create_at', boom):
             with self.assertRaises(t.StagingIncomplete):
                 self.stage()
         recs = self.records()
@@ -485,50 +485,160 @@ class TransferTests(unittest.TestCase):
 
     def test_interrupted_unstage_is_tracked_and_resumes_without_guessing(self):
         self.stage()
-        real_unlink = os.unlink
-        count = []
-
-        def flaky(path, *a, **k):
-            if k.get('dir_fd') is not None:
-                count.append(path)
-                if len(count) == 3:
-                    raise OSError('interrupted')
-            return real_unlink(path, *a, **k)
-
-        with patch.object(t.os, 'unlink', flaky):
-            with self.assertRaises(OSError):
-                self.unstage()
+        self._interrupt_unstage(3)
         kinds = [r['kind'] for r in self.records()]
         self.assertIn('unstage-intent', kinds)
         self.assertNotIn('unstage-complete', kinds)
-        self.assertNotEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)   # registry not yet restored
-        # resume: no new evidence directory is needed, nothing is guessed
-        self.unstage(ev='ignored')
+        self.unstage(ev='ignored')                                   # resume: same evidence directory
         self.assertEqual(self.records()[-1]['kind'], 'unstage-complete')
         self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
         self.assertEqual(len(list((self.tmp / 'evidence').iterdir())), 15)
         self.assertFalse((self.tmp / 'ignored').exists())
 
-    def test_resume_refuses_when_evidence_and_destination_disagree(self):
+    # ---- second correction: write-time confinement, exact registry state, resume verification ----
+    def _swap_library(self):
+        """Replace the library directory with a different real directory holding a copy.
+
+        Returns (path, snapshot) where snapshot is the replacement's exact content at swap time."""
+        lib = self.user / AD / 'build-library'
+        moved = self.user / AD / 'build-library.original'
+        os.rename(lib, moved)
+        shutil.copytree(moved, lib)
+        return lib, self._snap(lib)
+
+    @staticmethod
+    def _snap(root):
+        return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob('*'))}
+
+    def test_library_directory_replaced_immediately_before_registration_is_never_written(self):
+        reg_real, create_real, state = BuildLibrary.register, t._create_at, {}
+        dest_root = str(self.lib)
+        entry_name = None
+
+        def swap_once():
+            if 'replacement' not in state:
+                state['replacement'] = self._swap_library()   # after the pre-write identity check
+
+        def swap_then_register(this, *a, **k):                 # pre-correction write path
+            if this.root == dest_root:
+                swap_once()
+            return reg_real(this, *a, **k)
+
+        def swap_then_create(dirfd, name, data, mode=0o600):  # corrected write path: the entry file
+            if len(name) == 69 and name.endswith('.json') and name[:-5] not in DIGESTS:
+                swap_once()
+            return create_real(dirfd, name, data, mode)
+
+        with patch.object(BuildLibrary, 'register', swap_then_register), patch.object(t, '_create_at', swap_then_create):
+            with self.assertRaises((t.TransferRefused, t.StagingIncomplete)):
+                self.stage()
+        repl, snapshot = state['replacement']
+        self.assertEqual(self._snap(repl), snapshot)               # byte-for-byte unchanged
+        self.assertEqual((repl / 'registry.json').read_bytes(), EMPTY_REGISTRY)
+
+    def test_library_directory_replaced_between_check_and_publication_is_never_written(self):
+        if not hasattr(t, '_atomic'):
+            self.skipTest('pre-correction code has no directory-anchored publication step')
+        real, state = t._atomic, {}
+
+        def swap_then_publish(dirfd, name, data):
+            st, lst = os.fstat(dirfd), os.lstat(self.lib)
+            if name == 'registry.json' and 'replacement' not in state and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino):
+                state['replacement'] = self._swap_library()
+            return real(dirfd, name, data)
+
+        with patch.object(t, '_atomic', swap_then_publish):
+            with self.assertRaises((t.TransferRefused, t.StagingIncomplete)):
+                self.stage()
+        repl, snapshot = state['replacement']
+        self.assertEqual(self._snap(repl), snapshot)
+        self.assertEqual((repl / 'registry.json').read_bytes(), EMPTY_REGISTRY)
+
+    def test_evidence_directory_is_created_only_through_a_verified_parent(self):
         self.stage()
-        real_unlink = os.unlink
-        count = []
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        os.symlink(outside, self.tmp / 'evlink')
+        with self.assertRaises(t.TransferRefused):
+            t.unstage(self.tmp / 'j', self.user, self.tmp / 'evlink' / 'ev', **self.kw)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse(any(r['kind'] == 'unstage-intent' for r in self.records()))
 
-        def flaky(path, *a, **k):
-            if k.get('dir_fd') is not None:
-                count.append(path)
-                if len(count) == 2:
-                    raise OSError('interrupted')
-            return real_unlink(path, *a, **k)
+    def test_registry_metadata_modified_after_staging_blocks_unstage_and_is_preserved(self):
+        self.stage()
+        path = self.lib / 'registry.json'
+        raw = json.loads(path.read_text())
+        key = next(iter(raw['entries']))
+        raw['entries'][key]['display_name'] = 'operator edit'
+        edited = json.dumps(raw).encode()
+        path.write_bytes(edited)
+        before = self.tree()
+        with self.assertRaisesRegex(t.TransferRefused, 'UNSTAGE_STATE_NOT_AS_STAGED'):
+            self.unstage()
+        self.assertEqual(path.read_bytes(), edited)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse((self.tmp / 'evidence').exists())
 
-        with patch.object(t.os, 'unlink', flaky):
+    def test_file_ownership_claims_in_a_resealed_journal_cannot_move_non_canonical_files(self):
+        self.stage(name='j1')
+        self.stage(self.var_src, name='j2', admit_variant=True)       # shared artifacts are 'identical' here
+        art = self.user / AD / 'frozen-artifacts' / 'artifacts'
+        digest = base.PACKAGES['script.module.certifi'][1]
+        target = art / (digest + '.zip')
+        target.write_bytes(b'operator-modified shared artifact')
+        rel = AD + '/frozen-artifacts/artifacts/' + digest + '.zip'
+
+        def claim(recs):
+            recs[0]['plan'][rel] = 'absent'
+        self.rewrite_journal('j2', claim)
+        with self.assertRaises(t.TransferRefused):
+            self.unstage('j2', 'ev2')
+        self.assertEqual(target.read_bytes(), b'operator-modified shared artifact')
+
+    def _interrupt_unstage(self, fail_on):
+        """Fail the ``fail_on``-th file move; earlier moves are complete and journalled."""
+        real, count = t._move_one, []
+
+        def flaky(*a, **k):
+            count.append(1)
+            if len(count) == fail_on:
+                raise OSError('interrupted')
+            return real(*a, **k)
+
+        with patch.object(t, '_move_one', flaky):
             with self.assertRaises(OSError):
                 self.unstage()
-        saved = sorted((self.tmp / 'evidence').iterdir())[1]
-        saved.write_bytes(b'diverged')
+
+    def test_resume_refuses_when_a_completed_move_s_saved_evidence_was_modified(self):
+        self.stage()
+        self._interrupt_unstage(3)
+        done = [r['rel'] for r in self.records() if r['kind'] == 'unstage-done']
+        self.assertTrue(done)
+        first = sorted((self.tmp / 'evidence').iterdir())[0]
+        first.write_bytes(b'modified evidence')
         with self.assertRaises(t.TransferRefused):
             self.unstage()
-        self.assertEqual(saved.read_bytes(), b'diverged')                    # evidence preserved
+        self.assertEqual(first.read_bytes(), b'modified evidence')
+        self.assertNotIn('unstage-complete', [r['kind'] for r in self.records()])
+
+    def test_resume_refuses_when_a_completed_move_reappears_or_registry_phase_is_wrong(self):
+        self.stage()
+        self._interrupt_unstage(3)
+        done = [r['rel'] for r in self.records() if r['kind'] == 'unstage-done'][0]
+        recreated = self.user / done
+        recreated.parent.mkdir(parents=True, exist_ok=True)
+        recreated.write_bytes(b'something new appeared here')
+        with self.assertRaises(t.TransferRefused):
+            self.unstage()
+        self.assertEqual(recreated.read_bytes(), b'something new appeared here')
+
+    def test_resume_with_intact_evidence_completes_after_full_reverification(self):
+        self.stage()
+        self._interrupt_unstage(3)
+        self.unstage()
+        self.assertEqual(self.records()[-1]['kind'], 'unstage-complete')
+        self.assertEqual((self.lib / 'registry.json').read_bytes(), EMPTY_REGISTRY)
+        self.assertEqual(len(list((self.tmp / 'evidence').iterdir())), 15)
 
 
 if __name__ == '__main__':

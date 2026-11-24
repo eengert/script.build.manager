@@ -29,6 +29,7 @@ write and on completion, which detects (not prevents) such a swap.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -44,7 +45,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from resources.lib.artifacts import ArtifactStore
-from resources.lib.build_library import BuildLibrary
+from resources.lib.build_library import BuildLibrary, _atomic, _encode
 from resources.lib.private_overlay import PrivateOverlayStore, _canonical_json
 
 TEST_APP = '/Applications/Kodi Build Manager Test.app'
@@ -627,7 +628,8 @@ def stage(source, userdata, journal, *, expected_device_uuid, admit_variant=Fals
                 continue
             _write_file(dest, journal, rel, data)
         _register(dest, journal, info, plan)
-        _verify_state(dest, journal, final=True)
+        _, canonical = _trusted(journal, info)
+        _verify_state(dest, journal, info, canonical, final=True)
         journal.append(kind='complete')
         return {'entry_id': info['entry_id'], 'policy': info['policy'],
                 'created_files': sum(1 for r in journal.find('done'))}
@@ -667,33 +669,73 @@ def _write_file(dest, journal, rel, data):
     journal.append(kind='done', rel=rel, sha=_sha(data))
 
 
+def _post_registry(pre_bytes, info):
+    """The exact registry bytes production registration would publish for this entry."""
+    entries = dict(_registry_entries(pre_bytes))
+    entries[info['entry_id']] = _registry_entries(info['registry'])[info['entry_id']]
+    return _encode({'schema_version': 1, 'entries': entries})
+
+
+def _lib_lock(lib_fd, *, create):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT | os.O_EXCL if create else 0)
+    fd = os.open('library.lock', flags, 0o600, dir_fd=lib_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            _refuse('FILE_UNSAFE')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _register(dest, journal, info, plan):
-    dest.verify()
+    """Publish the entry through the PINNED library descriptor only.
+
+    The entry and registry bytes are exactly what production ``BuildLibrary.register``
+    produced in an isolated scratch library during admission (``_expected_material``);
+    publication uses the production ``_atomic`` writer on a descriptor, so a pathname
+    substituted after authentication can never receive a write.
+    """
+    rec = _intent(journal)
+    lib = dest.fds['library']
     entry_rel = _AD + '/build-library/builds/%s.json' % info['entry_id']
-    journal.append(kind='begin', rel=entry_rel, sha=_sha(info['envelope']))
-    journal.append(kind='begin', rel=_AD + '/build-library/registry.json', sha='')
     lock_rel = _AD + '/build-library/library.lock'
-    if plan[lock_rel] == 'absent':
-        journal.append(kind='begin', rel=lock_rel, sha=EMPTY_SHA)
-    with tempfile.TemporaryDirectory(prefix='bm-transfer-', dir=str(Path(journal.path))) as scratch:
-        envelope = json.loads(info['envelope'])
-        scratch = Path(scratch)
-        (scratch / 'manifest.json').write_text(json.dumps(envelope['manifest']))
-        (scratch / 'frozen.json').write_text(json.dumps(envelope['frozen']))
-        (scratch / 'packages').mkdir()
-        entry = BuildLibrary(dest.paths['library']).register(
-            str(scratch / 'manifest.json'), str(scratch / 'frozen.json'), str(scratch / 'packages'))
-    if entry.entry_id != info['entry_id']:
-        raise StagingIncomplete('ENTRY_ID_DIVERGED')
+    reg_rel = _AD + '/build-library/registry.json'
     dest.verify()
-    after = _registry_entries(dest.read(_AD + '/build-library/registry.json'))
-    expected = set(_intent(journal)['pre_entries']) | {info['entry_id']}
-    if set(after) != expected:
-        raise StagingIncomplete('REGISTRY_UNEXPECTED')
+    journal.append(kind='begin', rel=entry_rel, sha=_sha(info['envelope']))
+    journal.append(kind='begin', rel=reg_rel, sha='')
+    owns_lock = plan[lock_rel] == 'absent'
+    if owns_lock:
+        journal.append(kind='begin', rel=lock_rel, sha=EMPTY_SHA)
+    lock = _lib_lock(lib, create=owns_lock)
+    try:
+        pre = _read_at(lib, 'registry.json')
+        if pre is None or _sha(pre) != rec['pre_registry_sha']:
+            _refuse('REGISTRY_CHANGED')
+        post = _post_registry(pre, info)
+        try:
+            os.mkdir('builds', 0o700, dir_fd=lib)
+        except FileExistsError:
+            pass
+        try:
+            builds = os.open('builds', _DIR, dir_fd=lib)
+        except OSError:
+            _refuse('PATH_UNSAFE')
+        try:
+            _create_at(builds, info['entry_id'] + '.json', info['envelope'])
+        finally:
+            os.close(builds)
+        dest.verify()
+        if _sha(_read_at(lib, 'registry.json')) != rec['pre_registry_sha']:
+            _refuse('REGISTRY_CHANGED')
+        _atomic(lib, 'registry.json', post)
+    finally:
+        os.close(lock)
+    dest.verify()
     journal.append(kind='done', rel=entry_rel, sha=_sha(dest.read(entry_rel)))
-    journal.append(kind='done', rel=_AD + '/build-library/registry.json',
-                   sha=_sha(dest.read(_AD + '/build-library/registry.json')))
-    if plan[lock_rel] == 'absent':
+    journal.append(kind='done', rel=reg_rel, sha=_sha(dest.read(reg_rel)))
+    if owns_lock:
         journal.append(kind='done', rel=lock_rel, sha=_sha(dest.read(lock_rel)))
 
 
@@ -708,36 +750,54 @@ def _intent(journal):
     return rec
 
 
-def _created(rec):
-    """Files this operation created: plan ownership 'absent' only, never 'identical'."""
-    return sorted(rel for rel, own in rec['plan'].items() if own == 'absent')
+_POLICY = {'sentinel-only': 'sentinel', 'mdblist.user-variant-PENDING-REVIEW': 'variant'}
 
 
-def _verify_state(dest, journal, *, final):
+def _trusted(journal, info=None):
+    """Authority comes from regenerated fixture material, never from journal assertions.
+
+    Returns (info, {rel: canonical bytes}) after proving the journal names exactly that
+    fixture and only canonical fixture paths.
+    """
+    rec = _intent(journal)
+    if info is None:
+        if rec['policy'] not in _POLICY:
+            _refuse('JOURNAL_INVALID')
+        info = _expected_material(_POLICY[rec['policy']])
+    if (rec['entry_id'], rec['overlay_id'], rec['build_id'], rec['build_version'], rec['policy']) != (
+            info['entry_id'], info['overlay_id'], info['build_id'], info['build_version'], info['policy']):
+        _refuse('JOURNAL_FIXTURE_MISMATCH')
+    canonical = dict(_planned_files(info))
+    canonical[_AD + '/build-library/library.lock'] = b''
+    if rec['files'] != {rel: _sha(data) for rel, data in _planned_files(info)}:
+        _refuse('JOURNAL_FIXTURE_MISMATCH')
+    if not set(rec['plan']) <= set(canonical):
+        _refuse('JOURNAL_PATH_INVALID')
+    return info, canonical
+
+
+def _created(rec, canonical):
+    """Files this operation may own: claimed 'absent' AND canonical. Registry excluded."""
+    return sorted(rel for rel, own in rec['plan'].items() if own == 'absent' and rel in canonical)
+
+
+def _verify_state(dest, journal, info, canonical, *, final):
     rec = _intent(journal)
     dest.verify()
     problems = []
-    done = {r['rel']: r['sha'] for r in journal.find('done')}
-    for rel in _created(rec):
+    for rel in _created(rec, canonical):
         data = dest.read(rel) if dest.exists(rel) else None
-        want = done.get(rel)
-        if rel.endswith('/registry.json'):
-            continue
-        if data is None or want is None or _sha(data) != want:
+        if data is None or data != canonical[rel]:
             problems.append('CREATED_FILE:' + rel)
     for name, digest in rec['pre_protected'].items():
         data = _lib_file(dest, name)
         if (None if data is None else _sha(data)) != digest:
             problems.append('PROTECTED_STATE_CHANGED:' + name)
-    entries = _registry_entries(dest.read(_AD + '/build-library/registry.json'))
-    if not set(rec['pre_entries']) <= set(entries) or rec['entry_id'] not in entries:
-        problems.append('LIBRARY_ENTRIES_WRONG')
-    overlay = PrivateOverlayStore(dest.userdata).load(rec['overlay_id'])
-    if (_canonical_json(overlay.to_dict()) + '\n').encode() != dest.read(_AD + '/private_overlays/%s.json' % rec['overlay_id']):
-        problems.append('OVERLAY_DIVERGED')
-    if problems:
-        if final:
-            raise StagingIncomplete('POST_VERIFY:' + ','.join(sorted(set(problems))))
+    backup, _entries = _load_backup(journal, rec)
+    if dest.read(_AD + '/build-library/registry.json') != _post_registry(backup, info):
+        problems.append('REGISTRY_NOT_AS_STAGED')
+    if problems and final:
+        raise StagingIncomplete('POST_VERIFY:' + ','.join(sorted(set(problems))))
     return sorted(set(problems))
 
 
@@ -751,89 +811,11 @@ def verify_staged(journal, userdata, *, expected_device_uuid, isolated_root=None
             _refuse('DEST_IDENTITY_CHANGED')
         if not j.find('complete'):
             return ['STAGE_NOT_COMPLETE']
-        return _verify_state(dest, j, final=False)
+        info, canonical = _trusted(j)
+        return _verify_state(dest, j, info, canonical, final=False)
     finally:
         j.close()
         dest.close()
-
-
-# ----------------------------------------------------------------------------- unstage
-def unstage(journal, userdata, evidence_dir, *, expected_device_uuid, isolated_root=None,
-            process_probe=_kodi_running):
-    """Exact, resumable reversal of a COMPLETE stage. Moves, never deletes; never guesses."""
-    j = _Journal(journal, create=False)
-    dest = Destination(userdata, expected_device_uuid=expected_device_uuid, isolated_root=isolated_root,
-                       process_probe=process_probe)
-    try:
-        rec = _intent(j)
-        if not j.find('complete') or j.find('unstage-complete'):
-            _refuse('UNSTAGE_NOT_APPLICABLE')
-        if dest.identity != rec['identity'] or dest.paths != rec['paths'] or dest.uuid != rec['device_uuid']:
-            _refuse('DEST_IDENTITY_CHANGED')
-        _load_backup(j, rec)                      # validate before anything is moved
-        resuming = bool(j.find('unstage-intent'))
-        files = [r for r in _created(rec) if not r.endswith('/registry.json')]
-        if resuming:
-            evidence_dir = Path(j.find('unstage-intent')[0]['evidence'])
-        else:
-            problems = _verify_state(dest, j, final=False)
-            if problems:
-                _refuse('UNSTAGE_STATE_NOT_AS_STAGED')
-            evidence_dir = Path(evidence_dir)
-            if (not evidence_dir.is_absolute() or str(evidence_dir).startswith(str(dest.portable) + os.sep)
-                    or os.path.lexists(evidence_dir)):
-                _refuse('EVIDENCE_PATH_INVALID')
-            os.mkdir(evidence_dir, 0o700)
-            j.append(kind='unstage-intent', evidence=str(evidence_dir), files=files)
-        parent = _open_dir(evidence_dir.parent)
-        try:
-            ev = os.open(evidence_dir.name, _DIR, dir_fd=parent)
-        except OSError:
-            _refuse('EVIDENCE_PATH_INVALID')
-        finally:
-            os.close(parent)
-        try:
-            for index, rel in enumerate(files):
-                _move_one(dest, j, ev, index, rel, rec)
-            _restore_registry(dest, j, rec)
-        finally:
-            os.close(ev)
-        j.append(kind='unstage-complete')
-        return {'moved': len(files), 'registry_restored': True}
-    finally:
-        j.close()
-        dest.close()
-
-
-def _move_one(dest, j, ev, index, rel, rec):
-    done = {r['rel']: r['sha'] for r in j.find('done')}
-    want = done.get(rel)
-    name = '%03d-%s' % (index, rel.rsplit('/', 1)[1])
-    if any(r.get('rel') == rel for r in j.find('unstage-done')):
-        return
-    dest.verify()
-    present = dest.exists(rel)
-    saved = _read_at(ev, name) if _exists_at(ev, name) else None
-    if want is None:
-        _refuse('JOURNAL_INVALID')
-    if present:
-        data = dest.read(rel)
-        if _sha(data) != want:
-            _refuse('UNSTAGE_STATE_NOT_AS_STAGED')
-        if saved is not None and saved != data:
-            _refuse('EVIDENCE_DIVERGED')
-        j.append(kind='unstage-begin', rel=rel)
-        if saved is None:
-            _create_at(ev, name, data)
-        d, base = dest.sub(rel)
-        try:
-            os.unlink(base, dir_fd=d)
-            os.fsync(d)
-        finally:
-            os.close(d)
-    elif saved is None or _sha(saved) != want:
-        _refuse('UNSTAGE_AMBIGUOUS_FILE')
-    j.append(kind='unstage-done', rel=rel)
 
 
 def _load_backup(j, rec):
@@ -854,22 +836,155 @@ def _load_backup(j, rec):
     return backup, entries
 
 
-def _restore_registry(dest, j, rec):
+# ----------------------------------------------------------------------------- unstage
+def _ev_name(index, rel):
+    return '%03d-%s' % (index, rel.rsplit('/', 1)[1])
+
+
+def _open_evidence(path, *, create):
+    """Evidence directory reached only through a verified parent descriptor."""
+    path = Path(path)
+    if not path.is_absolute():
+        _refuse('EVIDENCE_PATH_INVALID')
+    parent = _open_dir(path.parent)
+    try:
+        if create:
+            if _exists_at(parent, path.name):
+                _refuse('EVIDENCE_PATH_INVALID')
+            os.mkdir(path.name, 0o700, dir_fd=parent)
+            os.fsync(parent)
+        try:
+            return os.open(path.name, _DIR, dir_fd=parent)
+        except OSError:
+            _refuse('EVIDENCE_PATH_INVALID')
+    finally:
+        os.close(parent)
+
+
+def unstage(journal, userdata, evidence_dir, *, expected_device_uuid, isolated_root=None,
+            process_probe=_kodi_running):
+    """Exact, resumable reversal of a COMPLETE stage. Moves, never deletes; never guesses.
+
+    Every precondition is re-derived: the fixture from the pinned archive, file ownership
+    from canonical bytes, and the registry from its exact post-stage content. A resumed
+    run first re-verifies everything already recorded as done, before any new mutation.
+    """
+    j = _Journal(journal, create=False)
+    dest = Destination(userdata, expected_device_uuid=expected_device_uuid, isolated_root=isolated_root,
+                       process_probe=process_probe)
+    ev = None
+    try:
+        rec = _intent(j)
+        if not j.find('complete') or j.find('unstage-complete'):
+            _refuse('UNSTAGE_NOT_APPLICABLE')
+        if dest.identity != rec['identity'] or dest.paths != rec['paths'] or dest.uuid != rec['device_uuid']:
+            _refuse('DEST_IDENTITY_CHANGED')
+        info, canonical = _trusted(j)
+        backup, _entries = _load_backup(j, rec)
+        post = _post_registry(backup, info)
+        files = _created(rec, canonical)
+        intents = j.find('unstage-intent')
+        if intents:
+            ev = _open_evidence(intents[0]['evidence'], create=False)
+            if _ident(ev) != intents[0]['evidence_identity'] or intents[0]['files'] != files:
+                _refuse('EVIDENCE_DIVERGED')
+            _reconcile(dest, j, ev, files, canonical, backup, post)
+        else:
+            if _verify_state(dest, j, info, canonical, final=False):
+                _refuse('UNSTAGE_STATE_NOT_AS_STAGED')
+            evidence_dir = Path(evidence_dir)
+            if str(evidence_dir).startswith(str(dest.portable) + os.sep):
+                _refuse('EVIDENCE_PATH_INVALID')
+            ev = _open_evidence(evidence_dir, create=True)
+            j.append(kind='unstage-intent', evidence=str(evidence_dir), evidence_identity=_ident(ev), files=files)
+        reg_rel = _AD + '/build-library/registry.json'
+        if not any(r.get('rel') == reg_rel for r in j.find('unstage-done')):
+            _restore_registry(dest, j, backup, post)
+        done = {r['rel'] for r in j.find('unstage-done')}
+        for index, rel in enumerate(files):
+            if rel not in done:
+                _move_one(dest, j, ev, index, rel, canonical[rel])
+        _reconcile(dest, j, ev, files, canonical, backup, post, final=True)
+        j.append(kind='unstage-complete')
+        return {'moved': len(files), 'registry_restored': True}
+    finally:
+        if ev is not None:
+            os.close(ev)
+        j.close()
+        dest.close()
+
+
+def _reconcile(dest, j, ev, files, canonical, backup, post, *, final=False):
+    """Verification only. Each recorded 'unstage-done' must still be true; pending work is consistent."""
+    dest.verify()
+    done = {r['rel']: r for r in j.find('unstage-done')}
+    begun = {r['rel'] for r in j.find('unstage-begin')}
+    for index, rel in enumerate(files):
+        want, name = canonical[rel], _ev_name(index, rel)
+        present = dest.exists(rel)
+        saved = _read_at(ev, name) if _exists_at(ev, name) else None
+        if rel in done:
+            if present or saved != want:
+                _refuse('UNSTAGE_RESUME_STATE_INVALID')
+            st = os.stat(name, dir_fd=ev, follow_symlinks=False)
+            if [st.st_dev, st.st_ino] != done[rel]['ident']:
+                _refuse('UNSTAGE_RESUME_STATE_INVALID')
+        elif final:
+            _refuse('UNSTAGE_INCOMPLETE')
+        elif present:
+            if dest.read(rel) != want or (saved is not None and saved != want):
+                _refuse('UNSTAGE_RESUME_STATE_INVALID')
+        elif rel not in begun or saved != want:
+            _refuse('UNSTAGE_AMBIGUOUS_FILE')
+    current = dest.read(_AD + '/build-library/registry.json')
+    reg_done = any(r.get('rel') == _AD + '/build-library/registry.json' for r in j.find('unstage-done'))
+    if reg_done or final:
+        if current != backup:
+            _refuse('UNSTAGE_RESUME_STATE_INVALID')
+    elif current not in (post, backup):
+        _refuse('UNSTAGE_STATE_NOT_AS_STAGED')
+
+
+def _move_one(dest, j, ev, index, rel, want):
+    name = _ev_name(index, rel)
+    dest.verify()
+    j.append(kind='unstage-begin', rel=rel)
+    if dest.exists(rel):
+        data = dest.read(rel)
+        if data != want:
+            _refuse('UNSTAGE_STATE_NOT_AS_STAGED')
+        if _exists_at(ev, name):
+            if _read_at(ev, name) != want:
+                _refuse('EVIDENCE_DIVERGED')
+        else:
+            _create_at(ev, name, data)
+        d, base = dest.sub(rel)
+        try:
+            os.unlink(base, dir_fd=d)
+            os.fsync(d)
+        finally:
+            os.close(d)
+    elif not _exists_at(ev, name) or _read_at(ev, name) != want:
+        _refuse('UNSTAGE_AMBIGUOUS_FILE')
+    st = os.stat(name, dir_fd=ev, follow_symlinks=False)
+    j.append(kind='unstage-done', rel=rel, ident=[st.st_dev, st.st_ino])
+
+
+def _restore_registry(dest, j, backup, post):
+    """Replace the registry only if it is EXACTLY the post-stage content, rechecked under the lock."""
     reg_rel = _AD + '/build-library/registry.json'
-    if any(r.get('rel') == reg_rel for r in j.find('unstage-done')):
-        return
-    backup, entries = _load_backup(j, rec)
-    current = dest.read(reg_rel)
+    lib = dest.fds['library']
     dest.verify()
     j.append(kind='unstage-begin', rel=reg_rel)
-    if _sha(current) != rec['pre_registry_sha']:
-        extra = set(_registry_entries(current)) - set(entries)
-        if extra != {rec['entry_id']}:
+    lock = _lib_lock(lib, create=False)
+    try:
+        current = _read_at(lib, 'registry.json')
+        if current == post:
+            _atomic(lib, 'registry.json', backup)
+        elif current != backup:
             _refuse('UNSTAGE_STATE_NOT_AS_STAGED')
-        temp = '.registry.restore'
-        _create_at(dest.fds['library'], temp, backup)
-        os.rename(temp, 'registry.json', src_dir_fd=dest.fds['library'], dst_dir_fd=dest.fds['library'])
-        os.fsync(dest.fds['library'])
-    if _sha(dest.read(reg_rel)) != rec['pre_registry_sha']:
+    finally:
+        os.close(lock)
+    if _read_at(lib, 'registry.json') != backup:
         raise StagingIncomplete('REGISTRY_RESTORE_UNVERIFIED')
-    j.append(kind='unstage-done', rel=reg_rel)
+    j.append(kind='unstage-done', rel=reg_rel, ident=[0, 0])
