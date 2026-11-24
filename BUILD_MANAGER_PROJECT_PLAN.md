@@ -13,11 +13,30 @@ Initial macOS beta territory is reached only when all eight evidence items are s
 1. **Clean trustworthy candidate** — one clearly identified product candidate suitable for beta qualification.
 2. **Supported restart/resume/recovery** — the existing Install/Update/Repair restart/resume/recovery implementation, automated coverage, accepted offline validation evidence, and runtime safeguards remain required for initial beta. Ordinary non-restart Install, Update and Repair workflows also remain initial-beta live requirements, including their native UI entry, plan review, explicit operator confirmation, truthful results and error handling. Live native end-to-end restart/resume demonstrations for supported Install, Update or Repair operations that require a genuine Kodi process restart are **NOT YET LIVE-QUALIFIED — DEFERRED TO POST-BETA** (D-030); while deferred, they must not be reported as tested, PASS, complete, operationally qualified, or proven through native Test.app execution. Offline or synthetic evidence is not live qualification. A broken supported operation or discovered safety defect remains an initial-beta blocker, and a restart-required path may not be bypassed or falsely marked successful to satisfy qualification. Advanced interrupted-Create recovery is separately deferred past the initial beta (D-029).
 3. **Frozen install/artifact truth** — frozen software/artifact behavior is validated and reports truthful state.
-4. **Configuration/skin/private resources** — required configuration, skin state, and structured private resources reach their intended state.
+4. **Configuration/skin/private resources** — required configuration, skin state, and structured private resources reach their intended state. Red Light `redlight.settings` restoration additionally requires the native result defined in D-034 and the section below.
 5. **Truthful final validation** — final validation correctly distinguishes success from failure.
 6. **Second reconciliation** — a second run demonstrates idempotence or basic repair/reconciliation behavior.
 7. **No harmful residual state** — normal Kodi is undamaged; no secret/private data is exposed; no unsafe restart, updater quarantine, activation hold, or transaction state remains.
 8. **Complete User-Facing Workflow** — The candidate provides a coherent, remote-friendly Kodi frontend for Create Build, Install Build, Update / Repair Build, Build Status, Settings, and Help / Information. Ordinary native UI workflows for supported Create, selection, plan review, explicit artifact decisions, Build Status, Settings, Help / Information, truthful status/validation, and error handling remain required for initial-beta live qualification through authorized portable Test.app, without host-side harnesses, temporary validation adapters, hand-written manifests, or developer commands. For Install, Update and Repair, ordinary non-restart application remains a live beta requirement with its normal UI entry, plan review, explicit operator confirmation, truthful results and error handling. Meaningful mutations are reviewed and explicitly confirmed before execution; unmanaged add-ons are left alone; private values are never rendered. The existing supported restart/resume implementation and its UI entry paths, accepted offline validation evidence, and runtime safeguards remain required, but they do not establish end-to-end restart/resume usability through native Test.app. Live native end-to-end restart/resume demonstrations for supported Install, Update or Repair operations that require a genuine Kodi process restart are **NOT YET LIVE-QUALIFIED — DEFERRED TO POST-BETA** (D-030); while deferred, they must not be represented as tested, PASS, complete, operationally qualified, or proven through native Test.app execution. A broken supported operation or discovered safety defect remains an initial-beta blocker, and a restart-required path may not be bypassed or falsely marked successful to satisfy qualification. The complete frontend is manually validated in authorized portable Test.app, including Estuary, error states, and second-run/no-op presentation, with durable evidence tied to the exact candidate. Backend qualification alone does not satisfy product beta readiness.
+
+### Red Light restoration is a mandatory native beta result (D-034, 2026-11-24)
+
+Eric requires Red Light 2.6.8 structured private-resource restoration (`redlight.settings`) to be tested and demonstrated natively before the initial macOS beta is accepted. This is a narrow exception to D-030 for this scenario only; D-030 still defers every other restart-producing Install/Update/Repair demonstration. It adds to checklist item 4 and does not weaken any other item. A successful offline fixture transfer, a synthetic restart or an isolated dummy-setting check does not by itself establish complete Red Light restoration.
+
+Required native evidence, reported truthfully as PASS, FAIL or INCONCLUSIVE:
+
+- the exact reviewed Red Light package and Build Manager candidate;
+- a fresh isolated disposable Test.app profile;
+- the supported native Install/restore workflow;
+- the intended Red Light settings applied correctly;
+- the necessary real Kodi restart/relaunch and continuation;
+- private settings verified without disclosure;
+- correct activation, hold and final state;
+- no unrelated configuration damage;
+- the original AF3 profile restored and independently verified;
+- retention of any uncertain or failed evidence.
+
+The existing network, credential, source-admission and router safety requirements are preserved (fake or non-functional values only). Status as of 2026-11-24: not started. Offline staging passed independent review at `9d8c552`; the sandbox launcher at `9f11d46` is PARTIAL and production-blocked.
 
 Normal/live Mac Kodi and Shield testing begins only after item 8 is accepted. Acceptance of item 8 does not itself authorize live access: a subsequent task must explicitly name the target and permitted actions.
 

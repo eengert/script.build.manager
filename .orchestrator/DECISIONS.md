@@ -255,3 +255,17 @@ Eric approved a narrowly controlled exception to the last sentence of D-003 ("In
 **Provenance.** The artifact is stored with source `installed_local_capture` and is never described as an original or repository-verified archive. Create shows a per-add-on consent dialog and reports how many saved add-ons are local copies. Local copies are claimed to be neither original nor portable beyond their checked content.
 
 D-033 authorises no Test.app launch, Kodi or device access, push, merge or release. Native qualification of this step is a separate task after independent review.
+
+## D-034 — Native Red Light settings restoration is a mandatory initial-beta qualification result (2026-11-24)
+
+Eric explicitly decided on November 24, 2026 that Red Light 2.6.8 settings restoration (the structured private resource `redlight.settings`, adapter `redlight.sqlite.settings.v1`) must be tested and demonstrated natively before the initial macOS beta is accepted.
+
+**Scope.** This is a narrow, additive exception to D-030 for this one scenario only. D-030's deferral of live native restart/resume demonstrations for restart-producing Install, Update and Repair operations is unchanged and still applies to every other such path; it is not widened and not removed. D-029, D-032 and D-033 are unchanged.
+
+**Requirement.** Complete Red Light restoration must be shown by a native Test.app result. A successful offline fixture transfer, a synthetic or unit-level restart, or an isolated dummy-setting check does not by itself establish it. The result is reported only as PASS, FAIL or INCONCLUSIVE, truthfully, and never inferred from offline evidence.
+
+**Required native evidence.** (1) The exact reviewed Red Light package and the exact reviewed Build Manager candidate, by identity. (2) A fresh isolated disposable Test.app profile, with the original AF3 portable profile preserved. (3) The supported native Install/restore workflow, not a harness or hand-written substitute. (4) The intended Red Light settings applied correctly. (5) The real Kodi restart and relaunch the supported lifecycle requires, with correct continuation. (6) Private settings verified without disclosure of any private value. (7) Correct activation, hold and final state. (8) No unrelated configuration damage. (9) The original AF3 profile restored and independently verified against its pre-run identity and an independent backup. (10) Retention of uncertain or failed evidence.
+
+**Preserved safety requirements.** Exact-candidate and source admission, the no-network and sandbox requirements, the router and LAN exposure controls, fake or non-functional values only (no real Red Light credentials or account data), no normal Kodi or household-device access, and the protected-state rules (P5, D2 Option A, activation holds, `competing_operation()`, `verify_restart()`) all remain. Offline staging, the sandbox launcher and any profile tooling are preparation, not qualification.
+
+**Status.** Nothing is qualified by this decision. The offline transfer utility passed independent review at `9d8c552`; the sandbox launcher at `9f11d46` is PARTIAL, production-blocked and not independently accepted. This decision authorizes no Test.app launch, profile change, fixture staging, network change, real-device access, push, merge, release or Agent Handoff; each native step needs its own explicit authorization.
