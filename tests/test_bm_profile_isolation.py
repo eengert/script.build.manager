@@ -982,6 +982,177 @@ class QuarantineTests(unittest.TestCase):
         self.verify_at(self.paths['active'], self.before)
 
 
+class QuarantineReconcileTests(unittest.TestCase):
+    """Correction round: torn quarantine intent, and role-based (identity) guard selection."""
+    setUp = IsolationTests.setUp
+    fabricate = IsolationTests.fabricate
+    run_phase = IsolationTests.run_phase
+    fresh = IsolationTests.fresh
+    DIRTY = QuarantineTests.DIRTY
+    dirty = QuarantineTests.dirty
+    snap = QuarantineTests.snap
+    verify_at = QuarantineTests.verify_at
+    evidence_path = QuarantineTests.evidence_path
+
+    def torn_run(self, action, phase, cut):
+        """Run ``action`` but leave its ``phase`` record torn at ``cut`` (int, or marker bytes + extra)."""
+        saved = self.helper.save
+
+        def torn(journal, rec, index):
+            if rec['phase'] != phase:
+                return saved(journal, rec, index)
+            raw = p.encoded(rec)
+            n = cut if isinstance(cut, int) else raw.index(cut[0]) + cut[1]
+            self.torn_bytes = raw[:n]
+            self.torn_index = index
+            fd = os.open('%03d.json' % index, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=journal)
+            try:
+                os.write(fd, self.torn_bytes)
+                self.helper.native.sync(fd, regular=True)
+            finally:
+                os.close(fd)
+            self.helper.native.sync(journal)
+            raise Crash('torn')
+        with mock.patch.object(self.helper, 'save', side_effect=torn):
+            with self.assertRaises(Crash):
+                self.run_phase(action)
+
+    def trees(self):
+        names = [n.name for n in self.parent.glob('portable_data*') if n.is_dir()]
+        with p.directory(self.parent) as fd:
+            return {n: p.snapshot(fd, n, self.helper.native) for n in names}
+
+    def assert_refused_untouched(self, action, code=None):
+        before = self.trees()
+        with mock.patch.object(self.helper.native, 'rename', side_effect=AssertionError('profile moved')):
+            with self.assertRaises((p.Refusal, bm.HelperError, ValueError, OSError)) as ctx:
+                self.run_phase(action)
+        if code:
+            self.assertRegex(str(ctx.exception), code)
+        self.assertEqual(self.trees(), before)
+
+    def arrange_torn_intent(self, cut=64):
+        self.run_phase('preserve')
+        self.dirty()
+        self.dirty_ev = self.snap(self.paths['active'])
+        self.torn_run('quarantine', 'parking', cut)
+
+    # ---- blocker 1 --------------------------------------------------------------------------
+    def test_torn_quarantine_intent_64_bytes_reconciles_only_with_explicit_selection(self):
+        self.arrange_torn_intent(64)
+        self.assertEqual(len(self.torn_bytes), 64)
+        self.assert_refused_untouched('reconcile')                    # unselected: dirty tree refused
+        self.assert_refused_untouched('recover')
+        moves = []
+        real = self.helper.native.rename_between
+        with mock.patch.object(self.helper.native, 'rename', side_effect=AssertionError('profile moved')), \
+                mock.patch.object(self.helper.native, 'rename_between',
+                                  side_effect=lambda *a: (moves.append(a[1:4:2]), real(*a))[1]):
+            result = self.run_phase('reconcile-quarantine')
+        self.assertEqual(result['phase'], 'preserved')
+        self.assertTrue(result['quarantined'])
+        for src, dst in moves:                                         # only journal/reconcile files moved
+            self.assertFalse(src.startswith('portable_data') or dst.startswith('portable_data'))
+        self.verify_at(self.paths['active'], self.dirty_ev)            # nothing moved
+        self.verify_at(self.paths['original'], self.before)
+        fragment = next((self.parent / self.paths['record']).glob('reconcile-*')) / 'quarantine.bin'
+        self.assertEqual(fragment.read_bytes(), self.torn_bytes)       # fragment retained
+        with self.assertRaises(p.Refusal):
+            self.run_phase('park')                                     # not downgradable
+        self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')   # separate confirmed retry
+        self.verify_at(self.evidence_path().name, self.dirty_ev)
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        self.verify_at(self.paths['active'], self.before)
+
+    def test_fragment_matching_only_the_other_intent_refuses(self):
+        # quarantine-only fragment (cut inside the evidence path) vs the ordinary action
+        self.arrange_torn_intent((b'bm-evidence', 12))
+        self.assert_refused_untouched('reconcile')
+        result = self.run_phase('reconcile-quarantine')
+        self.assertEqual(result['phase'], 'preserved')
+
+    def test_ordinary_park_fragment_is_never_reinterpreted_as_quarantine(self):
+        self.run_phase('preserve')
+        self.fresh()                                                   # clean disposable
+        self.torn_run('park', 'parking', (b'bm-qualified', 12))
+        self.assert_refused_untouched('reconcile-quarantine')
+        self.assertEqual(self.run_phase('reconcile')['phase'], 'preserved')
+        self.assertNotIn('quarantine', json.loads(sorted((self.parent / self.paths['record']).glob('*.json'))[-1]
+                                                  .read_bytes()))
+
+    def test_malformed_mismatched_or_ambiguous_topology_refuses(self):
+        self.arrange_torn_intent(64)
+        record = self.parent / self.paths['record'] / ('%03d.json' % self.torn_index)
+        record.write_bytes(b'{"bundle":"zzzz')                         # not a prefix of any proposed intent
+        self.assert_refused_untouched('reconcile-quarantine')
+        record.write_bytes(self.torn_bytes)
+        (self.parent / self.helper.paths(OP, True)['parked']).mkdir()  # destination appeared
+        self.assert_refused_untouched('reconcile-quarantine', 'destination_collision')
+        (self.parent / self.helper.paths(OP, True)['parked']).rmdir()
+        (self.parent / self.paths['parked']).mkdir()
+        self.assert_refused_untouched('reconcile-quarantine')
+        (self.parent / self.paths['parked']).rmdir()
+        victim = next(f for f in (self.parent / self.paths['original']).rglob('*.json') if f.is_file())
+        victim.write_bytes(victim.read_bytes() + b' ')                 # original evidence changed
+        self.assert_refused_untouched('reconcile-quarantine')
+
+    def test_selection_is_refused_for_non_preserved_or_already_flagged_records(self):
+        self.run_phase('preserve')
+        self.dirty()
+        self.run_phase('quarantine')
+        self.assert_refused_untouched('reconcile-quarantine')          # latest record is not a torn preserved
+
+    # ---- blocker 2 --------------------------------------------------------------------------
+    def original_lock(self):
+        lock = self.target.bm_data_dir / 'restart_transaction.lock'
+        lock.write_bytes(b'')
+        lock.chmod(0o600)
+
+    def hold(self, path):
+        import fcntl
+        fd = os.open(str(path), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.addCleanup(os.close, fd)
+
+    def test_torn_restore_completion_with_held_original_lock_refuses(self):
+        self.original_lock()
+        self.run_phase('preserve')
+        self.dirty()
+        self.run_phase('quarantine')
+        self.torn_run('restore', 'restored', 40)
+        self.assertTrue((self.parent / self.paths['active']).is_dir())     # ORIGINAL now at the active path
+        self.hold(self.target.bm_data_dir / 'restart_transaction.lock')
+        self.assert_refused_untouched('reconcile', 'lock|transaction|temporarily')
+        self.assertFalse(list((self.parent / self.paths['record']).glob('reconcile-*/plan.json')))
+
+    def test_strict_original_checks_at_preserved_and_active_paths(self):
+        self.original_lock()
+        self.run_phase('preserve')
+        self.dirty()
+        self.torn_run('quarantine', 'parking', 64)
+        # original at its PRESERVED path with a held lock: reconcile-quarantine must refuse
+        self.hold(self.parent / self.paths['original'] / 'userdata/addon_data/script.build.manager/'
+                  / 'restart_transaction.lock')
+        self.assert_refused_untouched('reconcile-quarantine', 'lock|transaction|temporarily')
+
+    def test_relaxation_follows_verified_identity_not_pathname(self):
+        self.run_phase('preserve')
+        self.dirty()
+        self.run_phase('quarantine')
+        self.torn_run('restore', 'restoring', 64)
+        # an unknown dirty tree appears at the active path: ambiguous, refuse, retain everything
+        self.fresh()
+        (self.target.bm_data_dir / 'activation_hold.json').write_bytes(b'unknown')
+        self.assert_refused_untouched('reconcile')
+        self.assert_refused_untouched('recover')
+        # the verified disposable evidence is still relaxed: a clean active absent -> reconciles
+        import shutil
+        shutil.rmtree(self.target.portable_data)                       # scratch fixture only
+        self.assertEqual(self.run_phase('reconcile')['phase'], 'parked')
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        self.verify_at(self.paths['active'], self.before)
+
+
 class BF4Tests(unittest.TestCase):
     setUp = IsolationTests.setUp
     fabricate = IsolationTests.fabricate

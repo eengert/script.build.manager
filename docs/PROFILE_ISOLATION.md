@@ -97,9 +97,25 @@ python3 tools/bm_profile_isolation.py quarantine --operation ID --confirm quaran
   on a quarantined operation with the same non-renaming rules, with the relaxation applied only
   to the disposable tree. An interrupted quarantine that never renamed reverts to `preserved`
   and may only be retried as `quarantine`, never downgraded to `park`.
-* Limitation: a torn **intent** record for a quarantine (the `parking` record) is reconciled from
-  the unflagged `preserved` record, whose strict guard refuses a dirty active tree, so that one case
-  stops with all trees and records retained (truthful STOP) rather than guessing.
+* **Guard policy follows verified tree identity and role, never the pathname.** Only the tree whose
+  root identity equals the recorded disposable (`fresh`) evidence, and differs from the original, is
+  relaxed. The preserved original is strict everywhere it can be: at its preserved location, at the
+  restored `portable_data` location, and during torn-intent and torn-completion reconciliation (a
+  held or substituted original coordinator lock refuses). A record carrying `quarantine` must name
+  distinct, present `original` and `fresh` identities; an unknown tree is strict and refuses.
+* **Torn quarantine intent.** If the `parking` intent of a `quarantine` was torn before the rename,
+  `reconcile-quarantine --confirm reconcile-quarantine --portable` reconciles it. The operator's
+  choice of action is the selection between an ordinary park intent and a quarantine intent: plain
+  `reconcile` only accepts a fragment that is a byte prefix of the park intent and keeps the strict
+  guard (it refuses a dirty tree and never produces a quarantine record); `reconcile-quarantine`
+  only accepts an unflagged `preserved` prefix, a fragment that is an exact byte prefix of the
+  proposed canonical quarantine intent, a verified original, a distinct stopped disposable active
+  tree and both destinations absent. A short fragment (for example 64 bytes) matches both intents,
+  which is why the choice must be explicit. No profile is renamed during reconciliation; the torn
+  fragment is retained as `quarantine.bin` by the existing machinery and the journal then holds the
+  flagged `parking` and `preserved` records. The rename is a separately confirmed `quarantine`, and
+  the flagged operation can never be downgraded to `park`. A pending plan must be resumed with the
+  same selection.
 
 ## Guards and guarantees
 

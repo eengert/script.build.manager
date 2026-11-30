@@ -458,6 +458,9 @@ class Isolation:
             flagged = 'quarantine' in rec
             need(not flagged or (rec['quarantine'] is True and rec['phase'] not in ('prepared', 'cancelled')),
                  'record_invalid')
+            if flagged:        # the role-bearing identities must exist and be distinct
+                need(rec['fresh'] is not None and rec['original'] is not None and
+                     rec['fresh'][digest(b'')]['id'] != rec['original'][digest(b'')]['id'], 'record_invalid')
             if prior and 'quarantine' in prior:
                 need(flagged, 'record_binding_invalid')            # the flag never disappears
             elif flagged:
@@ -568,8 +571,10 @@ class Isolation:
                 os.close(repair)
         return rec, index
 
-    def derive_replacement(self, fd, prior, raw):
+    def derive_replacement(self, fd, prior, raw, quarantine=False):
         paths = prior['paths']
+        if quarantine:   # explicit operator selection; only an unflagged preserved record can be reinterpreted
+            need(prior['phase'] == 'preserved' and 'quarantine' not in prior, 'phase_refused')
         if prior['phase'] in ('prepared', 'parking', 'restoring'):
             phase = self.recover(fd, prior)
             replacements = [dict(prior, phase=phase, previous=digest(encoded(prior)))]
@@ -577,6 +582,8 @@ class Isolation:
             verify(fd, paths['original'], prior['original'], self.native)
             need(exists(fd, paths['parked'] if prior['phase'] == 'preserved' else paths['active'])
                  is None, 'recovery_ambiguous')
+            if quarantine:
+                need(exists(fd, self.paths(prior['operation'], True)['parked']) is None, 'destination_collision')
             if prior['phase'] == 'preserved':
                 fresh = snapshot(fd, paths['active'], self.native, durable=True)
                 if prior['fresh'] is not None:
@@ -584,6 +591,8 @@ class Isolation:
                 need(fresh[digest(b'')]['id'] != prior['original'][digest(b'')]['id'],
                      'fresh_identity_invalid')
                 intent = dict(prior, phase='parking', fresh=fresh, previous=digest(encoded(prior)))
+                if quarantine:
+                    intent.update(paths=self.paths(prior['operation'], True), quarantine=True)
             else:
                 verify(fd, paths['parked'], prior['fresh'], self.native)
                 intent = dict(prior, phase='restoring', previous=digest(encoded(prior)))
@@ -600,9 +609,21 @@ class Isolation:
             pass
         else:
             raise Refusal('trailing_record_not_torn')
+        original_id = prior['original'][digest(b'')]['id']
+        fresh_id = prior['fresh'][digest(b'')]['id'] if prior['fresh'] else None
         for key in ('active', 'original', 'parked'):
-            if exists(fd, paths[key]) is not None:
-                self.clear_transactions(fd, paths[key], relaxed='quarantine' in prior and key != 'original')
+            tree = exists(fd, paths[key])
+            if tree is None:
+                continue
+            # Relaxation follows the verified IDENTITY and role of the tree, never its pathname:
+            # the original is always strict, wherever it currently is.
+            tid, relaxed = identity(tree), False
+            if tid != original_id:
+                if 'quarantine' in prior:
+                    relaxed = tid == fresh_id
+                elif quarantine:
+                    relaxed = key == 'active' and fresh_id is None
+            self.clear_transactions(fd, paths[key], relaxed)
         return replacements
 
     def publish_reconciliation(self, repair, name, destination, data, check):
@@ -651,7 +672,7 @@ class Isolation:
         self.native.sync(destination)
         self.fault('after_sync_reconciliation_' + name)
 
-    def reconcile(self, journal, op, fd):
+    def reconcile(self, journal, op, fd, quarantine=False):
         names, repairs = self.inventory(journal)
         pending = []
         for name in repairs:
@@ -694,7 +715,7 @@ class Isolation:
         if exists(journal, repair_name) is None:
             # Classify and verify all trees BEFORE creating reconciliation state.
             raw, _ = self.read_record(journal, source)
-            self.derive_replacement(fd, prior, raw)
+            self.derive_replacement(fd, prior, raw, quarantine)
             self.fault('before_reconciliation_create')
             self.guard(fd)
             os.mkdir(repair_name, 0o700, dir_fd=journal)
@@ -730,10 +751,10 @@ class Isolation:
                         'parent': identity(os.fstat(fd)), 'repair': identity(os.fstat(repair)),
                         'index': index, 'prefix': digest(encoded(prior)), 'source_id': ident,
                         'source_sha': digest(raw), 'source_size': len(raw),
-                        'replacements': self.derive_replacement(fd, prior, raw)}
+                        'replacements': self.derive_replacement(fd, prior, raw, quarantine)}
                 self.repair_artifacts(repair, plan, complete=False)
                 self.publish_reconciliation(repair, 'plan.json', repair, encoded(plan), check)
-            need(plan['replacements'] == self.derive_replacement(fd, prior, raw),
+            need(plan['replacements'] == self.derive_replacement(fd, prior, raw, quarantine),
                  'reconciliation_topology_changed')
             check()
             if exists(repair, 'quarantine.bin') is None:
@@ -751,11 +772,14 @@ class Isolation:
                                             encoded(rec), check)
             # The ordinary reader must accept the complete chain and evidence.
             rec, _ = self.load(journal, op, fd)
-            need(plan['replacements'] == self.derive_replacement(fd, prior, raw),
+            need(plan['replacements'] == self.derive_replacement(fd, prior, raw, quarantine),
                  'reconciliation_topology_changed')
             self.guard(fd)
-            return {'operation': op, 'phase': rec['phase'], 'original_verified': True,
-                    'automatic_deletion': False, 'reconciled_trailing_index': index}
+            result = {'operation': op, 'phase': rec['phase'], 'original_verified': True,
+                      'automatic_deletion': False, 'reconciled_trailing_index': index}
+            if 'quarantine' in rec:
+                result.update(quarantined=True, disposable_state_resolved=False, qualification='NOT_ASSESSED')
+            return result
         finally:
             os.close(repair)
 
@@ -781,7 +805,8 @@ class Isolation:
         self.guard(fd)
 
     def run(self, action, op, *, confirm, portable):
-        need(action in ('preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile'), 'action_invalid')
+        need(action in ('preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile', 'reconcile-quarantine'),
+             'action_invalid')
         need(confirm == action and portable is True, 'explicit_gate_required')
         paths = self.paths(op)
         self.safety()
@@ -816,8 +841,8 @@ class Isolation:
             try:
                 need(stat.S_IMODE(os.fstat(journal).st_mode) == 0o700 and
                      os.fstat(journal).st_uid == os.getuid(), 'record_invalid')
-                if action == 'reconcile':
-                    return self.reconcile(journal, op, fd)
+                if action in ('reconcile', 'reconcile-quarantine'):
+                    return self.reconcile(journal, op, fd, action == 'reconcile-quarantine')
                 if action == 'preserve':
                     self.save(journal, rec, 0)
                     index = 1
@@ -836,6 +861,9 @@ class Isolation:
                         if quarantine:
                             paths = self.paths(op, True)
                         need(exists(fd, paths['parked']) is None, 'destination_collision')
+                        active = exists(fd, paths['active'])
+                        need(active is not None and (not quarantine or
+                             identity(active) != rec['original'][digest(b'')]['id']), 'fresh_identity_invalid')
                         self.clear_transactions(fd, paths['active'], quarantine)
                         fresh = snapshot(fd, paths['active'], self.native, durable=True)
                         need(fresh[digest(b'')]['id'] != rec['original'][digest(b'')]['id'], 'fresh_identity_invalid')
@@ -892,9 +920,11 @@ class Isolation:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('preview', 'preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile'))
+    parser.add_argument('action', choices=('preview', 'preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile',
+                                            'reconcile-quarantine'))
     parser.add_argument('--operation', required=True, help='32 lowercase hex characters; choose once')
-    parser.add_argument('--confirm', choices=('preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile'))
+    parser.add_argument('--confirm', choices=('preserve', 'park', 'quarantine', 'restore', 'recover', 'reconcile',
+                                                     'reconcile-quarantine'))
     parser.add_argument('--portable', action='store_true')
     args = parser.parse_args(argv)
     try:
