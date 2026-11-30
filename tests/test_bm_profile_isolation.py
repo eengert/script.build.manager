@@ -1102,6 +1102,78 @@ class QuarantineReconcileTests(unittest.TestCase):
         self.run_phase('quarantine')
         self.assert_refused_untouched('reconcile-quarantine')          # latest record is not a torn preserved
 
+    # ---- identity binding of the relaxed tree (final correction) ------------------------------
+    def replace_active(self):
+        import shutil
+        shutil.rmtree(self.target.portable_data)          # scratch fixture only
+        self.dirty()                                      # a different dirty disposable tree
+
+    def test_replacing_the_tree_right_after_the_final_reconciliation_snapshot_stops(self):
+        self.arrange_torn_intent(64)
+        real, calls = p.snapshot, []
+
+        def swapping(parent, name, native, **kw):
+            result = real(parent, name, native, **kw)
+            if name == 'portable_data':
+                calls.append(1)
+                if len(calls) == 4:                       # the last derivation of this reconcile
+                    self.replace_active()
+            return result
+        before = self.snap(self.paths['original'])
+        with mock.patch.object(p, 'snapshot', swapping):
+            with self.assertRaises((p.Refusal, bm.HelperError, OSError)):
+                self.run_phase('reconcile-quarantine')    # baseline reported "preserved"
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(self.snap(self.paths['original']), before)
+        self.verify_at(self.paths['original'], self.before)
+
+    def retry_ready(self):
+        self.arrange_torn_intent(64)
+        self.assertEqual(self.run_phase('reconcile-quarantine')['phase'], 'preserved')
+        self.records_before = sorted((self.parent / self.paths['record']).glob('*.json'))
+
+    def assert_retry_refused_before_any_write(self):
+        trees = self.trees()
+        with mock.patch.object(self.helper.native, 'rename', side_effect=AssertionError('profile moved')):
+            with self.assertRaises((p.Refusal, bm.HelperError)):
+                self.run_phase('quarantine')
+        self.assertEqual(sorted((self.parent / self.paths['record']).glob('*.json')), self.records_before)
+        self.assertEqual(self.trees(), trees)
+        self.verify_at(self.paths['original'], self.before)
+        self.assertFalse(self.evidence_path().exists())
+
+    def test_retry_with_replaced_active_tree_refuses_before_intent_or_rename(self):
+        self.retry_ready()
+        self.replace_active()
+        self.assert_retry_refused_before_any_write()
+
+    def test_retry_with_changed_bytes_and_same_directory_inode_refuses(self):
+        self.retry_ready()
+        inode = self.target.portable_data.stat().st_ino
+        hold = self.target.bm_data_dir / 'activation_hold.json'
+        hold.write_bytes(b'{"hold":"changed"}')
+        self.assertEqual(self.target.portable_data.stat().st_ino, inode)
+        self.assert_retry_refused_before_any_write()
+
+    def test_retry_after_substituted_original_identity_refuses(self):
+        self.retry_ready()
+        import shutil
+        orig = self.parent / self.paths['original']
+        shutil.copytree(orig, self.parent / 'copy-of-original', symlinks=True)
+        shutil.rmtree(orig)
+        (self.parent / 'copy-of-original').rename(orig)  # same content, different identity
+        trees = self.trees()
+        with self.assertRaises((p.Refusal, bm.HelperError)):
+            self.run_phase('quarantine')
+        self.assertEqual(self.trees(), trees)
+
+    def test_unchanged_disposable_profile_completes_the_whole_chain(self):
+        self.retry_ready()
+        self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')
+        self.verify_at(self.evidence_path().name, self.dirty_ev)
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        self.verify_at(self.paths['active'], self.before)
+
     # ---- blocker 2 --------------------------------------------------------------------------
     def original_lock(self):
         lock = self.target.bm_data_dir / 'restart_transaction.lock'

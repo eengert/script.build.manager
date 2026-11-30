@@ -103,6 +103,15 @@ python3 tools/bm_profile_isolation.py quarantine --operation ID --confirm quaran
   restored `portable_data` location, and during torn-intent and torn-completion reconciliation (a
   held or substituted original coordinator lock refuses). A record carrying `quarantine` must name
   distinct, present `original` and `fresh` identities; an unknown tree is strict and refuses.
+* **Identity binding.** During `reconcile-quarantine` the relaxation is granted only to the exact
+  disposable tree snapshotted in that derivation (its root identity is retained and re-verified at the
+  guard's point of use), never to "whatever is at the active path". Before success is reported the
+  active tree is verified in full against the recorded `fresh` evidence; a substituted tree stops
+  with the flagged journal records retained. The original's identity is verified wherever it is
+  guarded. Once the journal records `fresh` evidence, a `quarantine` retry must snapshot a tree equal
+  to it (identity and bytes) **before** any intent record or rename; a replaced tree or changed
+  bytes under the same inode refuse without moving anything, and the recorded evidence is never
+  redefined.
 * **Torn quarantine intent.** If the `parking` intent of a `quarantine` was torn before the rename,
   `reconcile-quarantine --confirm reconcile-quarantine --portable` reconciles it. The operator's
   choice of action is the selection between an ordinary park intent and a quarantine intent: plain

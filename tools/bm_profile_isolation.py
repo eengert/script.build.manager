@@ -573,6 +573,7 @@ class Isolation:
 
     def derive_replacement(self, fd, prior, raw, quarantine=False):
         paths = prior['paths']
+        snapshot_id = None   # identity of the disposable tree actually snapshotted in THIS derivation
         if quarantine:   # explicit operator selection; only an unflagged preserved record can be reinterpreted
             need(prior['phase'] == 'preserved' and 'quarantine' not in prior, 'phase_refused')
         if prior['phase'] in ('prepared', 'parking', 'restoring'):
@@ -590,6 +591,7 @@ class Isolation:
                     need(fresh == prior['fresh'], 'fresh_identity_invalid')
                 need(fresh[digest(b'')]['id'] != prior['original'][digest(b'')]['id'],
                      'fresh_identity_invalid')
+                snapshot_id = fresh[digest(b'')]['id']
                 intent = dict(prior, phase='parking', fresh=fresh, previous=digest(encoded(prior)))
                 if quarantine:
                     intent.update(paths=self.paths(prior['operation'], True), quarantine=True)
@@ -618,12 +620,18 @@ class Isolation:
             # Relaxation follows the verified IDENTITY and role of the tree, never its pathname:
             # the original is always strict, wherever it currently is.
             tid, relaxed = identity(tree), False
-            if tid != original_id:
+            if key == 'original':
+                need(tid == original_id, 'original_identity_invalid')
+            elif tid != original_id:
                 if 'quarantine' in prior:
                     relaxed = tid == fresh_id
                 elif quarantine:
-                    relaxed = key == 'active' and fresh_id is None
+                    # only the exact tree snapshotted above, never "whatever is at the active path"
+                    relaxed = key == 'active' and snapshot_id is not None and tid == snapshot_id
             self.clear_transactions(fd, paths[key], relaxed)
+            if relaxed:   # point of use: re-verify the relaxed tree is still the exact verified one
+                now = exists(fd, paths[key])
+                need(now is not None and identity(now) == (fresh_id or snapshot_id), 'fresh_identity_invalid')
         return replacements
 
     def publish_reconciliation(self, repair, name, destination, data, check):
@@ -774,6 +782,9 @@ class Isolation:
             rec, _ = self.load(journal, op, fd)
             need(plan['replacements'] == self.derive_replacement(fd, prior, raw, quarantine),
                  'reconciliation_topology_changed')
+            if 'quarantine' in rec and rec['phase'] == 'preserved':
+                # before reporting success: the disposable tree must still be exactly the recorded one
+                verify(fd, rec['paths']['active'], rec['fresh'], self.native)
             self.guard(fd)
             result = {'operation': op, 'phase': rec['phase'], 'original_verified': True,
                       'automatic_deletion': False, 'reconciled_trailing_index': index}
@@ -867,6 +878,8 @@ class Isolation:
                         self.clear_transactions(fd, paths['active'], quarantine)
                         fresh = snapshot(fd, paths['active'], self.native, durable=True)
                         need(fresh[digest(b'')]['id'] != rec['original'][digest(b'')]['id'], 'fresh_identity_invalid')
+                        # recorded disposable evidence is never redefined: a retry must match it exactly
+                        need(rec['fresh'] is None or fresh == rec['fresh'], 'fresh_identity_invalid')
                         intent = dict(rec, phase='parking', fresh=fresh, previous=digest(encoded(rec)))
                         if quarantine:
                             intent.update(paths=paths, quarantine=True)
