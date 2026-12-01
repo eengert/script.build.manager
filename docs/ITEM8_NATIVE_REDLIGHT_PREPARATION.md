@@ -147,15 +147,20 @@ Let `P` be the Test.app `portable_data`. Every mutating profile step uses the ac
 6. Admit and stage the reviewed fixture **once**: `bm_item8_transfer.stage(...)` calls
    `bm_redlight_admission.admit` for the real profile and writes only through descriptors bound to
    that verified tree; the `.bm-transfer-attempted` marker makes the profile single-use.
-7. The separately approved, sandboxed native Install (launched only by
-   `bm_sandbox_launch.launch(ProductionOperations(<op>, <uuid>))`; initial launch requires the
-   strict clean-profile admission).
+7. Before the first launch, take the exact `build_id` and `overlay_id` from the reviewed, staged fixture
+   (never invented), and construct **one** launcher object:
+   `ops = ProductionOperations(<op>, <uuid>, build_id, overlay_id)`. Use that same `ops` for the initial
+   launch and the relaunch. The separately approved, sandboxed native Install is launched only by
+   `result = bm_sandbox_launch.launch(ops)`; initial launch requires the strict clean-profile admission
+   (the identifiers carry no authority there). Retain the genuine `LaunchRecord` it returns (`record = result.record`).
 8. Verify the pending state (`QUIESCENCE_AWAITING_RESTART`, hold on the Red Light add-on only),
-   confirm the process exited, and admit the **genuine relaunch**: `launch(ops, prior=<LaunchRecord
-   issued by the first launch>)`. The bridge binds it to the same operation, tree identity,
+   confirm the process exited, and admit the **genuine relaunch** with the same object and the retained
+   record: `launch(ops, prior=record)`. `ProductionOperations(<op>, <uuid>)` without the two identifiers
+   cannot admit the relaunch. The bridge binds it to the same operation, tree identity,
    `services.deviceuuid`, executable and policy, accepts only that exact pending Install state (read
-   with the production transaction parser, never cleared or advanced), and keeps the preserved
-   original strict.
+   with the production transaction parser, never cleared or advanced), requires the transaction's
+   build, overlay and logical device profile to match the actual staged library entry it references
+   (resolved read-only through the library API), and keeps the preserved original strict.
 9. Verify supported continuation and the restored settings (without disclosing any value).
 10. Quit; retain the disposable profile through `quarantine` (a dirty profile is expected) and
     `restore` the original; the quarantined tree is evidence, never "qualified".

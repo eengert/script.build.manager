@@ -199,9 +199,21 @@ class DisposableAdmission:
                 tx = FrozenInstallStore.read_snapshot(Path(h.target.bm_data_dir))
         except Exception:
             raise p.Refusal("pending_state_invalid") from None
-        p.need(tx is not None and tx.library_target is not None and tx.library_target.source.root == library
-               and os.path.isfile(os.path.join(library, "builds", tx.library_target.source.entry_id + ".json")),
+        p.need(tx is not None and tx.library_target is not None and tx.library_target.source.root == library,
                "pending_state_mismatch")
+        # Resolve the ACTUAL staged entry through the trusted library API (read-only): the entry must
+        # verify, be this build, declare this overlay and contain the transaction's logical device profile.
+        entry_id = tx.library_target.source.entry_id
+        try:
+            lib = BuildLibrary(library)
+            entry, overlays = lib.get(entry_id), lib.private_identifiers(entry_id)
+        except Exception:
+            raise p.Refusal("pending_state_mismatch") from None
+        p.need(entry.entry_id == entry_id and entry.build_id == build_id == tx.build_id
+               and overlay_id in overlays and tx.private_overlay_id == overlay_id
+               and isinstance(tx.device_profile_id, str) and tx.device_profile_id
+               and tx.device_profile_id == tx.library_target.device_profile_id
+               and tx.device_profile_id in entry.device_profiles, "pending_state_mismatch")
         p.need(tx is not None and tx.phase is FrozenInstallPhase.AWAITING_RESTART
                and tx.lifecycle_stage is FrozenLifecycleStage.QUIESCENCE_AWAITING_RESTART
                and tx.activation_hold_released is False and tuple(tx.activation_hold_ids) == REDLIGHT_HOLD

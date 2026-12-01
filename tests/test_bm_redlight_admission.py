@@ -220,16 +220,51 @@ class BridgeTests(unittest.TestCase):
     # ---- required relaunch ----------------------------------------------------------------------
     BUILD, OVERLAY, ENTRY = 'bm-item8-authored', 'item8-authored-unauthenticated', 'a' * 64
 
+    def staged_entry(self, lib, build_id, overlay_id, profiles, name='Demo'):
+        """Register a REAL entry through the product library API (replacing the placeholder registry)."""
+        from resources.lib.build_library import BuildLibrary
+        from resources.lib.frozen import CaptureStatus, FrozenBuildManifest
+        src = self.parent / ('src-%s' % os.urandom(4).hex())
+        pk = src / 'packages' / 'shared'
+        pk.mkdir(parents=True)
+        raw = {'schema_version': 1, 'build': {'id': build_id, 'version': '1.0.0', 'name': name},
+               'addons': [{'addon_id': 'plugin.video.demo', 'state': 'enabled'}],
+               'config': {'packages': ['shared'],
+                          'managed_settings': [{'addon_id': 'plugin.video.demo', 'keys': ['quality']}],
+                          'managed_files': ['userdata/keymaps/demo.xml']},
+               'platform_profiles': {'macos': {}},
+               'device_profiles': {n: {'extends': 'macos'} for n in profiles},
+               'private_overlay': {'type': 'local_file', 'overlay_id': overlay_id, 'required': True}}
+        frozen = FrozenBuildManifest(1, build_id, name, '2026-10-06T00:00:00Z', '21.0', 'macos',
+                                     CaptureStatus.COMPLETE, (), ('shared',))
+        (src / 'manifest.json').write_text(json.dumps(raw))
+        (src / 'frozen.json').write_text(frozen.to_json())
+        (pk / 'package.json').write_text(json.dumps({
+            'schema_version': 1, 'id': 'shared',
+            'settings': [{'addon_id': 'plugin.video.demo', 'key': 'quality', 'type': 'string', 'value': 'high'}],
+            'files': [{'source': 'keys.xml', 'destination': 'userdata/keymaps/demo.xml'}]}))
+        (pk / 'keys.xml').write_bytes(b'<keymap/>')
+        reg = lib / 'registry.json'
+        if reg.exists() and not (lib / 'library.lock').exists():
+            reg.unlink()                                       # the fabricated placeholder is not a registry
+        try:
+            return BuildLibrary(str(lib)).register(str(src / 'manifest.json'), str(src / 'frozen.json'),
+                                                   str(src / 'packages')).entry_id
+        finally:
+            shutil.rmtree(src, ignore_errors=True)
+
     def pending(self, **over):
         import resources.lib.frozen_install as fi
         from resources.lib.build_library import (BuildLibrary, LibraryInstallTarget, LibrarySource,
                                                  isolated_library_install_authority)
+        profile = over.pop('profile', 'devprofile')
         data = self.target.bm_data_dir
         lib = data / 'build-library'
-        (lib / 'builds').mkdir(parents=True, exist_ok=True)
-        (lib / 'builds' / (self.ENTRY + '.json')).write_bytes(b'{}')
+        entry = self.staged_entry(lib, over.pop('entry_build', self.BUILD), over.pop('entry_overlay', self.OVERLAY),
+                                  over.pop('entry_profiles', ('devprofile',)), over.pop('entry_name', 'Demo'))
+        self.ENTRY_ID = entry
         fields = dict(transaction_id='11111111-1111-4111-8111-111111111111', build_id=self.BUILD, manifest_path='',
-                      device_profile_id='devprofile', manifest_fingerprint='a' * 64,
+                      device_profile_id=profile, manifest_fingerprint='a' * 64,
                       phase=fi.FrozenInstallPhase.AWAITING_RESTART,
                       originating_kodi_session_id='22222222-2222-4222-8222-222222222222',
                       original_update_policy=fi.AddonUpdatePolicy(1), created_at='2026-12-01T00:00:00Z',
@@ -240,7 +275,7 @@ class BridgeTests(unittest.TestCase):
                       lifecycle_restart_count=1)
         fields.update(over)
         with isolated_library_install_authority(BuildLibrary(str(lib))):
-            fields.setdefault('library_target', LibraryInstallTarget(LibrarySource(str(lib), self.ENTRY), 'devprofile'))
+            fields.setdefault('library_target', LibraryInstallTarget(LibrarySource(str(lib), entry), profile))
             tx = fi.FrozenInstallTransaction(**fields)
         (data / 'frozen_install_transaction.json').write_text(json.dumps(tx.to_dict()))
 
@@ -366,6 +401,57 @@ class BridgeTests(unittest.TestCase):
         r, ops = self.relaunch(first.record)                   # modified original: integrity refuses
         self.assertEqual(r.status, 'STOP')
         self.assertEqual(ops.spawned, [])
+
+    def test_logical_device_profile_must_belong_to_the_referenced_staged_entry(self):
+        first = self.first_launch()
+        data = self.target.bm_data_dir
+        self.pending()                                          # control: valid entry + matching profile
+        self.assertEqual(self.relaunch(first.record)[0].status, 'OK')
+        cases = {
+            'profile_absent_from_entry': dict(profile='not-in-entry'),
+            'profile_belongs_to_another_entry': dict(profile='other-only', entry_profiles=('devprofile',)),
+            'malformed_profile': dict(profile='../devprofile'),
+            'entry_has_other_build': dict(entry_build='some-other-build'),
+            'entry_declares_other_overlay': dict(entry_overlay='someone-elses-overlay'),
+        }
+        for name, over in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(data / 'build-library')
+                self.pending(**over)
+                tx, lib = (data / 'frozen_install_transaction.json').read_bytes(), self.tree_state()
+                self.stop_without_spawn(first)
+                self.assertEqual((data / 'frozen_install_transaction.json').read_bytes(), tx)
+                self.assertEqual(self.tree_state(), lib)
+        shutil.rmtree(data / 'build-library')                    # profile exists only on a DIFFERENT entry
+        self.pending()
+        other = self.staged_entry(data / 'build-library', 'another-build', 'another-overlay', ('only-here',))
+        self.assertNotEqual(other, self.ENTRY_ID)
+        self.repoint_profile('only-here')
+        self.stop_without_spawn(first)
+
+    def repoint_profile(self, profile):
+        data = self.target.bm_data_dir
+        raw = json.loads((data / 'frozen_install_transaction.json').read_text())
+        raw['device_profile_id'] = raw['library_target']['device_profile_id'] = profile
+        (data / 'frozen_install_transaction.json').write_text(json.dumps(raw))
+
+    def test_relaunch_still_requires_issued_record_and_unchanged_identity(self):
+        first = self.first_launch()
+        self.pending()
+        forged = launcher.LaunchRecord(profile_identity=first.record.profile_identity,
+                                       executable_sha256=first.record.executable_sha256)
+        r, ops = self.relaunch(forged)
+        self.assertEqual((r.status, r.code, ops.spawned), ('STOP', 'RELAUNCH_NOT_ADMITTED', []))
+
+    def test_documented_launcher_construction_admits_the_pending_relaunch(self):
+        first = self.first_launch()
+        self.pending()
+        ops = launcher.ProductionOperations(OP, UUID_FRESH, self.BUILD, self.OVERLAY)   # as documented
+        with mock.patch.object(bridge, 'production_isolation', return_value=self.helper):
+            self.assertEqual(ops.admission(first.record).profile_identity, first.record.profile_identity)
+        bare = launcher.ProductionOperations(OP, UUID_FRESH)                              # the old documentation
+        with mock.patch.object(bridge, 'production_isolation', return_value=self.helper):
+            self.refused(lambda: bare.admission(first.record))
 
     def test_staging_one_shot_marker_is_not_a_pending_state_exception(self):
         first = self.first_launch()
