@@ -439,7 +439,17 @@ class Destination:
         self.uuid = expected_device_uuid
         self.probe = process_probe
         self.isolated = isolated_root is not None
-        allowed = Path(isolated_root) if isolated_root is not None else Path(TEST_APP_PORTABLE)
+        if admission is not None:
+            from tools import bm_redlight_admission as bridge
+            from tools import bm_profile_isolation as isolation
+            if (type(admission) is not bridge.DisposableAdmission
+                    or not isinstance(admission.helper, isolation.Isolation)):
+                _refuse('DEST_ADMISSION_INVALID')                # no duck-typed or forged authority
+            allowed = admission.portable                          # the helper's own authorized profile
+        elif isolated_root is not None and Path(isolated_root) != Path(TEST_APP_PORTABLE):
+            allowed = Path(isolated_root)                         # offline fabricated roots only
+        else:
+            _refuse('DEST_ADMISSION_REQUIRED')                    # the real profile is never marker-authorized
         if self.userdata.name != 'userdata' or self.portable != allowed or not self.userdata.is_absolute():
             _refuse('DEST_NOT_AUTHORIZED_TARGET')
         self.fds = {}
@@ -490,10 +500,8 @@ class Destination:
                 self.admission.recheck(self.fds['portable'])     # bound to the helper-verified tree
             except Exception:
                 _refuse('DEST_ADMISSION_INVALID')
-        elif self.isolated:
-            _validate_marker(self.fds['portable'], self.portable, uuid)    # offline test roots only
         else:
-            _refuse('DEST_ADMISSION_REQUIRED')                   # the real Test.app profile needs admission
+            _validate_marker(self.fds['portable'], self.portable, uuid)    # fabricated roots only
         for name in ('frozen_install_transaction.json', 'restart_transaction.json'):
             if os.path.lexists(self.userdata / _AD / name):
                 _refuse('DEST_TRANSACTION_ACTIVE')
@@ -600,8 +608,18 @@ def _same_meta(existing, wanted):
 
 
 # ------------------------------------------------------------------------------- stage
-def stage(source, userdata, journal, *, expected_device_uuid, admit_variant=False,
-          isolated_root=None, process_probe=_kodi_running, admission=None):
+def stage(source, journal, *, operation, expected_device_uuid, admit_variant=False):
+    """Production staging: ALWAYS verifies the actual authorized Test.app profile through the trusted
+    admission bridge. There is no isolated-root, marker, probe or admission override on this interface."""
+    from tools import bm_redlight_admission as bridge
+    helper = bridge.production_isolation()
+    admission = bridge.admit(helper, operation, expected_device_uuid=expected_device_uuid)
+    return _stage(source, Path(helper.target.userdata_dir), journal, expected_device_uuid=expected_device_uuid,
+                  admit_variant=admit_variant, admission=admission, process_probe=_kodi_running)
+
+
+def _stage(source, userdata, journal, *, expected_device_uuid, admit_variant=False,
+           isolated_root=None, process_probe=_kodi_running, admission=None):
     info = inspect_source(source, admit_variant=admit_variant)
     dest = Destination(userdata, expected_device_uuid=expected_device_uuid, isolated_root=isolated_root,
                        process_probe=process_probe, admission=admission)

@@ -9,14 +9,16 @@ Launches only `/Applications/Kodi Build Manager Test.app/Contents/MacOS/Kodi -p`
 SHA-256 in the module, and are the exact bytes handed to `sandbox-exec` (no path is re-read).
 No `open`, no LaunchServices, no unsandboxed fallback, no in-app-restart substitute.
 
-* **Admission authority** comes only from `Operations.admission()`. The caller supplies nothing.
-  `ProductionOperations()` still returns none, so launch refuses (`ADMISSION_UNAVAILABLE`) unless an
-  operator wires `ProductionOperations(admission_provider=...)` to an independent verifier. The
-  provider shipped for this is `tools/bm_redlight_admission.DisposableAdmission.launcher_admission`
-  (helper-evidence based; see the admission-bridge section of `ITEM8_NATIVE_REDLIGHT_PREPARATION.md`).
-  The launcher itself remains PARTIAL and not independently accepted.
-* A relaunch needs a `LaunchRecord` actually issued by this module in this process, the same
-  profile identity and the same executable digest, and a conclusive stopped-process check.
+* **Admission authority** is `Operations.admission(prior)`. `ProductionOperations(operation, device_uuid,
+  build_id=None, overlay_id=None)` always calls the trusted verifier
+  `tools/bm_redlight_admission.launch_admission` against the actual authorized profile; there is no
+  callback or override. Initial launch needs the strict clean-profile admission. A relaunch needs a
+  `LaunchRecord` actually issued by this module, the same operation/tree identity/UUID/executable/
+  policy, a conclusive previous exit, and exactly the supported Red Light Install pending-restart
+  state (production transaction parser; never cleared or advanced). The launcher remains PARTIAL and
+  not independently accepted.
+* A relaunch needs a `LaunchRecord` this module issued in this process; the record is checked before
+  the verifier is consulted.
 * Observation: root PID, executable, argv and process start time are rechecked; the census
   (bounded to 64) must hold identical and fully `sandbox_check`ed for at least 2 s of real
   monotonic time within a 15 s deadline; the root must be present at the final look.
@@ -28,9 +30,10 @@ No `open`, no LaunchServices, no unsandboxed fallback, no in-app-restart substit
 ## Prerequisites (none are created by this module)
 * The first native launch contains **no Red Light** and no fixture transfer.
 * A **fresh Estuary disposable profile**, and an independently verified AF3
-  preservation/restoration procedure (backup, identity checks, rename swap, restore + inventory
-  equality) — see `docs/ITEM8_NATIVE_REDLIGHT_PREPARATION.md` section 5.
-* An independent verifier behind `Operations.admission()` (does not exist yet; none is simulated).
+  preservation/restoration procedure (backup, identity checks, isolation-helper `preserve`/`quarantine`/`restore`, inventory
+  equality) — see the single sequence in `docs/ITEM8_NATIVE_REDLIGHT_PREPARATION.md` section 5.
+* Independent review of the admission bridge, and the separate witnessed creation of the fresh profile
+  (the journal does not prove creation).
 * **No secret from the existing Test.app profile may be reused** (web-server credentials, device
   identity, account data).
 

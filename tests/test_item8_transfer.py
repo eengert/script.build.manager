@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 from resources.lib.build_library import BuildLibrary
@@ -70,7 +71,7 @@ class TransferTests(unittest.TestCase):
     # ---- helpers ----------------------------------------------------------------------
     def stage(self, src=None, name='j', **extra):
         kw = dict(self.kw, **extra)
-        return t.stage(src or self.base_src, self.user, self.tmp / name, **kw)
+        return t._stage(src or self.base_src, self.user, self.tmp / name, **kw)
 
     def tree(self):
         return {str(p.relative_to(self.portable)): sha(p.read_bytes())
@@ -166,8 +167,8 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.tree(), before)
 
     def test_default_authority_is_only_the_test_app_profile(self):
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_NOT_AUTHORIZED_TARGET'):
-            t.stage(self.base_src, self.user, self.tmp / 'j', expected_device_uuid=UUID,
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_NOT_AUTHORIZED_TARGET|DEST_ADMISSION_REQUIRED'):
+            t._stage(self.base_src, self.user, self.tmp / 'j', expected_device_uuid=UUID,
                     process_probe=lambda: False)
 
     def test_second_stage_of_same_fixture_is_refused_without_changes(self):
@@ -207,7 +208,7 @@ class TransferTests(unittest.TestCase):
         link = self.tmp / 'link'
         os.symlink(self.portable, link)
         with self.assertRaises(t.TransferRefused):
-            t.stage(self.base_src, link / 'userdata', self.tmp / 'jl', expected_device_uuid=UUID,
+            t._stage(self.base_src, link / 'userdata', self.tmp / 'jl', expected_device_uuid=UUID,
                     isolated_root=link, process_probe=lambda: False)
 
     def test_forged_or_unbound_markers_are_not_authorization(self):
@@ -590,31 +591,30 @@ class TransferTests(unittest.TestCase):
         self.assertIn('{"kind": \n{"error"', (self.tmp / 'j' / 'journal.jsonl').read_text())
 
     # ---- independent admission (bridge) -------------------------------------------------------
-    def test_admission_failure_refuses_before_any_write(self):
-        class Bad:
+    def test_public_stage_has_no_override_surface(self):
+        import inspect
+        params = set(inspect.signature(t.stage).parameters)
+        self.assertEqual(params, {'source', 'journal', 'operation', 'expected_device_uuid', 'admit_variant'})
+
+    def test_duck_typed_or_forged_admission_is_refused_before_any_write(self):
+        class Duck:
             def recheck(self, fd):
-                raise RuntimeError('not the admitted tree')
+                pass
         before = self.tree()
-        with self.assertRaisesRegex(t.TransferRefused, 'DEST_ADMISSION_INVALID'):
-            self.stage(admission=Bad())
+        for fake in (Duck(), object(), mock.Mock()):
+            with self.assertRaisesRegex(t.TransferRefused, 'DEST_ADMISSION_INVALID'):
+                self.stage(admission=fake)
         self.assertEqual(self.tree(), before)
 
-    def test_admission_is_rechecked_and_replaces_the_marker_authority(self):
-        calls = []
-
-        class Good:
-            def recheck(self, fd):
-                calls.append(os.fstat(fd).st_ino)
-        (self.portable / t.DISPOSABLE_MARKER).unlink()           # no marker at all
-        self.stage(admission=Good())
-        self.assertGreater(len(calls), 3)                        # before the writes, not once
-
-    def test_real_profile_path_requires_admission_and_never_a_marker(self):
+    def test_isolated_root_equal_to_the_production_profile_never_uses_the_marker(self):
+        before = self.tree()
         with patch.object(t, 'TEST_APP_PORTABLE', str(self.portable)):
-            before = self.tree()
             with self.assertRaisesRegex(t.TransferRefused, 'DEST_ADMISSION_REQUIRED'):
-                t.stage(self.base_src, self.user, self.tmp / 'jr', expected_device_uuid=UUID,
-                        process_probe=lambda: False)
+                t._stage(self.base_src, self.user, self.tmp / 'jr', expected_device_uuid=UUID,
+                         isolated_root=self.portable, process_probe=lambda: False)
+            with self.assertRaisesRegex(t.TransferRefused, 'DEST_ADMISSION_REQUIRED'):
+                t._stage(self.base_src, self.user, self.tmp / 'jr2', expected_device_uuid=UUID,
+                         process_probe=lambda: False)
         self.assertEqual(self.tree(), before)
 
 

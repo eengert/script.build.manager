@@ -15,12 +15,14 @@ transaction state, and never prints a value.
   byte, material regenerated from the pinned public archive for exactly one policy
   (sentinel-only, or the pending-review `mdblist.user` variant with `admit_variant`).
   Only the snapshot is published.
-* **Destination is authenticated and re-verified before every write:** exact path,
-  device/inode of every directory, `services.deviceuuid`, a strictly validated
-  disposable marker (`write_disposable_marker`, which binds the portable directory
-  identity and requires the untouched `portable_data.af3-preserved` sibling), an idle
-  Kodi (a conclusive "not running" only) and no frozen/restart transaction. The
-  accepted live profile carries no marker, so it is refused.
+* **Destination is authenticated and re-verified before every write** through the trusted
+  admission bridge (section 5): the descriptor being written is the helper-verified disposable tree
+  (identity, journal head, original still verified), with an idle Kodi (a conclusive "not running"
+  only) and no frozen/restart transaction. The public `stage(source, journal, *, operation,
+  expected_device_uuid, admit_variant)` takes no root, marker, probe or admission argument and always
+  verifies the real authorized Test.app profile itself. Self-written markers are not authority; the
+  offline marker path exists only in the private `_stage` used by fabricated-profile tests, and it
+  refuses the real profile path.
 * **Writes are descriptor-anchored.** All destination I/O uses no-follow directory
   descriptors. The entry and registry bytes are those production
   `BuildLibrary.register` produced in an isolated scratch library during admission and
@@ -121,43 +123,51 @@ dry run on the disposable profile should precede the real run). Any launch outsi
 the wrapper is a STOP. If the wrapper cannot launch Kodi, the network gate is
 unmet and the run does not proceed.
 
-## 5. Test.app preservation plan (Test.app untouched in this task)
+## 5. Authoritative future native sequence (nothing here has been performed)
 
-Let `P=/Applications/Kodi Build Manager Test.app/Contents/Resources/Kodi/portable_data`.
+Preparation and admission only. There is **one** procedure; the earlier `ditto` clone of AF3,
+`portable_data.af3-preserved`, self-written disposable markers and manual swap-back are withdrawn.
+Let `P` be the Test.app `portable_data`. Every mutating profile step uses the accepted
+`tools/bm_profile_isolation.py` (`preserve`, `quarantine`, `restore`); none is done by hand.
 
-1. Preflight: Kodi not running (`pgrep -f "Kodi Build Manager Test.app/Contents/MacOS"`),
-   no `frozen_install_transaction.json` / `restart_transaction.json`.
-2. Backup: `ditto "$P" "$BACKUP/portable_data"` (outside the app), then compute a
-   full-tree SHA-256 inventory of `$P` and of the backup (regular files, modes,
-   symlink targets); they must be identical. Record `services.deviceuuid`.
-3. Swap: `mv "$P" "$P.af3-preserved"` then `ditto "$P.af3-preserved" "$P"`; call
-   `tools.bm_item8_transfer.write_disposable_marker(P, expected_device_uuid=...)`; apply the interface edits of section 3 to the
-   clone only. The preserved original is never launched.
-4. Stage: `tools.bm_item8_transfer.stage(...)` into the clone with `expected_device_uuid`
-   and a new journal directory outside the profile.
-5. Restoration after the run (even if uncertain): quit Kodi, verify no process, then
-   `mv "$P" "$EVIDENCE/portable_data.redlight-run"` and `mv "$P.af3-preserved" "$P"`;
-   recompute the inventory of `$P` and require equality with the pre-run inventory
-   *and* with the independent backup from step 2, and re-check `services.deviceuuid`.
-   Nothing is deleted. This swap is the only recovery mechanism; there is no file-level
-   rollback.
-6. Uncertain transaction: leave the clone, journal and logs in the evidence directory
-   untouched; do not clear it; still restore the original by rename.
+1. Establish a stopped Test.app (conclusive census) and the approved source identities (Red Light
+   package, Build Manager candidate, fixture, pinned launcher policy and executable).
+2. Independently back up the original AF3 profile outside the app and verify the backup against
+   the original (full inventory, identities, `services.deviceuuid`).
+3. `preserve` the original with the isolation helper (it moves to `portable_data.bm-original-<op>`;
+   the active path is now vacant).
+4. **Witness creation** of a genuinely new disposable Estuary profile at the vacant active
+   location, recording its new identity and `services.deviceuuid`. **This creation is a separate,
+   not-yet-existing prerequisite: nothing in the current journal proves it, and it has not
+   happened.** The bridge can only show the tree is distinct from the original and carries no AF3
+   content (`af3_disjoint`); it cannot show creation or a pristine default Estuary state.
+5. Verify the bounded baseline inventory: no transaction/hold/publication artifacts, no inherited
+   credentials or accounts, the approved bootstrap state (a `guisettings.xml` device UUID and an
+   empty `build-library/registry.json`, which staging requires).
+6. Admit and stage the reviewed fixture **once**: `bm_item8_transfer.stage(...)` calls
+   `bm_redlight_admission.admit` for the real profile and writes only through descriptors bound to
+   that verified tree; the `.bm-transfer-attempted` marker makes the profile single-use.
+7. The separately approved, sandboxed native Install (launched only by
+   `bm_sandbox_launch.launch(ProductionOperations(<op>, <uuid>))`; initial launch requires the
+   strict clean-profile admission).
+8. Verify the pending state (`QUIESCENCE_AWAITING_RESTART`, hold on the Red Light add-on only),
+   confirm the process exited, and admit the **genuine relaunch**: `launch(ops, prior=<LaunchRecord
+   issued by the first launch>)`. The bridge binds it to the same operation, tree identity,
+   `services.deviceuuid`, executable and policy, accepts only that exact pending Install state (read
+   with the production transaction parser, never cleared or advanced), and keeps the preserved
+   original strict.
+9. Verify supported continuation and the restored settings (without disclosing any value).
+10. Quit; retain the disposable profile through `quarantine` (a dirty profile is expected) and
+    `restore` the original; the quarantined tree is evidence, never "qualified".
+11. Independently verify the original against its initial evidence and the step-2 backup.
+12. Report PASS, FAIL or INCONCLUSIVE truthfully.
 
-## 5a. Admission bridge (supersedes the manual swap and the self-written marker for the real profile)
-
-`tools/bm_redlight_admission.py` derives one in-process `DisposableAdmission` from the accepted
-profile-isolation journal (`preserve` only; the helper's `bm-original-ID` layout replaces the
-`.af3-preserved` rename) and fresh observation. The same object is passed to
-`bm_item8_transfer.stage(admission=...)` (re-checked before every write; the real Test.app profile
-path now refuses without it and never accepts a marker) and to
-`bm_sandbox_launch.ProductionOperations(admission_provider=adm.launcher_admission)`.
-It proves: original verified byte-for-byte; journal valid, un-advanced `preserved`; Kodi stopped;
-active tree distinct, clean of transaction/hold/publication artifacts, expected distinct
-`services.deviceuuid`, and **AF3-disjoint** (no non-empty file with the same path and bytes as the
-original). It does **not** prove the tree was created fresh or is pristine default Estuary: no
-existing record proves creation. The admission is not persisted, so staging and launch must run in
-one process; a crash needs a new `admit` on the still-`preserved` journal.
+Bridge facts (`tools/bm_redlight_admission.py`): authority is the helper's hash-chained journal plus
+fresh observation; the object is in-process, so staging and launch run in one session (a crash
+needs a new `admit` on the still-`preserved` journal). Staging and launching use the same verified
+identity string. The production transaction's library root must equal this profile's library path;
+if Kodi writes an equal-but-differently-spelled path, relaunch refuses (fail closed) and is
+INCONCLUSIVE, not weakened.
 
 ## 6. Remaining gates before a native run
 
@@ -170,12 +180,6 @@ one process; a crash needs a new `admit` on the still-`preserved` journal.
   conditions, and `pm.token`/`pm.account_id` unchanged.
 * Product Install workflow only; no bypass of admission, transaction, updater or overlay checks.
 
-## 7. Next native steps (not performed)
+## 7. Next native steps
 
-Backup and verify; swap to the marked disposable clone; stage the admitted fixture;
-sandboxed launch; native Install; verify held-disabled state and
-`QUIESCENCE_AWAITING_RESTART` with no private value applied; graceful quit; sandboxed
-relaunch; confirm new process/session, matching transaction, hold, no Red Light
-service; resume; verify initialization, `mdblist.user` applied, unrelated rows intact;
-verify enabled only after success; no-op reconciliation; quit; restore by rename and
-compare inventories.
+See the single authoritative sequence in section 5. None of it has been performed.

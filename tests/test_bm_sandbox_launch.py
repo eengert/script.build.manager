@@ -48,7 +48,7 @@ class FakeOps(L.Operations):
         self.root_in_census = True
         self.__dict__.update(kw)
 
-    def admission(self): return self.adm
+    def admission(self, prior=None): return self.adm
     def read_policy(self): return self.policy
     def file_id(self, path): return self.ids.get(path)
 
@@ -86,8 +86,10 @@ def go(ops, **kw):
 
 class AdmissionTests(unittest.TestCase):
     def test_production_refuses_without_trusted_verifier_and_never_spawns(self):
-        with patch.object(subprocess, 'Popen') as popen:
-            r = L.launch(L.ProductionOperations())
+        from tools import bm_redlight_admission as bridge
+        with patch.object(subprocess, 'Popen') as popen, \
+                patch.object(bridge, 'production_isolation', side_effect=RuntimeError('no real profile access')):
+            r = L.launch(L.ProductionOperations('a' * 32, 'uuid'))
         self.assertEqual((r.status, r.code), ('STOP', 'ADMISSION_UNAVAILABLE'))
         popen.assert_not_called()
 
@@ -105,6 +107,17 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(go(FakeOps(adm=L.Admission('p', '0' * 64, EXE_ID.sha256))).code, 'ADMISSION_MISMATCH')
         self.assertEqual(go(FakeOps(adm=L.Admission('p', L.PINNED_POLICY_SHA256, '1' * 64))).code,
                          'ADMISSION_MISMATCH')
+
+    def test_unissued_prior_is_refused_before_the_verifier_is_consulted(self):
+        class Spy(FakeOps):
+            consulted = False
+
+            def admission(self, prior=None):
+                Spy.consulted = True
+                return self.adm
+        r = go(Spy(), prior=L.LaunchRecord(profile_identity='x', executable_sha256='y'))
+        self.assertEqual(r.code, 'RELAUNCH_NOT_ADMITTED')
+        self.assertFalse(Spy.consulted)
 
     def test_relaunch_needs_a_record_this_module_issued_with_matching_continuity(self):
         first = go(FakeOps())
@@ -289,7 +302,7 @@ class StatusProbeTests(unittest.TestCase):
             p.wait()
 
     def test_status_start_time_and_descendants_on_owned_processes(self):
-        ops = L.ProductionOperations()
+        ops = L.ProductionOperations('a' * 32, 'uuid')
         sleeper = 'import time; time.sleep(30)'
         sb = self.spawn(['sandbox-exec', '-p', POLICY.decode(), sys.executable, '-I', '-c', sleeper])
         plain = self.spawn([sys.executable, '-I', '-c', sleeper])

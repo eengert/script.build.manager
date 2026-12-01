@@ -29,7 +29,8 @@ import os
 import stat
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
 from tools import bm_profile_isolation as p
 from tools.bm_sandbox_launch import Admission, PINNED_POLICY_SHA256
@@ -57,6 +58,23 @@ def _uuid(userdata_fd: int) -> str:
         raise p.Refusal("admission_uuid_unreadable") from None
     p.need(len(found) == 1 and found[0], "admission_uuid_unreadable")
     return found[0]
+
+
+def production_isolation() -> Any:
+    """The ONLY helper production code uses: bound to the one authorized Test.app. Tests patch this."""
+    from tools import bm_test_app as bm
+    return p.Isolation(bm.Services.production())
+
+
+def _identity(op: str, active_id: tuple, uuid: str, head: str) -> str:
+    return "%s:%d:%d:%s:%s" % (op, *active_id, uuid, head)
+
+
+# The exact state the supported Red Light Install leaves while it awaits the restart it requires.
+PENDING_STATUS = "QUIESCENCE_RESTART_REQUIRED"
+REDLIGHT_HOLD = ("plugin.video.redlight",)
+_COORDINATOR_LOCKS = ("restart_transaction.lock", "frozen_install_transaction.lock",
+                      "create_capture_transaction.lock")
 
 
 def _tree_uuid(parent_fd: int, name: str) -> str:
@@ -87,6 +105,11 @@ class DisposableAdmission:
     original_id: tuple
     active_id: tuple
     device_uuid: str
+    pending: Optional[tuple] = None   # (build_id, overlay_id): relaunch mode, exact pending-restart state
+
+    @property
+    def portable(self) -> Path:
+        return Path(self.helper.target.portable_data)
 
     # ---- verification ------------------------------------------------------------------------
     def _observe(self, *, full: bool) -> None:
@@ -111,10 +134,83 @@ class DisposableAdmission:
             if full:
                 p.verify(fd, paths["original"], rec["original"], h.native)
                 h.clear_transactions(fd, paths["original"])          # original: always strict
-                h.clear_transactions(fd, paths["active"])            # disposable must be clean
-                _disjoint(p.snapshot(fd, paths["active"], h.native), rec["original"])
+                if self.pending is None:
+                    h.clear_transactions(fd, paths["active"])        # initial: disposable must be clean
+                    _disjoint(p.snapshot(fd, paths["active"], h.native), rec["original"])
+                else:
+                    self._pending_guard(fd, paths["active"])         # relaunch: exactly the pending Install
                 p.need(_tree_uuid(fd, paths["active"]) == self.device_uuid
                        and self.device_uuid != _tree_uuid(fd, paths["original"]), "admission_uuid_mismatch")
+
+    def _pending_guard(self, fd: int, active: str) -> None:
+        """Accept ONLY the supported Red Light Install's pending-restart coordinator state.
+
+        Nothing is cleared, acknowledged, released or advanced; unknown state refuses.
+        """
+        from resources.lib.frozen_install import FrozenInstallPhase, FrozenInstallStore, FrozenLifecycleStage
+        h = self.helper
+        build_id, overlay_id = self.pending
+        root = os.open(active, p.DIR, dir_fd=fd)
+        try:
+            p.need(p.exists(root, ".bm-stage") is None, "pending_state_unexpected")
+            data = root
+            for part in ("userdata", "addon_data", "script.build.manager"):
+                nxt = os.open(part, p.DIR, dir_fd=data)
+                if data != root:
+                    os.close(data)
+                data = nxt
+            try:
+                found = os.listdir(data)
+                p.need("frozen_install_transaction.json" in found and "restart_transaction.json" not in found,
+                       "pending_state_unexpected")
+                for name in found:
+                    if name == "frozen_install_transaction.json":
+                        continue
+                    if name in _COORDINATOR_LOCKS:
+                        h.probe_lock(data, name)
+                    elif ("transaction" in name or "hold" in name or name.endswith(".lock")
+                          or name == "applied-publication.json" or name.startswith((".stage-", ".frozen-install."))):
+                        raise p.Refusal("pending_state_unexpected")
+                    elif name == "build-library":
+                        child = os.open(name, p.DIR, dir_fd=data)
+                        try:
+                            h.coordinator_guard(child, library=True)
+                        finally:
+                            os.close(child)
+                    elif name in ("private_overlays", "frozen-artifacts"):
+                        kind = "private" if name == "private_overlays" else "artifact-root"
+                        h.producer_directory(data, name, lambda child, k=kind: h.producer_guard(child, k))
+                    elif name == "install_resolutions":
+                        child = os.open(name, p.DIR, dir_fd=data)
+                        try:
+                            h.resolution_guard(child)
+                        finally:
+                            os.close(child)
+            finally:
+                if data != root:
+                    os.close(data)
+        finally:
+            os.close(root)
+        from resources.lib.build_library import BuildLibrary, isolated_library_install_authority
+        library = str(h.target.build_library_dir)
+        try:
+            # Production parser; the transaction's library root must be THIS profile's library.
+            with isolated_library_install_authority(BuildLibrary(library)):
+                tx = FrozenInstallStore.read_snapshot(Path(h.target.bm_data_dir))
+        except Exception:
+            raise p.Refusal("pending_state_invalid") from None
+        p.need(tx is not None and tx.library_target is not None and tx.library_target.source.root == library
+               and os.path.isfile(os.path.join(library, "builds", tx.library_target.source.entry_id + ".json")),
+               "pending_state_mismatch")
+        p.need(tx is not None and tx.phase is FrozenInstallPhase.AWAITING_RESTART
+               and tx.lifecycle_stage is FrozenLifecycleStage.QUIESCENCE_AWAITING_RESTART
+               and tx.activation_hold_released is False and tuple(tx.activation_hold_ids) == REDLIGHT_HOLD
+               and tx.status_code == PENDING_STATUS and tx.lifecycle_restart_count == 1
+               and tx.restart_transaction_id == "" and tx.private_overlay_required is True
+               and tx.build_id == build_id and tx.private_overlay_id == overlay_id
+               and tx.library_target is not None, "pending_state_mismatch")
+        again = p.exists(fd, active)       # the tree read through its path is still the admitted one
+        p.need(again is not None and tuple(p.identity(again)) == self.active_id, "admission_identity_mismatch")
 
     def recheck(self, portable_fd: int) -> None:
         """Light per-write check used by staging: the destination descriptor IS the admitted tree."""
@@ -127,12 +223,12 @@ class DisposableAdmission:
     def launcher_admission(self) -> Admission:
         """Provider for ``bm_sandbox_launch.ProductionOperations``; re-verifies everything first."""
         self.verify_full()
-        return Admission(profile_identity="%s:%d:%d:%s:%s" % (self.operation, *self.active_id,
-                                                              self.device_uuid, self.head),
+        return Admission(profile_identity=_identity(self.operation, self.active_id, self.device_uuid, self.head),
                          policy_sha256=PINNED_POLICY_SHA256, executable_sha256=PINNED_EXECUTABLE_SHA256)
 
 
-def admit(helper: Any, operation: str, *, expected_device_uuid: str) -> DisposableAdmission:
+def admit(helper: Any, operation: str, *, expected_device_uuid: str,
+          pending: Optional[tuple] = None) -> DisposableAdmission:
     """Verify helper evidence + the live disposable tree; return the admission or raise Refusal."""
     p.need(isinstance(expected_device_uuid, str) and expected_device_uuid, "admission_uuid_unreadable")
     paths = helper.paths(operation)
@@ -150,6 +246,21 @@ def admit(helper: Any, operation: str, *, expected_device_uuid: str) -> Disposab
         p.need(act is not None and orig is not None and stat.S_ISDIR(act.st_mode), "admission_identity_mismatch")
     adm = DisposableAdmission(helper, operation, p.digest(p.encoded(rec)),
                               tuple(rec["original"][p.digest(b"")]["id"]), tuple(p.identity(act)),
-                              expected_device_uuid)
+                              expected_device_uuid, pending)
     adm.verify_full()
     return adm
+
+
+def launch_admission(helper: Any, operation: str, device_uuid: str, *, prior_identity: Optional[str] = None,
+                     build_id: Optional[str] = None, overlay_id: Optional[str] = None) -> Admission:
+    """Initial launch: strict clean-profile admission. Relaunch: the same tree identity, plus exactly the
+    supported Red Light Install pending-restart state. The caller must already have validated that
+    ``prior_identity`` came from a launch record issued by the launcher."""
+    if prior_identity is None:
+        return admit(helper, operation, expected_device_uuid=device_uuid).launcher_admission()
+    p.need(isinstance(build_id, str) and build_id and isinstance(overlay_id, str) and overlay_id,
+           "pending_state_mismatch")
+    adm = admit(helper, operation, expected_device_uuid=device_uuid, pending=(build_id, overlay_id))
+    result = adm.launcher_admission()
+    p.need(result.profile_identity == prior_identity, "admission_identity_mismatch")
+    return result

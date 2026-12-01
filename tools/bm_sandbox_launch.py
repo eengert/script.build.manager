@@ -94,7 +94,7 @@ def _stop(code: str, pid: Optional[int] = None, record: Optional[LaunchRecord] =
 class Operations:
     """Side effects and admission authority, isolated so tests never touch Kodi."""
 
-    def admission(self) -> Optional[Admission]:
+    def admission(self, prior: Optional[LaunchRecord] = None) -> Optional[Admission]:
         raise NotImplementedError
 
     def read_policy(self) -> Optional[bytes]:
@@ -208,8 +208,10 @@ def verify_process_tree(ops: Operations, pid: int, start: str, *, clock: Callabl
 
 def launch(ops: Operations, *, prior: Optional[LaunchRecord] = None,
            clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> Result:
+    if prior is not None and not any(prior is r for r in _ISSUED):
+        return _stop("RELAUNCH_NOT_ADMITTED")        # only a record this module issued; checked first
     try:
-        adm = ops.admission()
+        adm = ops.admission(prior)
     except Exception:
         adm = None                                   # a failing verifier is a refusal, not a crash
     if not isinstance(adm, Admission):
@@ -224,8 +226,6 @@ def launch(ops: Operations, *, prior: Optional[LaunchRecord] = None,
     if adm.policy_sha256 != PINNED_POLICY_SHA256 or adm.executable_sha256 != exe_before.sha256:
         return _stop("ADMISSION_MISMATCH")
     if prior is not None:
-        if not any(prior is r for r in _ISSUED):
-            return _stop("RELAUNCH_NOT_ADMITTED")
         if prior.profile_identity != adm.profile_identity or prior.executable_sha256 != exe_before.sha256:
             return _stop("RELAUNCH_PROFILE_MISMATCH")
     try:
@@ -256,17 +256,24 @@ def launch(ops: Operations, *, prior: Optional[LaunchRecord] = None,
 
 # ----------------------------------------------------------------------------- production
 class ProductionOperations(Operations):  # NOT exercised against Kodi; admission deliberately absent
-    def __init__(self, admission_provider: Optional[Callable[[], Optional[Admission]]] = None) -> None:
-        # Wired by the operator's code (e.g. DisposableAdmission.launcher_admission), never by data.
-        self._admission_provider = admission_provider
+    def __init__(self, operation: str, device_uuid: str, build_id: Optional[str] = None,
+                 overlay_id: Optional[str] = None) -> None:
+        # Identifiers select WHICH helper operation to verify; they carry no authority.
+        self._operation, self._uuid, self._build, self._overlay = operation, device_uuid, build_id, overlay_id
         from tools import bm_test_app as app
         self._app = app
         self._services = app.Services.production()
         self._lister = self._services.process_lister
 
-    def admission(self) -> Optional[Admission]:
-        # Refuses unless a provider backed by independent evidence (bm_redlight_admission) is wired.
-        return self._admission_provider() if self._admission_provider else None
+    def admission(self, prior: Optional[LaunchRecord] = None) -> Optional[Admission]:
+        # Always the trusted verifier against the actual authorized profile; no callback, no override.
+        from tools import bm_redlight_admission as bridge
+        if prior is not None and not any(prior is r for r in _ISSUED):
+            return None
+        return bridge.launch_admission(
+            bridge.production_isolation(), self._operation, self._uuid,
+            prior_identity=None if prior is None else prior.profile_identity,
+            build_id=self._build, overlay_id=self._overlay)
 
     def read_policy(self) -> Optional[bytes]:
         return _read_regular(REVIEWED_PROFILE, MAX_POLICY_BYTES, True)

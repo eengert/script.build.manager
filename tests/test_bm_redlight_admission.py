@@ -82,8 +82,8 @@ class BridgeTests(unittest.TestCase):
                          (launcher.PINNED_POLICY_SHA256, bridge.PINNED_EXECUTABLE_SHA256))
         self.assertEqual(a, adm.launcher_admission())          # same identity every time
         self.assertEqual(self.tree_state(), before)            # the bridge writes nothing
-        self.assertEqual(launcher.ProductionOperations(adm.launcher_admission).admission(), a)
-        self.assertIsNone(launcher.ProductionOperations().admission())
+        with mock.patch.object(bridge, 'production_isolation', return_value=self.helper):
+            self.assertEqual(launcher.ProductionOperations(OP, UUID_FRESH).admission(), a)
 
     # ---- false admission --------------------------------------------------------------------
     def test_no_preserved_operation_or_wrong_phase_is_refused(self):
@@ -173,24 +173,213 @@ class BridgeTests(unittest.TestCase):
         # no admission on the real-style path: refused (a marker is never accepted there)
         # (isolated roots still accept the offline marker; production passes isolated_root=None)
         calls = []
-        real = adm.recheck
-        adm_spy = mock.Mock(wraps=adm)
-        adm_spy.recheck = lambda fd: (calls.append(1), real(fd))[1]
-        transfer.stage(self.src, self.target.portable_data / 'userdata', journal, admission=adm_spy, **kw)
+        real = bridge.DisposableAdmission.recheck.__get__(adm)
+        with mock.patch.object(bridge.DisposableAdmission, 'recheck',
+                               lambda self_, fd: (calls.append(1), real(fd))[1]):
+            transfer._stage(self.src, self.target.portable_data / 'userdata', journal, admission=adm, **kw)
         self.assertTrue(calls)                                 # checked before writes
         # same verified identity still admits the launcher after staging; second stage is one-shot
         self.assertIsInstance(adm.launcher_admission(), launcher.Admission)
         with self.assertRaisesRegex(transfer.TransferRefused, 'DEST_STAGE_ALREADY_ATTEMPTED'):
-            transfer.stage(self.src, self.target.portable_data / 'userdata', Path(self.tmp.name) / 'tj2',
-                           admission=adm_spy, **kw)
+            transfer._stage(self.src, self.target.portable_data / 'userdata', Path(self.tmp.name) / 'tj2',
+                            admission=adm, **kw)
+
+    # ---- production-equivalent bypass attempts ------------------------------------------------
+    def patched(self):
+        return mock.patch.object(bridge, 'production_isolation', return_value=self.helper)
+
+    def test_production_launcher_has_no_callback_and_refuses_without_evidence(self):
+        import inspect
+        self.assertEqual(list(inspect.signature(launcher.ProductionOperations).parameters),
+                         ['operation', 'device_uuid', 'build_id', 'overlay_id'])
+        self.run_phase('preserve')
+        self.fresh_profile()
+        ops = launcher.ProductionOperations(OP, '99999999-9999-4999-8999-999999999999')   # wrong uuid
+        with self.patched(), mock.patch.object(launcher.subprocess, 'Popen') as popen:
+            r = launcher.launch(ops)
+        self.assertEqual((r.status, r.code), ('STOP', 'ADMISSION_UNAVAILABLE'))
+        popen.assert_not_called()
+
+    @unittest.skipUnless(fixture_base.ARCHIVE.exists() and fixture_base.PIL_XML.exists(), 'pinned inputs unavailable')
+    def test_public_stage_verifies_the_profile_itself_and_writes_nothing_when_refused(self):
+        journal = Path(self.tmp.name) / 'pj'
+        with self.patched():
+            before = self.tree_state()
+            with self.assertRaises((p.Refusal, bm.HelperError, ValueError, OSError)):
+                transfer.stage(self.src, journal, operation=OP, expected_device_uuid=UUID_FRESH)   # not preserved
+            self.assertFalse(journal.exists())
+            self.run_phase('preserve')
+            self.fresh_profile()
+            (self.target.portable_data / 'userdata/addon_data/script.build.manager/build-library/registry.json'
+             ).write_bytes(tt.EMPTY_REGISTRY)
+            with mock.patch.object(transfer, '_kodi_running', return_value=False):
+                result = transfer.stage(self.src, journal, operation=OP, expected_device_uuid=UUID_FRESH)
+        self.assertEqual(result['policy'], 'sentinel-only')
+        del before
+
+    # ---- required relaunch ----------------------------------------------------------------------
+    BUILD, OVERLAY, ENTRY = 'bm-item8-authored', 'item8-authored-unauthenticated', 'a' * 64
+
+    def pending(self, **over):
+        import resources.lib.frozen_install as fi
+        from resources.lib.build_library import (BuildLibrary, LibraryInstallTarget, LibrarySource,
+                                                 isolated_library_install_authority)
+        data = self.target.bm_data_dir
+        lib = data / 'build-library'
+        (lib / 'builds').mkdir(parents=True, exist_ok=True)
+        (lib / 'builds' / (self.ENTRY + '.json')).write_bytes(b'{}')
+        fields = dict(transaction_id='11111111-1111-4111-8111-111111111111', build_id=self.BUILD, manifest_path='',
+                      device_profile_id='devprofile', manifest_fingerprint='a' * 64,
+                      phase=fi.FrozenInstallPhase.AWAITING_RESTART,
+                      originating_kodi_session_id='22222222-2222-4222-8222-222222222222',
+                      original_update_policy=fi.AddonUpdatePolicy(1), created_at='2026-12-01T00:00:00Z',
+                      updated_at='2026-12-01T00:00:00Z', status_code=bridge.PENDING_STATUS, status_message='m',
+                      private_overlay_id=self.OVERLAY, private_overlay_required=True,
+                      lifecycle_stage=fi.FrozenLifecycleStage.QUIESCENCE_AWAITING_RESTART,
+                      activation_hold_ids=bridge.REDLIGHT_HOLD, activation_hold_released=False,
+                      lifecycle_restart_count=1)
+        fields.update(over)
+        with isolated_library_install_authority(BuildLibrary(str(lib))):
+            fields.setdefault('library_target', LibraryInstallTarget(LibrarySource(str(lib), self.ENTRY), 'devprofile'))
+            tx = fi.FrozenInstallTransaction(**fields)
+        (data / 'frozen_install_transaction.json').write_text(json.dumps(tx.to_dict()))
+
+    def relaunch_ops(self, helper=None):
+        """A launcher double whose ONLY difference from production is spawn/process access."""
+        from tests import test_bm_sandbox_launch as sl
+        parent = self
+
+        class Ops(sl.FakeOps):
+            def admission(self, prior=None):
+                return bridge.launch_admission(
+                    parent.helper, OP, UUID_FRESH,
+                    prior_identity=None if prior is None else prior.profile_identity,
+                    build_id=parent.BUILD, overlay_id=parent.OVERLAY)
+        ops = Ops()
+        ops.ids[launcher.TARGET_EXE] = launcher.FileId(bridge.PINNED_EXECUTABLE_SHA256, 10, 1, 2, 3)
+        return ops, sl
+
+    def first_launch(self):
+        self.ready()
+        ops, sl = self.relaunch_ops()
+        c = sl.Clock()
+        r = launcher.launch(ops, clock=c, sleep=c.sleep)
+        self.assertEqual(r.status, 'OK', r.code)
+        return r
+
+    def relaunch(self, prior):
+        ops, sl = self.relaunch_ops()
+        c = sl.Clock()
+        r = launcher.launch(ops, prior=prior, clock=c, sleep=c.sleep)
+        return r, ops
+
+    def test_initial_launch_stays_strict_and_rejects_pending_state(self):
+        self.ready()
+        self.pending()
+        self.refused(lambda: bridge.launch_admission(self.helper, OP, UUID_FRESH))
+
+    def test_genuine_pending_red_light_restart_is_admitted_for_relaunch(self):
+        first = self.first_launch()
+        self.pending()
+        before = self.tree_state()
+        r, ops = self.relaunch(first.record)
+        self.assertEqual((r.status, r.code), ('OK', 'OK'))
+        self.assertEqual(len(ops.spawned), 1)
+        self.assertEqual(self.tree_state(), before)            # nothing cleared, released or advanced
+        self.assertTrue((self.target.bm_data_dir / 'frozen_install_transaction.json').exists())
+
+    def test_fabricated_prior_record_or_identity_refuses_without_spawn(self):
+        first = self.first_launch()
+        self.pending()
+        for forged in (launcher.LaunchRecord(profile_identity=first.record.profile_identity,
+                                             executable_sha256=first.record.executable_sha256),
+                       {'profile_identity': first.record.profile_identity}):
+            r, ops = self.relaunch(forged)
+            self.assertEqual((r.status, r.code), ('STOP', 'RELAUNCH_NOT_ADMITTED'))
+            self.assertEqual(ops.spawned, [])
+
+    def stop_without_spawn(self, first):
+        r, ops = self.relaunch(first.record)
+        self.assertEqual(r.status, 'STOP')
+        self.assertEqual(ops.spawned, [])
+        return r
+
+    def test_wrong_profile_uuid_or_executable_refuses(self):
+        first = self.first_launch()
+        self.pending()
+        (self.target.portable_data / 'userdata/guisettings.xml').write_text(GUI % '33333333-3333-4333-8333-333333333333')
+        self.assertEqual(self.stop_without_spawn(first).code, 'ADMISSION_UNAVAILABLE')
+        (self.target.portable_data / 'userdata/guisettings.xml').write_text(GUI % UUID_FRESH)
+        ops, sl = self.relaunch_ops()
+        ops.ids[launcher.TARGET_EXE] = launcher.FileId('0' * 64, 10, 1, 2, 3)         # wrong executable
+        c = sl.Clock()
+        r = launcher.launch(ops, prior=first.record, clock=c, sleep=c.sleep)
+        self.assertEqual((r.status, r.code), ('STOP', 'ADMISSION_MISMATCH'))
+        self.assertEqual(ops.spawned, [])
+
+    def test_substituted_disposable_tree_refuses_relaunch(self):
+        first = self.first_launch()
+        shutil.rmtree(self.target.portable_data)
+        self.fresh_profile()
+        self.pending()
+        self.assertEqual(self.stop_without_spawn(first).code, 'ADMISSION_UNAVAILABLE')
+
+    def test_corrupt_unrelated_or_unexpected_coordinator_state_refuses(self):
+        import resources.lib.frozen_install as fi
+        first = self.first_launch()
+        data = self.target.bm_data_dir
+        cases = {
+            'corrupt': lambda: (data / 'frozen_install_transaction.json').write_bytes(b'{"garbage":'),
+            'other_build': lambda: self.pending(build_id='some-other-build'),
+            'other_hold': lambda: self.pending(activation_hold_ids=('plugin.video.other',)),
+            'released_hold': lambda: self.pending(activation_hold_released=True),
+            'wrong_phase': lambda: self.pending(phase=fi.FrozenInstallPhase.NEEDS_ATTENTION),
+            'wrong_stage': lambda: self.pending(lifecycle_stage=fi.FrozenLifecycleStage.NONE),
+            'restart_count': lambda: self.pending(lifecycle_restart_count=2),
+            'other_overlay': lambda: self.pending(private_overlay_id='someone-elses-overlay'),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                self.stop_without_spawn(first)
+        self.pending()
+        for extra in ('restart_transaction.json', 'activation_hold.json', 'create_capture_transaction.json',
+                      '.frozen-install.tmp', 'applied-publication.json'):
+            with self.subTest(extra):
+                target = data / extra if extra != 'applied-publication.json' else data / 'build-library' / extra
+                target.write_bytes(b'{}')
+                self.stop_without_spawn(first)
+                target.unlink()
+        (self.target.portable_data / '.bm-stage').mkdir()
+        self.stop_without_spawn(first)
+        (self.target.portable_data / '.bm-stage').rmdir()
+        r, ops = self.relaunch(first.record)                   # control: still admitted when clean
+        self.assertEqual(r.status, 'OK')
+
+    def test_original_profile_keeps_strict_guards_during_relaunch(self):
+        first = self.first_launch()
+        self.pending()
+        import fcntl
+        lock = self.parent / self.paths['original'] / 'userdata/addon_data/script.build.manager/restart_transaction.lock'
+        lock.write_bytes(b'')
+        os.chmod(lock, 0o600)
+        r, ops = self.relaunch(first.record)                   # modified original: integrity refuses
+        self.assertEqual(r.status, 'STOP')
+        self.assertEqual(ops.spawned, [])
+
+    def test_staging_one_shot_marker_is_not_a_pending_state_exception(self):
+        first = self.first_launch()
+        self.pending()
+        (self.target.bm_data_dir / '.bm-transfer-attempted').write_bytes(b'{}')   # ignored by guards, kept
+        self.assertEqual(self.relaunch(first.record)[0].status, 'OK')
 
     # ---- consumers ---------------------------------------------------------------------------
     def test_launcher_refuses_when_the_provider_fails(self):
-        adm = self.ready()
-        shutil.rmtree(self.target.portable_data)
-        self.fresh_profile()
-        ops = launcher.ProductionOperations(adm.launcher_admission)
-        with mock.patch.object(launcher.subprocess, 'Popen') as popen:
+        self.ready()
+        (self.target.bm_data_dir / 'activation_hold.json').write_bytes(b'{}')   # evidence no longer clean
+        ops = launcher.ProductionOperations(OP, UUID_FRESH)
+        with mock.patch.object(launcher.subprocess, 'Popen') as popen, \
+                mock.patch.object(bridge, 'production_isolation', return_value=self.helper):
             r = launcher.launch(ops)
         self.assertEqual((r.status, r.code), ('STOP', 'ADMISSION_UNAVAILABLE'))
         popen.assert_not_called()
