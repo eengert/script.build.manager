@@ -432,11 +432,13 @@ def _validate_marker(portable_fd, portable, uuid):
 class Destination:
     """Authenticated destination: held no-follow descriptors plus recorded identities."""
 
-    def __init__(self, userdata, *, expected_device_uuid, isolated_root, process_probe):
+    def __init__(self, userdata, *, expected_device_uuid, isolated_root, process_probe, admission=None):
+        self.admission = admission     # bm_redlight_admission.DisposableAdmission (independent authority)
         self.userdata = Path(userdata)
         self.portable = self.userdata.parent
         self.uuid = expected_device_uuid
         self.probe = process_probe
+        self.isolated = isolated_root is not None
         allowed = Path(isolated_root) if isolated_root is not None else Path(TEST_APP_PORTABLE)
         if self.userdata.name != 'userdata' or self.portable != allowed or not self.userdata.is_absolute():
             _refuse('DEST_NOT_AUTHORIZED_TARGET')
@@ -483,7 +485,15 @@ class Destination:
         uuid = _uuid(self.fds['userdata'])
         if not self.uuid or uuid != self.uuid:
             _refuse('DEST_IDENTITY_MISMATCH')
-        _validate_marker(self.fds['portable'], self.portable, uuid)
+        if self.admission is not None:
+            try:
+                self.admission.recheck(self.fds['portable'])     # bound to the helper-verified tree
+            except Exception:
+                _refuse('DEST_ADMISSION_INVALID')
+        elif self.isolated:
+            _validate_marker(self.fds['portable'], self.portable, uuid)    # offline test roots only
+        else:
+            _refuse('DEST_ADMISSION_REQUIRED')                   # the real Test.app profile needs admission
         for name in ('frozen_install_transaction.json', 'restart_transaction.json'):
             if os.path.lexists(self.userdata / _AD / name):
                 _refuse('DEST_TRANSACTION_ACTIVE')
@@ -591,10 +601,10 @@ def _same_meta(existing, wanted):
 
 # ------------------------------------------------------------------------------- stage
 def stage(source, userdata, journal, *, expected_device_uuid, admit_variant=False,
-          isolated_root=None, process_probe=_kodi_running):
+          isolated_root=None, process_probe=_kodi_running, admission=None):
     info = inspect_source(source, admit_variant=admit_variant)
     dest = Destination(userdata, expected_device_uuid=expected_device_uuid, isolated_root=isolated_root,
-                       process_probe=process_probe)
+                       process_probe=process_probe, admission=admission)
     if str(journal).startswith(str(dest.portable) + os.sep):
         dest.close()
         _refuse('JOURNAL_PATH_INVALID')

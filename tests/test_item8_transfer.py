@@ -589,6 +589,34 @@ class TransferTests(unittest.TestCase):
         self._failed_completion(partial_then_fail)
         self.assertIn('{"kind": \n{"error"', (self.tmp / 'j' / 'journal.jsonl').read_text())
 
+    # ---- independent admission (bridge) -------------------------------------------------------
+    def test_admission_failure_refuses_before_any_write(self):
+        class Bad:
+            def recheck(self, fd):
+                raise RuntimeError('not the admitted tree')
+        before = self.tree()
+        with self.assertRaisesRegex(t.TransferRefused, 'DEST_ADMISSION_INVALID'):
+            self.stage(admission=Bad())
+        self.assertEqual(self.tree(), before)
+
+    def test_admission_is_rechecked_and_replaces_the_marker_authority(self):
+        calls = []
+
+        class Good:
+            def recheck(self, fd):
+                calls.append(os.fstat(fd).st_ino)
+        (self.portable / t.DISPOSABLE_MARKER).unlink()           # no marker at all
+        self.stage(admission=Good())
+        self.assertGreater(len(calls), 3)                        # before the writes, not once
+
+    def test_real_profile_path_requires_admission_and_never_a_marker(self):
+        with patch.object(t, 'TEST_APP_PORTABLE', str(self.portable)):
+            before = self.tree()
+            with self.assertRaisesRegex(t.TransferRefused, 'DEST_ADMISSION_REQUIRED'):
+                t.stage(self.base_src, self.user, self.tmp / 'jr', expected_device_uuid=UUID,
+                        process_probe=lambda: False)
+        self.assertEqual(self.tree(), before)
+
 
 if __name__ == '__main__':
     unittest.main()

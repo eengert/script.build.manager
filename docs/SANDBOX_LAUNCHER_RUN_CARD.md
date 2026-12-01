@@ -10,8 +10,11 @@ SHA-256 in the module, and are the exact bytes handed to `sandbox-exec` (no path
 No `open`, no LaunchServices, no unsandboxed fallback, no in-app-restart substitute.
 
 * **Admission authority** comes only from `Operations.admission()`. The caller supplies nothing.
-  **Production returns none, so production launch refuses (`ADMISSION_UNAVAILABLE`): BLOCKED**
-  until an independent fresh-disposable-profile verifier exists and is wired in.
+  `ProductionOperations()` still returns none, so launch refuses (`ADMISSION_UNAVAILABLE`) unless an
+  operator wires `ProductionOperations(admission_provider=...)` to an independent verifier. The
+  provider shipped for this is `tools/bm_redlight_admission.DisposableAdmission.launcher_admission`
+  (helper-evidence based; see the admission-bridge section of `ITEM8_NATIVE_REDLIGHT_PREPARATION.md`).
+  The launcher itself remains PARTIAL and not independently accepted.
 * A relaunch needs a `LaunchRecord` actually issued by this module in this process, the same
   profile identity and the same executable digest, and a conclusive stopped-process check.
 * Observation: root PID, executable, argv and process start time are rechecked; the census

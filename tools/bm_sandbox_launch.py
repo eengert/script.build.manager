@@ -208,7 +208,10 @@ def verify_process_tree(ops: Operations, pid: int, start: str, *, clock: Callabl
 
 def launch(ops: Operations, *, prior: Optional[LaunchRecord] = None,
            clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> Result:
-    adm = ops.admission()
+    try:
+        adm = ops.admission()
+    except Exception:
+        adm = None                                   # a failing verifier is a refusal, not a crash
     if not isinstance(adm, Admission):
         return _stop("ADMISSION_UNAVAILABLE")
     policy = ops.read_policy()
@@ -253,15 +256,17 @@ def launch(ops: Operations, *, prior: Optional[LaunchRecord] = None,
 
 # ----------------------------------------------------------------------------- production
 class ProductionOperations(Operations):  # NOT exercised against Kodi; admission deliberately absent
-    def __init__(self) -> None:
+    def __init__(self, admission_provider: Optional[Callable[[], Optional[Admission]]] = None) -> None:
+        # Wired by the operator's code (e.g. DisposableAdmission.launcher_admission), never by data.
+        self._admission_provider = admission_provider
         from tools import bm_test_app as app
         self._app = app
         self._services = app.Services.production()
         self._lister = self._services.process_lister
 
     def admission(self) -> Optional[Admission]:
-        # BLOCKED: no independent verifier of a fresh disposable profile exists. Not manufactured.
-        return None
+        # Refuses unless a provider backed by independent evidence (bm_redlight_admission) is wired.
+        return self._admission_provider() if self._admission_provider else None
 
     def read_policy(self) -> Optional[bytes]:
         return _read_regular(REVIEWED_PROFILE, MAX_POLICY_BYTES, True)

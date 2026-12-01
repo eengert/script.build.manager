@@ -144,6 +144,21 @@ Let `P=/Applications/Kodi Build Manager Test.app/Contents/Resources/Kodi/portabl
 6. Uncertain transaction: leave the clone, journal and logs in the evidence directory
    untouched; do not clear it; still restore the original by rename.
 
+## 5a. Admission bridge (supersedes the manual swap and the self-written marker for the real profile)
+
+`tools/bm_redlight_admission.py` derives one in-process `DisposableAdmission` from the accepted
+profile-isolation journal (`preserve` only; the helper's `bm-original-ID` layout replaces the
+`.af3-preserved` rename) and fresh observation. The same object is passed to
+`bm_item8_transfer.stage(admission=...)` (re-checked before every write; the real Test.app profile
+path now refuses without it and never accepts a marker) and to
+`bm_sandbox_launch.ProductionOperations(admission_provider=adm.launcher_admission)`.
+It proves: original verified byte-for-byte; journal valid, un-advanced `preserved`; Kodi stopped;
+active tree distinct, clean of transaction/hold/publication artifacts, expected distinct
+`services.deviceuuid`, and **AF3-disjoint** (no non-empty file with the same path and bytes as the
+original). It does **not** prove the tree was created fresh or is pristine default Estuary: no
+existing record proves creation. The admission is not persisted, so staging and launch must run in
+one process; a crash needs a new `admit` on the still-`preserved` journal.
+
 ## 6. Remaining gates before a native run
 
 * Independent review of the transfer utility, variant fixture, sandbox profile and
