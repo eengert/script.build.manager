@@ -358,7 +358,7 @@ class Isolation:
             if name in locks:
                 self.probe_lock(fd, name)
             elif library and name == 'applied-publication.json' and publication_ok is not None:
-                publication_ok()               # ORIGINAL profile only: refuses unless completed
+                publication_ok(fd)             # ORIGINAL profile only; ``fd`` IS the inspected library
             elif ('transaction' in name or 'hold' in name or name.endswith('.lock') or
                   name == 'applied-publication.json' or name.startswith(('.stage-', '.frozen-install.'))):
                 raise Refusal('transaction_or_hold_requires_reconciliation')
@@ -371,40 +371,80 @@ class Isolation:
                 nested = os.open(name, DIR, dir_fd=fd)
                 try:
                     if name == 'build-library':
-                        self.coordinator_guard(nested, library=True, publication_ok=publication_ok)
+                        self.coordinator_guard(
+                            nested, library=True,
+                            publication_ok=(lambda library_fd, _data=fd: publication_ok(_data, library_fd))
+                            if publication_ok is not None else None)
                     else:
                         self.resolution_guard(nested)
                 finally:
                     os.close(nested)
 
-    def completed_publication(self, parent_fd, name):
-        """True only for a genuinely completed, acknowledged publication in the tree ``name``.
+    def completed_publication(self, data_fd, library_fd):
+        """Verify a genuinely completed, acknowledged publication in the library ALREADY INSPECTED.
 
-        Reuses production semantics: the ACK must parse (AppliedPublication), ``applied.json`` must equal
-        its candidate (materialized) and the candidate's resolution evidence must verify
-        (``BuildLibrary.pending_publication() is None``). Read-only; the record is never touched. The
-        verification is bound to the inspected tree's identity before and after.
+        Everything is read through the held descriptors (``library_fd`` and ``install_resolutions``
+        under ``data_fd``) using the production parsers and validators; no pathname is reopened, so a
+        substituted library cannot supply the evidence. Mirrors ``BuildLibrary.pending_publication()``:
+        the ACK parses and is acknowledged, ``applied.json`` equals its candidate (materialized), and
+        the candidate's resolution evidence loads and binds. Read-only. Returns the identities of the
+        trees that were verified, for binding to the profile evidence.
         """
-        tree = exists(parent_fd, name)
-        need(tree is not None and stat.S_ISDIR(tree.st_mode), 'publication_unverifiable')
-        before = identity(tree)
-        from resources.lib.build_library import BuildLibrary, isolated_library_install_authority
-        library = str(self.parent / name / 'userdata' / 'addon_data' / bm.BUILD_MANAGER_ID / 'build-library')
+        import json as _json
+        from resources.lib import build_library as bl
+        from resources.lib.build_identity import bind_resolutions
+        from resources.lib.frozen_resolution import FrozenInstallResolutionManifest
+        from resources.lib.resolver import resolve_manifest
+        child = exists(data_fd, 'build-library')
+        need(child is not None and identity(child) == identity(os.fstat(library_fd)), 'publication_identity_changed')
         try:
-            with isolated_library_install_authority(BuildLibrary(library)):
-                reader = BuildLibrary(library)
-                journal = reader.publication_journal()
-                done = journal is not None and journal.state == 'acknowledged' and reader.pending_publication() is None
-        except Exception:
-            raise Refusal('publication_unverifiable') from None
-        after = exists(parent_fd, name)
-        need(after is not None and identity(after) == before, 'publication_identity_changed')
-        need(done, 'publication_not_completed')
-        return True
+            resolutions = os.open('install_resolutions', DIR, dir_fd=data_fd)
+        except OSError:
+            raise Refusal('publication_unverifiable') from None   # no resolution evidence: not completed
+        try:
+            try:
+                journal = bl.BuildLibrary._publication_at(library_fd)            # production parser
+                need(journal is not None and journal.state == 'acknowledged', 'publication_not_completed')
+                candidate = journal.candidate
+                need(bl.BuildLibrary._applied_at(library_fd) == candidate, 'publication_not_completed')
+                carrier = bl.BuildLibrary(str(self.target.build_library_dir))    # method carrier only
+                public, frozen, _ = carrier._load_at(library_fd, candidate.entry_id, carrier._registry(library_fd))
+                fingerprint = candidate.resolution_fingerprint
+                need(re.fullmatch('[0-9a-f]{64}', fingerprint) is not None, 'publication_not_completed')
+                raw = bl._read_at(resolutions, fingerprint + '.json', bl.FILE_LIMIT)
+                resolution = FrozenInstallResolutionManifest.from_dict(_json.loads(raw))
+                need(resolution.resolution_fingerprint == fingerprint, 'publication_not_completed')
+                desired = resolve_manifest(public, candidate.device_profile_id)
+                bind_resolutions(desired.build.id, frozen, resolution, policies=desired.frozen_install_policies)
+            except Refusal:
+                raise
+            except Exception:
+                raise Refusal('publication_unverifiable') from None
+            again = exists(data_fd, 'install_resolutions')
+            need(again is not None and identity(again) == identity(os.fstat(resolutions)) and
+                 exists(data_fd, 'build-library') is not None and
+                 identity(exists(data_fd, 'build-library')) == identity(os.fstat(library_fd)),
+                 'publication_identity_changed')
+            return {'data': identity(os.fstat(data_fd)), 'library': identity(os.fstat(library_fd)),
+                    'resolutions': identity(os.fstat(resolutions))}
+        finally:
+            os.close(resolutions)
+
+    @staticmethod
+    def bind_publication(bound, evidence):
+        """The trees that supplied completion evidence must be the ones the profile evidence records."""
+        if not bound:
+            return
+        base = b'/userdata/addon_data/' + bm.BUILD_MANAGER_ID.encode()
+        for key, rel in (('data', base), ('library', base + b'/build-library'),
+                         ('resolutions', base + b'/install_resolutions')):
+            row = evidence.get(digest(rel))
+            need(row is not None and tuple(row['id']) == tuple(bound[key]), 'publication_identity_changed')
 
     def clear_transactions(self, fd, name, relaxed=False, original=False):
         if relaxed:       # quarantine only: the stopped DISPOSABLE tree is moved whole, never inspected or cleared
-            return
+            return {}
+        bound = {}
         rel = ('userdata', 'addon_data', bm.BUILD_MANAGER_ID)
         root = os.open(name, DIR, dir_fd=fd)
         try:
@@ -417,7 +457,8 @@ class Isolation:
                 root = nxt
             if st is not None:
                 self.coordinator_guard(
-                    root, publication_ok=(lambda: self.completed_publication(fd, name)) if original else None)
+                    root, publication_ok=(lambda data, library: bound.update(
+                        self.completed_publication(data, library))) if original else None)
         finally:
             os.close(root)
         stage_fd = os.open(name, DIR, dir_fd=fd)
@@ -425,6 +466,7 @@ class Isolation:
             need(exists(stage_fd, bm.STAGE_AREA_NAME) is None, 'stage_requires_reconciliation')
         finally:
             os.close(stage_fd)
+        return bound
 
     def read_record(self, fd, name, *, strict_mode=True):
         observed = exists(fd, name)
@@ -656,7 +698,9 @@ class Isolation:
                 elif quarantine:
                     # only the exact tree snapshotted above, never "whatever is at the active path"
                     relaxed = key == 'active' and snapshot_id is not None and tid == snapshot_id
-            self.clear_transactions(fd, paths[key], relaxed, original=tid == original_id)
+            bound = self.clear_transactions(fd, paths[key], relaxed, original=tid == original_id)
+            if tid == original_id:
+                self.bind_publication(bound, prior['original'])
             if relaxed:   # point of use: re-verify the relaxed tree is still the exact verified one
                 now = exists(fd, paths[key])
                 need(now is not None and identity(now) == (fresh_id or snapshot_id), 'fresh_identity_invalid')
@@ -828,7 +872,9 @@ class Isolation:
         need(exists(fd, source) is not None, 'source_missing')
         need(exists(fd, source).st_dev == os.fstat(fd).st_dev, 'cross_volume')
         verify(fd, source, evidence, self.native)
-        self.clear_transactions(fd, source, relaxed, original)
+        bound = self.clear_transactions(fd, source, relaxed, original)
+        if original:
+            self.bind_publication(bound, evidence)       # before any rename: same library as the evidence
         self.guard(fd)
         self.fault('before_rename_' + phase)
         self.guard(fd)
@@ -863,8 +909,9 @@ class Isolation:
                 st = exists(fd, paths['active'])
                 need(st is not None and stat.S_ISDIR(st.st_mode), 'original_missing')
                 need(st.st_dev == os.fstat(fd).st_dev, 'cross_volume')
-                self.clear_transactions(fd, paths['active'], original=True)   # this tree IS the original
+                bound = self.clear_transactions(fd, paths['active'], original=True)   # this tree IS the original
                 original = snapshot(fd, paths['active'], self.native, durable=True)
+                self.bind_publication(bound, original)           # before any journal exists
                 rec = {'version': 1, 'operation': op, 'target': str(self.target.root), 'paths': paths,
                        'parent': identity(os.fstat(fd)), 'bundle': bm.inspect_bundle(self.target).info_plist_sha256,
                        'phase': 'prepared', 'previous': None, 'original': original, 'fresh': None}

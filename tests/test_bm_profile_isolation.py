@@ -1344,6 +1344,81 @@ class PublicationGateTests(unittest.TestCase):
                 self.assert_refused_in_place('transaction_or_hold')
                 (self.target.bm_data_dir / name).unlink()
 
+    # ---- authority binding: a substituted library must never supply the completion evidence ------
+    def substitute_library(self):
+        """Replace the guarded library with a different one holding a valid completed ACK; the outer
+        portable profile directory keeps its identity."""
+        data = self.target.bm_data_dir
+        if not hasattr(self, 'spare'):
+            self.spare = Path(self.tmp.name) / 'spare'
+            (self.spare / 'data').mkdir(parents=True)
+            install_completed_publication(self, self.spare / 'data')
+        shutil.move(str(data / 'build-library'), str(Path(self.tmp.name) / ('swapped-away-%d' % len(os.listdir(self.tmp.name)))))
+        shutil.copytree(self.spare / 'data' / 'build-library', data / 'build-library')
+
+    def test_substituted_library_at_initial_admission_is_refused_before_a_journal_exists(self):
+        self.completed()
+        self.edit_publication(state='pending')                  # the ACTUAL guarded library is pending
+        outer = p.identity(self.target.portable_data.stat())
+        real = self.helper.completed_publication
+        swapped = []
+
+        def swap_then_verify(*args):
+            if not swapped:
+                swapped.append(True)
+                self.substitute_library()                       # path now holds a completed library
+            return real(*args)
+        with mock.patch.object(self.helper, 'completed_publication', swap_then_verify):
+            self.assert_refused_in_place('publication_not_completed|publication_identity')
+        self.assertTrue(swapped)
+        self.assertEqual(p.identity(self.target.portable_data.stat()), outer)
+
+    def test_substituted_library_before_the_pre_rename_guard_is_refused_before_movement(self):
+        self.completed()
+        outer = p.identity(self.target.portable_data.stat())
+        real, calls = self.helper.clear_transactions, []
+
+        def guard(fd, name, relaxed=False, original=False):
+            if original:
+                calls.append(1)
+                if len(calls) == 2:                             # rename()'s own guard
+                    self.substitute_library()
+            return real(fd, name, relaxed, original)
+        with mock.patch.object(self.helper, 'clear_transactions', guard):
+            with self.assertRaises((p.Refusal, bm.HelperError)) as ctx:
+                self.run_phase('preserve')
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(self.target.portable_data.is_dir())      # nothing moved
+        self.assertEqual(list(self.parent.glob('portable_data.bm-original-*')), [])
+        self.assertIn('publication_identity_changed', str(ctx.exception))
+        self.assertEqual(p.identity(self.target.portable_data.stat()), outer)
+        phases = [json.loads(f.read_bytes())['phase'] for f in sorted((self.parent / self.paths['record']).glob('*.json'))]
+        self.assertEqual(phases, ['prepared'])                   # no preserved/restored success recorded
+
+    def test_substituted_original_library_at_restore_is_refused_before_movement(self):
+        self.completed()
+        self.run_phase('preserve')
+        self.fresh()
+        self.run_phase('park')
+        real, calls = self.helper.clear_transactions, []
+
+        def guard(fd, name, relaxed=False, original=False):
+            if original:
+                calls.append(1)
+                with_original = self.parent / self.paths['original']
+                shutil.rmtree(with_original / 'userdata/addon_data/script.build.manager/build-library')
+                shutil.copytree(self.spare / 'data' / 'build-library',
+                                with_original / 'userdata/addon_data/script.build.manager/build-library')
+            return real(fd, name, relaxed, original)
+        self.spare = Path(self.tmp.name) / 'spare'
+        (self.spare / 'data').mkdir(parents=True)
+        install_completed_publication(self, self.spare / 'data')
+        with mock.patch.object(self.helper, 'clear_transactions', guard):
+            with self.assertRaises((p.Refusal, bm.HelperError)):
+                self.run_phase('restore')                       # integrity/identity mismatch before rename
+        self.assertFalse(self.target.portable_data.exists())     # the original was NOT moved back
+        self.assertTrue((self.parent / self.paths['original']).is_dir())
+
     def test_a_disposable_profile_carrying_publication_state_is_never_admitted(self):
         self.run_phase('preserve')
         self.fresh()
