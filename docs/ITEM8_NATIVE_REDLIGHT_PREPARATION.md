@@ -136,7 +136,12 @@ Let `P` be the Test.app `portable_data`. Every mutating profile step uses the ac
    the original (full inventory, identities, `services.deviceuuid`).
 3. `preserve` the original with the isolation helper (it moves to `portable_data.bm-original-<op>`;
    the active path is now vacant).
-4. **Witness creation** of a genuinely new disposable Estuary profile at the vacant active
+4. **Create** the fresh profile with `tools/bm_fresh_profile.py` (`bootstrap(<op>)`; offline-tested only,
+   pending independent review): constants only, new `services.deviceuuid`, Estuary, discovery and remote
+   services (including TCP 9090) off, empty `build-library/registry.json`, evidence in
+   `.bm-fresh-profile-<op>/` (not an admission). Failure leaves everything retained and refuses a rerun:
+   `quarantine` then `restore` recovers (create an empty `portable_data` by hand first if none exists).
+   Then **witness** the creation: a genuinely new disposable Estuary profile at the vacant active
    location, recording its new identity and `services.deviceuuid`. **This creation is a separate,
    not-yet-existing prerequisite: nothing in the current journal proves it, and it has not
    happened.** The bridge can only show the tree is distinct from the original and carries no AF3
