@@ -351,12 +351,14 @@ class Isolation:
             need(stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode),
                  'coordinator_entry_invalid')
 
-    def coordinator_guard(self, fd, *, library=False):
+    def coordinator_guard(self, fd, *, library=False, publication_ok=None):
         locks = {'library.lock'} if library else {
             'restart_transaction.lock', 'frozen_install_transaction.lock', 'create_capture_transaction.lock'}
         for name in os.listdir(fd):
             if name in locks:
                 self.probe_lock(fd, name)
+            elif library and name == 'applied-publication.json' and publication_ok is not None:
+                publication_ok()               # ORIGINAL profile only: refuses unless completed
             elif ('transaction' in name or 'hold' in name or name.endswith('.lock') or
                   name == 'applied-publication.json' or name.startswith(('.stage-', '.frozen-install.'))):
                 raise Refusal('transaction_or_hold_requires_reconciliation')
@@ -369,13 +371,38 @@ class Isolation:
                 nested = os.open(name, DIR, dir_fd=fd)
                 try:
                     if name == 'build-library':
-                        self.coordinator_guard(nested, library=True)
+                        self.coordinator_guard(nested, library=True, publication_ok=publication_ok)
                     else:
                         self.resolution_guard(nested)
                 finally:
                     os.close(nested)
 
-    def clear_transactions(self, fd, name, relaxed=False):
+    def completed_publication(self, parent_fd, name):
+        """True only for a genuinely completed, acknowledged publication in the tree ``name``.
+
+        Reuses production semantics: the ACK must parse (AppliedPublication), ``applied.json`` must equal
+        its candidate (materialized) and the candidate's resolution evidence must verify
+        (``BuildLibrary.pending_publication() is None``). Read-only; the record is never touched. The
+        verification is bound to the inspected tree's identity before and after.
+        """
+        tree = exists(parent_fd, name)
+        need(tree is not None and stat.S_ISDIR(tree.st_mode), 'publication_unverifiable')
+        before = identity(tree)
+        from resources.lib.build_library import BuildLibrary, isolated_library_install_authority
+        library = str(self.parent / name / 'userdata' / 'addon_data' / bm.BUILD_MANAGER_ID / 'build-library')
+        try:
+            with isolated_library_install_authority(BuildLibrary(library)):
+                reader = BuildLibrary(library)
+                journal = reader.publication_journal()
+                done = journal is not None and journal.state == 'acknowledged' and reader.pending_publication() is None
+        except Exception:
+            raise Refusal('publication_unverifiable') from None
+        after = exists(parent_fd, name)
+        need(after is not None and identity(after) == before, 'publication_identity_changed')
+        need(done, 'publication_not_completed')
+        return True
+
+    def clear_transactions(self, fd, name, relaxed=False, original=False):
         if relaxed:       # quarantine only: the stopped DISPOSABLE tree is moved whole, never inspected or cleared
             return
         rel = ('userdata', 'addon_data', bm.BUILD_MANAGER_ID)
@@ -389,7 +416,8 @@ class Isolation:
                 os.close(root)
                 root = nxt
             if st is not None:
-                self.coordinator_guard(root)
+                self.coordinator_guard(
+                    root, publication_ok=(lambda: self.completed_publication(fd, name)) if original else None)
         finally:
             os.close(root)
         stage_fd = os.open(name, DIR, dir_fd=fd)
@@ -628,7 +656,7 @@ class Isolation:
                 elif quarantine:
                     # only the exact tree snapshotted above, never "whatever is at the active path"
                     relaxed = key == 'active' and snapshot_id is not None and tid == snapshot_id
-            self.clear_transactions(fd, paths[key], relaxed)
+            self.clear_transactions(fd, paths[key], relaxed, original=tid == original_id)
             if relaxed:   # point of use: re-verify the relaxed tree is still the exact verified one
                 now = exists(fd, paths[key])
                 need(now is not None and identity(now) == (fresh_id or snapshot_id), 'fresh_identity_invalid')
@@ -794,13 +822,13 @@ class Isolation:
         finally:
             os.close(repair)
 
-    def rename(self, fd, source, dest, evidence, phase, relaxed=False):
+    def rename(self, fd, source, dest, evidence, phase, relaxed=False, original=False):
         self.guard(fd)
         need(exists(fd, dest) is None, 'destination_collision')
         need(exists(fd, source) is not None, 'source_missing')
         need(exists(fd, source).st_dev == os.fstat(fd).st_dev, 'cross_volume')
         verify(fd, source, evidence, self.native)
-        self.clear_transactions(fd, source, relaxed)
+        self.clear_transactions(fd, source, relaxed, original)
         self.guard(fd)
         self.fault('before_rename_' + phase)
         self.guard(fd)
@@ -835,7 +863,7 @@ class Isolation:
                 st = exists(fd, paths['active'])
                 need(st is not None and stat.S_ISDIR(st.st_mode), 'original_missing')
                 need(st.st_dev == os.fstat(fd).st_dev, 'cross_volume')
-                self.clear_transactions(fd, paths['active'])
+                self.clear_transactions(fd, paths['active'], original=True)   # this tree IS the original
                 original = snapshot(fd, paths['active'], self.native, durable=True)
                 rec = {'version': 1, 'operation': op, 'target': str(self.target.root), 'paths': paths,
                        'parent': identity(os.fstat(fd)), 'bundle': bm.inspect_bundle(self.target).info_plist_sha256,
@@ -857,7 +885,7 @@ class Isolation:
                 if action == 'preserve':
                     self.save(journal, rec, 0)
                     index = 1
-                    self.rename(fd, paths['active'], paths['original'], rec['original'], 'preserve')
+                    self.rename(fd, paths['active'], paths['original'], rec['original'], 'preserve', original=True)
                     phase = 'preserved'
                 else:
                     rec, index = self.load(journal, op, fd)
@@ -894,7 +922,7 @@ class Isolation:
                         intent = dict(rec, phase='restoring', previous=digest(encoded(rec)))
                         self.save(journal, intent, index)
                         rec, index = intent, index + 1
-                        self.rename(fd, paths['original'], paths['active'], rec['original'], 'restore')
+                        self.rename(fd, paths['original'], paths['active'], rec['original'], 'restore', original=True)
                         phase = 'restored'
                     else:
                         phase = self.recover(fd, rec)

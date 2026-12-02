@@ -133,7 +133,7 @@ class DisposableAdmission:
                    "admission_identity_mismatch")
             if full:
                 p.verify(fd, paths["original"], rec["original"], h.native)
-                h.clear_transactions(fd, paths["original"])          # original: always strict
+                h.clear_transactions(fd, paths["original"], original=True)   # strict; only a COMPLETED publication
                 if self.pending is None:
                     h.clear_transactions(fd, paths["active"])        # initial: disposable must be clean
                     _disjoint(p.snapshot(fd, paths["active"], h.native), rec["original"])

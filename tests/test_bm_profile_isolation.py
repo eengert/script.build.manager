@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import subprocess
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -1223,6 +1224,153 @@ class QuarantineReconcileTests(unittest.TestCase):
         self.assertEqual(self.run_phase('reconcile')['phase'], 'parked')
         self.assertEqual(self.run_phase('restore')['phase'], 'restored')
         self.verify_at(self.paths['active'], self.before)
+
+
+def install_completed_publication(case, data_dir):
+    """Generate a REAL completed+acknowledged publication with the production library, then place it in
+    ``data_dir`` (a fabricated profile's script.build.manager directory)."""
+    from tests import test_build_library as tbl
+    helper = tbl.LibraryTests('test_applied_durable_distinct_selection_and_bridges')
+    helper.setUp()
+    case.addCleanup(helper.doCleanups)
+    entry = helper.register()
+    helper.library.select(entry.entry_id, 'desk')
+    helper.record_applied(entry)
+    source = helper.base / 'bm'
+    data_dir = Path(data_dir)
+    shutil.rmtree(data_dir / 'build-library', ignore_errors=True)       # scratch fixture only
+    shutil.copytree(source / 'build-library', data_dir / 'build-library')
+    shutil.copytree(source / 'install_resolutions', data_dir / 'install_resolutions')
+    return helper
+
+
+class PublicationGateTests(unittest.TestCase):
+    """The ONLY relaxation: a genuinely completed, acknowledged publication in the ORIGINAL profile."""
+    setUp = IsolationTests.setUp
+    fabricate = IsolationTests.fabricate
+    run_phase = IsolationTests.run_phase
+    fresh = IsolationTests.fresh
+
+    def lib(self, root=None):
+        return (root or self.target.portable_data) / 'userdata/addon_data/script.build.manager/build-library'
+
+    def completed(self):
+        install_completed_publication(self, self.target.bm_data_dir)
+        with p.directory(self.parent) as fd:
+            self.before = p.snapshot(fd, self.paths['active'], self.helper.native)   # evidence incl. new state
+        self.pub_bytes = (self.lib() / 'applied-publication.json').read_bytes()
+
+    def assert_refused_in_place(self, code='publication|transaction'):
+        with self.assertRaisesRegex((p.Refusal, bm.HelperError), code):
+            self.run_phase('preserve')
+        self.assertTrue(self.target.portable_data.is_dir())
+        self.assertEqual(list(self.parent.glob('.bm-profile-isolation-*')), [])
+        self.assertEqual(list(self.parent.glob('portable_data.bm-original-*')), [])
+
+    def test_completed_materialized_acknowledged_publication_permits_preserve(self):
+        self.completed()
+        self.assertEqual(self.run_phase('preserve')['phase'], 'preserved')
+        kept = self.parent / self.paths['original']
+        self.assertEqual((self.lib(kept)).joinpath('applied-publication.json').read_bytes(), self.pub_bytes)
+
+    def test_publication_bytes_and_identity_survive_preserve_park_restore(self):
+        self.completed()
+        self.run_phase('preserve')
+        self.fresh()
+        self.run_phase('park')
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        self.assertEqual(self.lib().joinpath('applied-publication.json').read_bytes(), self.pub_bytes)
+        with p.directory(self.parent) as fd:
+            p.verify(fd, self.paths['active'], self.before, self.helper.native)
+        self.assertEqual(p.identity(self.target.portable_data.stat()), self.before[p.digest(b'')]['id'])
+
+    def test_dirty_disposable_quarantine_then_restore_of_a_publication_bearing_original(self):
+        self.completed()
+        self.run_phase('preserve')
+        self.fresh()
+        (self.target.bm_data_dir / 'activation_hold.json').write_bytes(b'{}')
+        self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        self.assertEqual(self.lib().joinpath('applied-publication.json').read_bytes(), self.pub_bytes)
+        with p.directory(self.parent) as fd:
+            p.verify(fd, self.paths['active'], self.before, self.helper.native)
+
+    def edit_publication(self, **changes):
+        path = self.lib() / 'applied-publication.json'
+        value = json.loads(path.read_bytes())
+        value.update(changes)
+        path.write_text(json.dumps(value))
+
+    def test_pending_publication_refuses(self):
+        self.completed()
+        self.edit_publication(state='pending')
+        self.assert_refused_in_place('publication_not_completed')
+
+    def test_acknowledged_but_unmaterialized_publication_refuses(self):
+        self.completed()
+        (self.lib() / 'applied.json').unlink()                  # ACK visible, candidate not materialized
+        self.assert_refused_in_place('publication_not_completed')
+
+    def test_contradictory_applied_state_refuses(self):
+        self.completed()
+        other = json.loads((self.lib() / 'applied.json').read_bytes())
+        other['entry_id'] = 'f' * 64
+        (self.lib() / 'applied.json').write_text(json.dumps(other))
+        self.assert_refused_in_place('publication_unverifiable|publication_not_completed')
+
+    def test_malformed_publication_refuses(self):
+        for body in (b'{"garbage":', b'[]', b'{"schema_version":2}'):
+            with self.subTest(body=body):
+                self.completed() if not (self.lib() / 'applied-publication.json').exists() else None
+                (self.lib() / 'applied-publication.json').write_bytes(body)
+                self.assert_refused_in_place('publication_unverifiable|publication_not_completed')
+
+    def test_missing_or_invalid_resolution_evidence_refuses(self):
+        self.completed()
+        resolutions = self.target.bm_data_dir / 'install_resolutions'
+        record = next(resolutions.glob('*.json'))
+        original = record.read_bytes()
+        record.write_bytes(b'{"tampered":true}')
+        self.assert_refused_in_place('publication_unverifiable|publication_not_completed')
+        record.unlink()
+        self.assert_refused_in_place('publication_unverifiable|publication_not_completed')
+        record.write_bytes(original)
+
+    def test_other_guards_stay_strict_with_a_completed_publication_present(self):
+        self.completed()
+        for name in ('restart_transaction.json', 'activation_hold.json'):
+            with self.subTest(name):
+                (self.target.bm_data_dir / name).write_bytes(b'{}')
+                self.assert_refused_in_place('transaction_or_hold')
+                (self.target.bm_data_dir / name).unlink()
+
+    def test_a_disposable_profile_carrying_publication_state_is_never_admitted(self):
+        self.run_phase('preserve')
+        self.fresh()
+        install_completed_publication(self, self.target.bm_data_dir)
+        with self.assertRaisesRegex(p.Refusal, 'transaction_or_hold'):
+            self.run_phase('park')                              # ordinary park stays strict
+        from tools import bm_redlight_admission as bridge
+        (self.target.portable_data / 'userdata/guisettings.xml').write_text(
+            '<settings><setting id="services.deviceuuid">22222222-2222-4222-8222-222222222222</setting></settings>')
+        with self.assertRaises((p.Refusal, bm.HelperError)):
+            bridge.admit(self.helper, OP, expected_device_uuid='22222222-2222-4222-8222-222222222222')
+
+    def test_admission_accepts_a_completed_publication_only_in_the_original(self):
+        (self.target.portable_data / 'userdata/guisettings.xml').write_text(
+            '<settings><setting id="services.deviceuuid">11111111-1111-4111-8111-111111111111</setting></settings>')
+        self.completed()
+        self.run_phase('preserve')
+        minimal = self.target.portable_data / 'userdata'      # a minimal, AF3-disjoint disposable profile
+        (minimal / 'addon_data/script.build.manager/build-library').mkdir(parents=True)
+        (minimal / 'addon_data/script.build.manager/build-library/registry.json').write_text('{"e":[]}')
+        (minimal / 'guisettings.xml').write_text(
+            '<settings><setting id="services.deviceuuid">22222222-2222-4222-8222-222222222222</setting></settings>')
+        from tools import bm_redlight_admission as bridge
+        adm = bridge.admit(self.helper, OP, expected_device_uuid='22222222-2222-4222-8222-222222222222')
+        self.assertIsNotNone(adm)                               # strict clean disposable + completed original
+        self.assertEqual((self.lib(self.parent / self.paths['original']) / 'applied-publication.json'
+                          ).read_bytes(), self.pub_bytes)
 
 
 class BF4Tests(unittest.TestCase):
