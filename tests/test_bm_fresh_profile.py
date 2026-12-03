@@ -169,7 +169,7 @@ class FreshProfileTests(unittest.TestCase):
                     case.refused(case.boot, 'bootstrap_state_ambiguous')             # no ambiguous retry
                     case.original_intact()
                     if not case.target.portable_data.exists():                       # failed before first mkdir
-                        case.target.portable_data.mkdir()                            # documented manual step
+                        fresh._recover_vacant(case.helper, OP, confirm=fresh.CONFIRM)  # gated recovery entry
                     partial = case.files_under(case.target.portable_data)
                     self.assertEqual(case.run_phase('quarantine')['phase'], 'parked')
                     self.assertEqual(case.run_phase('restore')['phase'], 'restored')
@@ -180,6 +180,222 @@ class FreshProfileTests(unittest.TestCase):
                     self.assertTrue((evidence / 'intent.json').is_file())
                 finally:
                     case.doCleanups()
+
+
+    # ---- correction: substitution, evidence writes, vacant recovery, ws-discovery ---------------------
+    def swap(self, path):
+        """Detach the tree at path and put a different, empty directory in its place."""
+        os.rename(path, str(path) + '.moved')
+        os.mkdir(path)
+
+    def test_root_substitution_is_refused_and_never_populated_or_reported(self):
+        self.preserved()
+        root = self.target.portable_data
+        self.refused(lambda: self.boot(fault=lambda w: self.swap(root) if w == 'after_mkdir_active' else None),
+                     'bootstrap_substituted')
+        self.assertEqual(os.listdir(root), [])                                  # replacement untouched
+        self.assertFalse((self.parent / fresh.evidence_name(OP) / 'created.json').exists())
+        self.refused(self.boot, 'bootstrap_state_ambiguous')
+        self.original_intact()
+
+    def test_child_directory_and_file_substitution_is_refused(self):
+        for point, rel in (('after_dir_userdata', 'userdata'), ('after_dir_addon_data', 'userdata/addon_data'),
+                           ('after_dir_build-library', 'userdata/addon_data/script.build.manager/build-library'),
+                           ('after_guisettings', 'userdata/guisettings.xml'), ('after_registry', ''),
+                           ('after_registry', 'userdata/addon_data/script.build.manager/build-library/registry.json')):
+            with self.subTest(point=point, rel=rel):
+                case = FreshProfileTests('test_second_run_after_success_refuses')
+                case.setUp()
+                try:
+                    case.preserved()
+                    root = case.target.portable_data
+                    target = root / rel if rel else root
+
+                    def attack(w, _t=target, _p=point):
+                        if w != _p:
+                            return
+                        if _t.is_dir():
+                            case.swap(_t)
+                        else:
+                            os.rename(_t, str(_t) + '.moved')
+                            _t.write_bytes(b'substitute')
+                    case.refused(lambda: case.boot(fault=attack), 'bootstrap_substituted|bootstrap_inventory_mismatch')
+                    self.assertFalse((case.parent / fresh.evidence_name(OP) / 'created.json').exists())
+                    case.original_intact()
+                finally:
+                    case.doCleanups()
+
+    def test_extra_node_in_created_tree_is_refused(self):
+        self.preserved()
+        root = self.target.portable_data
+        self.refused(lambda: self.boot(fault=lambda w: (root / 'extra').write_bytes(b'x')
+                                       if w == 'after_registry' else None), 'bootstrap_inventory_mismatch')
+        self.assertFalse((self.parent / fresh.evidence_name(OP) / 'created.json').exists())
+
+    def short_writes(self, nth, mode):
+        real, count = os.write, [0]
+
+        def fake(fd, data):
+            if len(data) > 500 and 'device_uuid' in bytes(data).decode('ascii', 'ignore'):   # evidence records
+                count[0] += 1
+                if count[0] == nth:
+                    if mode == 'short':
+                        return real(fd, bytes(data)[:10])
+                    if mode == 'lie':
+                        real(fd, bytes(data)[:10])
+                        return len(data)
+                    if mode == 'zero':
+                        return 0
+                    raise OSError(28, 'full')
+            return real(fd, data)
+        return fake
+
+    def test_short_lying_zero_or_failing_evidence_writes_refuse_and_leave_evidence(self):
+        for nth, name in ((1, 'intent.json'), (2, 'created.json')):
+            for mode in ('lie', 'zero', 'error'):
+                with self.subTest(record=name, mode=mode):
+                    case = FreshProfileTests('test_second_run_after_success_refuses')
+                    case.setUp()
+                    try:
+                        case.preserved()
+                        with mock.patch.object(fresh, '_write', case.short_writes(nth, mode)):
+                            case.refused(case.boot, 'bootstrap_write')
+                        ev = case.parent / fresh.evidence_name(OP)
+                        self.assertTrue((ev / name).exists())                       # partial evidence left intact
+                        self.assertEqual((ev / 'created.json').exists(), nth == 2)
+                        self.assertEqual(case.target.portable_data.exists(), nth == 2)   # no tree before intent
+                        case.refused(case.boot, 'bootstrap_state_ambiguous')
+                        case.original_intact()
+                    finally:
+                        case.doCleanups()
+
+    def test_genuinely_short_writes_are_completed_not_truncated(self):
+        self.preserved()
+        real = os.write
+        with mock.patch.object(fresh, '_write', lambda fd, data: real(fd, bytes(data)[:7])):
+            self.assertTrue(self.boot()['created'])
+        ev = self.parent / fresh.evidence_name(OP)
+        for name in ('intent.json', 'created.json'):
+            self.assertEqual(json.loads((ev / name).read_bytes())['operation'], OP)   # complete, parseable
+        self.original_intact()
+
+    def vacant(self, case=None):
+        case = case or self
+        case.preserved()
+
+        def fail(w):
+            if w == 'after_intent':
+                raise Crash(w)
+        with self.assertRaises(Crash):
+            case.boot(fault=fail)
+        self.assertFalse(case.target.portable_data.exists())
+        return case
+
+    def recover(self, **kw):
+        return fresh._recover_vacant(self.helper, OP, confirm=kw.pop('confirm', fresh.CONFIRM), **kw)
+
+    def test_vacant_recovery_creates_only_empty_placeholder_then_quarantine_restore_returns_original(self):
+        self.vacant()
+        result = self.recover()
+        self.assertEqual((result['placeholder'], result['created'], result['admission']),
+                         (True, False, 'NOT_GRANTED'))
+        self.assertEqual(os.listdir(self.target.portable_data), [])
+        ev = self.parent / fresh.evidence_name(OP)
+        self.assertEqual(sorted(f.name for f in ev.iterdir()), ['intent.json', 'recovery.json'])
+        self.assertIn('not an admission', (ev / 'recovery.json').read_text())
+        self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        with p.directory(self.parent) as fd:
+            p.verify(fd, self.paths['active'], self.before, self.helper.native)
+        self.assertTrue((ev / 'intent.json').is_file())
+        self.refused(self.boot, 'bootstrap_state_ambiguous')
+
+    def test_vacant_recovery_needs_the_confirmation_and_refuses_repeats(self):
+        self.vacant()
+        self.refused(lambda: self.recover(confirm='yes'), 'explicit_gate_required')
+        self.assertFalse(self.target.portable_data.exists())
+        self.recover()
+        self.refused(self.recover, 'recovery_state_ambiguous')
+
+    def test_vacant_recovery_refuses_missing_or_corrupt_intent(self):
+        self.vacant()
+        ev = self.parent / fresh.evidence_name(OP)
+        raw = (ev / 'intent.json').read_bytes()
+        for label, data in (('truncated', raw[:20]), ('empty', b''), ('garbage', b'not json'),
+                            ('wrong uuid', raw.replace(NEW_UUID.encode(), ORIGINAL_UUID.encode())),
+                            ('wrong head', raw.replace(b'"journal_head":"', b'"journal_head":"0'))):
+            with self.subTest(label):
+                (ev / 'intent.json').write_bytes(data)
+                self.refused(self.recover, 'recovery_intent_invalid')
+                self.assertFalse(self.target.portable_data.exists())
+        (ev / 'intent.json').unlink()
+        self.refused(self.recover, 'recovery_state_ambiguous')
+        shutil.rmtree(ev)
+        self.refused(self.recover, 'recovery_intent_missing')
+        self.assertFalse(self.target.portable_data.exists())
+
+    def test_vacant_recovery_refuses_created_evidence_wrong_phase_changed_original_and_collision(self):
+        self.vacant()
+        ev = self.parent / fresh.evidence_name(OP)
+        (ev / 'created.json').write_bytes(b'{}')
+        self.refused(self.recover, 'recovery_state_ambiguous')
+        (ev / 'created.json').unlink()
+        victim = next(f for f in (self.parent / self.paths['original']).rglob('*.json') if f.is_file())
+        old = victim.read_bytes()
+        victim.write_bytes(old + b' ')
+        self.refused(self.recover)
+        victim.write_bytes(old)
+        self.target.portable_data.mkdir()                                            # collision
+        self.refused(self.recover, 'recovery_state_ambiguous')
+        self.assertEqual(os.listdir(self.target.portable_data), [])
+        self.target.portable_data.rmdir()
+        self.process.running = True
+        self.refused(self.recover)
+        self.assertFalse(self.target.portable_data.exists())
+
+    def test_vacant_recovery_refuses_wrong_phase(self):
+        self.refused(self.recover)                                                   # no operation at all
+        self.preserved()
+        self.assertFalse(self.target.portable_data.exists())
+        self.refused(self.recover, 'recovery_intent_missing')                        # preserved but no intent
+
+    def test_interrupted_vacant_recovery_is_recoverable_and_never_silently_retried(self):
+        for point in ('before_placeholder', 'after_placeholder'):
+            with self.subTest(point=point):
+                case = FreshProfileTests('test_second_run_after_success_refuses')
+                case.setUp()
+                try:
+                    case.vacant()
+
+                    def fail(w, _p=point):
+                        if w == _p:
+                            raise Crash(w)
+                    with self.assertRaises(Crash):
+                        case.recover(fault=fail)
+                    ev = case.parent / fresh.evidence_name(OP)
+                    self.assertTrue((ev / 'intent.json').is_file())
+                    if point == 'before_placeholder':
+                        self.assertFalse(case.target.portable_data.exists())
+                        case.recover()                                              # nothing had changed: gated rerun
+                    else:
+                        case.refused(case.recover, 'recovery_state_ambiguous')        # placeholder present, no repeat
+                    self.assertEqual(os.listdir(case.target.portable_data), [])
+                    self.assertEqual(case.run_phase('quarantine')['phase'], 'parked')
+                    self.assertEqual(case.run_phase('restore')['phase'], 'restored')
+                    with p.directory(case.parent) as fd:
+                        p.verify(fd, case.paths['active'], case.before, case.helper.native)
+                finally:
+                    case.doCleanups()
+
+    def test_ws_discovery_is_disabled_in_the_xml(self):
+        self.preserved()
+        self.boot()
+        raw = (self.target.portable_data / 'userdata/guisettings.xml').read_text()
+        self.assertIn('<setting id="services.wsdiscovery">false</setting>', raw)
+        self.assertEqual(len(raw.split('services.wsdiscovery')), 2)
+        for name in ('services.zeroconf', 'services.webserver', 'services.esenabled', 'services.esallinterfaces',
+                     'services.upnp', 'services.upnpserver', 'services.upnpannounce', 'services.airplay'):
+            self.assertIn('<setting id="%s">false</setting>' % name, raw)
 
 
 if __name__ == '__main__':

@@ -138,9 +138,11 @@ Let `P` be the Test.app `portable_data`. Every mutating profile step uses the ac
    the active path is now vacant).
 4. **Create** the fresh profile with `tools/bm_fresh_profile.py` (`bootstrap(<op>)`; offline-tested only,
    pending independent review): constants only, new `services.deviceuuid`, Estuary, discovery and remote
-   services (including TCP 9090) off, empty `build-library/registry.json`, evidence in
+   services (including TCP 9090 and WS-Discovery) off, empty `build-library/registry.json`, evidence in
    `.bm-fresh-profile-<op>/` (not an admission). Failure leaves everything retained and refuses a rerun:
-   `quarantine` then `restore` recovers (create an empty `portable_data` by hand first if none exists).
+   `quarantine` then `restore` recovers. If the active path is still vacant after a complete `intent.json`, run the
+   gated `recover_vacant(<op>, confirm="recover-vacant-active")` first (creates only an empty placeholder;
+   no manual mkdir).
    Then **witness** the creation: a genuinely new disposable Estuary profile at the vacant active
    location, recording its new identity and `services.deviceuuid`. **This creation is a separate,
    not-yet-existing prerequisite: nothing in the current journal proves it, and it has not
