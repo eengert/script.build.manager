@@ -27,6 +27,8 @@ Failure and recovery (fail closed; nothing is deleted or repaired)
 * Active path still vacant after a complete ``intent.json`` (failure before the first mkdir): run
   ``recover_vacant(operation, confirm="recover-vacant-active")``. It re-validates everything, creates ONLY an
   empty ``portable_data`` placeholder and records ``recovery.json`` (never a completed bootstrap or an admission).
+  A torn ``intent.json`` (a proper prefix of the record this operation would have written, or empty) is accepted
+  as untrusted evidence and kept unchanged; anything contradictory, extra or unrecognizable is refused (manual).
   Then run the accepted ``quarantine`` and ``restore``. A missing or corrupt ``intent.json`` is refused.
 """
 
@@ -36,6 +38,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import time
 import uuid
@@ -64,8 +67,34 @@ def evidence_name(operation: str) -> str:
     return ".bm-fresh-profile-" + operation
 
 
+_mkdir = os.mkdir          # seam: fabricated tests substitute directories in the mkdir/open window
 _write = os.write          # seam: fabricated tests inject short and failing writes
 CONFIRM = "recover-vacant-active"
+NOTE = "creation evidence only; not an admission and never read by admission"
+_TAIL = b'0000-00-00T00:00:00Z","version":1}'
+
+
+def _torn_prefix(raw: bytes, operation: str, head: str) -> bool:
+    """True only if raw is a PROPER prefix of the intent record this operation would have written.
+
+    The bytes confer no authority (the UUID in them is never used); this only recognizes an interrupted write.
+    """
+    lead = b'{"device_uuid":"'
+    if len(raw) <= len(lead) + 36:
+        return lead.startswith(raw[:len(lead)]) and re.fullmatch(rb"[0-9a-f-]*", raw[len(lead):]) is not None
+    try:
+        text = raw[len(lead):len(lead) + 36].decode("ascii")
+        p.need(str(uuid.UUID(text)) == text, "x")
+    except (UnicodeDecodeError, ValueError, p.Refusal):
+        return False
+    common = p.encoded({"device_uuid": text, "files": evidence_digests(text), "journal_head": head,
+                        "note": NOTE, "operation": operation})[:-1] + b',"time":"'
+    if len(raw) <= len(common):
+        return common.startswith(raw)
+    tail = raw[len(common):]
+    if not raw.startswith(common) or len(tail) >= len(_TAIL):
+        return False
+    return all((c in b"0123456789") if t == 48 else c == t for c, t in zip(tail, _TAIL))
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -98,19 +127,40 @@ def _evidence_write(directory: int, name: str, record: dict) -> None:
     _create_file(directory, name, p.encoded(record), 0o600)
 
 
-def _make_dir(parent: int, name: str, mode: int = 0o755) -> tuple:
-    """Create exclusively, hold the exact new directory, require it empty and still attached."""
-    os.mkdir(name, mode, dir_fd=parent)
+def _plain_attrs(attrs: list) -> bool:
+    """No ACL; the only xattr tolerated is the OS-managed provenance marker macOS adds to new nodes."""
+    return attrs[1] == "absent" and all(row[0] == p.digest(b"com.apple.provenance") for row in attrs[0])
+
+
+def _make_dir(parent: int, name: str, native: Any, mode: int = 0o755) -> tuple:
+    """Create exclusively, hold the new directory, and require it to look exactly like a fresh one.
+
+    macOS has no atomic create-and-open for directories, so the first identity of a new directory is taken
+    from a name we just created and cannot be proven to be ours. What is verified instead: the parent gained
+    exactly this one entry and lost none (detects rename-aside), and the opened directory is empty, same device,
+    owned by us, not group/other writable, no flags/ACL/user xattrs, born inside this call's time window (detects a
+    pre-existing substitute). A hostile same-user process that removes ours and recreates an indistinguishable
+    empty directory inside that window cannot be detected; the final inventory/attachment checks still prove the
+    tree at the path is exactly the expected one, and admission re-verifies it independently.
+    """
+    before = set(os.listdir(parent))
+    t0 = time.time()
+    _mkdir(name, mode, dir_fd=parent)
     fd = os.open(name, p.DIR, dir_fd=parent)
     try:
-        ident = p.identity(os.fstat(fd))
+        st = os.fstat(fd)
         named = p.exists(parent, name)
-        p.need(named is not None and p.identity(named) == ident and os.listdir(fd) == [], "bootstrap_substituted")
+        now = time.time()
+        p.need(named is not None and p.identity(named) == p.identity(st) and os.listdir(fd) == [] and
+               st.st_dev == os.fstat(parent).st_dev and st.st_uid == os.getuid() and st.st_flags == 0 and
+               stat.S_IMODE(st.st_mode) & 0o022 == 0 and t0 - 0.05 <= st.st_birthtime <= now + 0.05 and
+               _plain_attrs(native.attrs(fd)) and
+               set(os.listdir(parent)) == before | {name} and name not in before, "bootstrap_substituted")
         os.fsync(parent)
     except BaseException:
         os.close(fd)
         raise
-    return fd, ident
+    return fd, p.identity(st)
 
 
 def _attached(chain: list) -> None:
@@ -204,20 +254,20 @@ def _bootstrap(helper: Any, operation: str, *, uuid_factory: Callable[[], Any] =
         try:
             base = {"version": 1, "operation": operation, "journal_head": head, "device_uuid": new_uuid,
                     "files": evidence_digests(new_uuid),
-                    "note": "creation evidence only; not an admission and never read by admission"}
+                    "note": NOTE}
             _evidence_write(evidence, "intent.json", dict(base, time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
             fault("after_intent")
             helper.safety()
             chain: list = []
             idents: dict = {}
-            root, idents[""] = _make_dir(fd, active)           # exclusive; held from creation
+            root, idents[""] = _make_dir(fd, active, helper.native)  # exclusive; held from creation
             held.append(root)
             chain.append((fd, active, idents[""], ""))
             fault("after_mkdir_active")
             rel = ""
             for part in ("userdata", "addon_data", BM_ID, "build-library"):
                 _attached(chain)
-                child, ident = _make_dir(held[-1], part)
+                child, ident = _make_dir(held[-1], part, helper.native)
                 rel += "/" + part
                 idents[rel] = ident
                 chain.append((held[-1], part, ident, rel))
@@ -237,9 +287,23 @@ def _bootstrap(helper: Any, operation: str, *, uuid_factory: Callable[[], Any] =
             created = p.snapshot(fd, active, helper.native)
             p.need(len(created) == 7, "bootstrap_inventory_mismatch")
             _verify_tree(fd, active, tree, idents)             # unchanged through the snapshot
-            _evidence_write(evidence, "created.json", dict(
-                base, tree_identity=idents[""], nodes=len(created),
-                time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+            fault("before_created")
+            result = dict(base, tree_identity=idents[""], nodes=len(created),
+                          time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            _evidence_write(evidence, "created.json", result)
+            fault("after_created")
+            try:                                               # success only if still attached and exact NOW
+                _attached(chain)
+                _verify_tree(fd, active, tree, idents)
+            except p.Refusal:
+                try:                                           # keep both records; never overwrite or delete
+                    _evidence_write(evidence, "invalidated.json", {
+                        "version": 1, "operation": operation, "reason": "tree not attached/exact after created.json",
+                        "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "note": "created.json for this operation is NOT valid; not an admission"})
+                except (p.Refusal, OSError):
+                    pass
+                raise
         finally:
             for d in held:
                 os.close(d)
@@ -265,30 +329,40 @@ def _recover_vacant(helper: Any, operation: str, *, confirm: str,
             p.need(os.listdir(evidence) == ["intent.json"], "recovery_state_ambiguous")  # no created/recovery record
             ifd = os.open("intent.json", p.FILE, dir_fd=evidence)
             try:
-                raw = os.read(ifd, 1 << 20)
+                ist = os.fstat(ifd)
+                p.need(stat.S_ISREG(ist.st_mode) and ist.st_nlink == 1 and ist.st_uid == os.getuid() and
+                       ist.st_size <= 4096, "recovery_intent_invalid")
+                raw = os.read(ifd, 4097)
             finally:
                 os.close(ifd)
+            head = p.digest(p.encoded(rec))
             try:
                 intent = json.loads(raw)
-                new_uuid = intent["device_uuid"]
-                base = {k: v for k, v in intent.items() if k != "time"}
-                p.need(str(uuid.UUID(new_uuid)) == new_uuid and intent["version"] == 1 and
-                       intent["operation"] == operation and
-                       intent["journal_head"] == p.digest(p.encoded(rec)) and
-                       intent["files"] == evidence_digests(new_uuid) and
-                       isinstance(intent["time"], str) and
-                       set(base) == {"version", "operation", "journal_head", "device_uuid", "files", "note"},
-                       "recovery_intent_invalid")
-            except (ValueError, KeyError, TypeError, AttributeError):
-                raise p.Refusal("recovery_intent_invalid") from None
+            except ValueError:
+                intent = None
+            if intent is None:                                 # not JSON: only a recognizable interrupted write
+                p.need(_torn_prefix(raw, operation, head), "recovery_intent_invalid")
+                state = "torn"
+            else:                                              # well-formed: must be exactly this operation's intent
+                try:
+                    new_uuid = intent["device_uuid"]
+                    base = {k: v for k, v in intent.items() if k != "time"}
+                    p.need(str(uuid.UUID(new_uuid)) == new_uuid and intent["version"] == 1 and
+                           intent["operation"] == operation and intent["journal_head"] == head and
+                           intent["files"] == evidence_digests(new_uuid) and isinstance(intent["time"], str) and
+                           set(base) == {"version", "operation", "journal_head", "device_uuid", "files", "note"} and
+                           intent["note"] == NOTE, "recovery_intent_invalid")
+                except (KeyError, TypeError, AttributeError, ValueError):
+                    raise p.Refusal("recovery_intent_invalid") from None
+                state = "valid"
             fault("before_placeholder")
             helper.safety()
-            root, ident = _make_dir(fd, active)               # ONLY an empty placeholder, exclusive
+            root, ident = _make_dir(fd, active, helper.native)  # ONLY an empty placeholder, exclusive
             os.close(root)
             fault("after_placeholder")
             _evidence_write(evidence, "recovery.json", {
-                "version": 1, "operation": operation, "journal_head": intent["journal_head"],
-                "intent_sha256": hashlib.sha256(raw).hexdigest(), "placeholder_identity": ident,
+                "version": 1, "operation": operation, "journal_head": head, "intent_state": state,
+                "intent_bytes": len(raw), "intent_sha256": hashlib.sha256(raw).hexdigest(), "placeholder_identity": ident,
                 "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "note": "empty placeholder only; not a completed bootstrap and not an admission"})
         finally:

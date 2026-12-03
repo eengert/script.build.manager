@@ -142,7 +142,13 @@ Let `P` be the Test.app `portable_data`. Every mutating profile step uses the ac
    `.bm-fresh-profile-<op>/` (not an admission). Failure leaves everything retained and refuses a rerun:
    `quarantine` then `restore` recovers. If the active path is still vacant after a complete `intent.json`, run the
    gated `recover_vacant(<op>, confirm="recover-vacant-active")` first (creates only an empty placeholder;
-   no manual mkdir).
+   no manual mkdir). It also accepts an `intent.json` that is a torn (truncated) prefix of the record the operation
+   would have written, treating its bytes as untrusted evidence kept unchanged; contradictory, extra or
+   unrecognizable evidence is refused and needs a person. macOS cannot create-and-open a directory atomically,
+   so a hostile same-user process that swaps in an indistinguishable empty directory inside the mkdir/open
+   window is not detectable; every other substitution (rename-aside, older, writable, non-empty, after the
+   final check or after `created.json`) is refused, and `invalidated.json` is recorded when `created.json` was
+   already written. The resulting tree is still verified exact and is re-checked by admission.
    Then **witness** the creation: a genuinely new disposable Estuary profile at the vacant active
    location, recording its new identity and `services.deviceuuid`. **This creation is a separate,
    not-yet-existing prerequisite: nothing in the current journal proves it, and it has not

@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -232,6 +233,92 @@ class FreshProfileTests(unittest.TestCase):
                                        if w == 'after_registry' else None), 'bootstrap_inventory_mismatch')
         self.assertFalse((self.parent / fresh.evidence_name(OP) / 'created.json').exists())
 
+    def attack_mkdir(self, name, variant):
+        """A _mkdir that substitutes the just-created directory before the caller can open it."""
+        real = os.mkdir
+
+        def mk(path, mode=0o777, *, dir_fd=None):
+            real(path, mode, dir_fd=dir_fd)
+            if path != name:
+                return
+            if variant == 'aside':                       # ours renamed away, a fresh one put in its place
+                os.rename(path, path + '.moved', src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                real(path, 0o755, dir_fd=dir_fd)
+            elif variant == 'older':                     # ours removed; a pre-existing (older) directory moved in
+                os.rmdir(path, dir_fd=dir_fd)
+                os.rename('decoy', path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            elif variant == 'writable':                  # ours removed; a group/other-writable one created
+                os.rmdir(path, dir_fd=dir_fd)
+                real(path, 0o777, dir_fd=dir_fd)
+                os.chmod(path, 0o777, dir_fd=dir_fd)
+            elif variant == 'conforming':                # ours removed; an indistinguishable empty one created
+                os.rmdir(path, dir_fd=dir_fd)
+                real(path, 0o755, dir_fd=dir_fd)
+        return mk
+
+    def test_directory_substituted_between_mkdir_and_first_open_is_refused_when_detectable(self):
+        for name, variant in (('portable_data', 'aside'), ('portable_data', 'older'), ('portable_data', 'writable'),
+                              ('userdata', 'aside'), ('addon_data', 'aside'), ('script.build.manager', 'aside'),
+                              ('build-library', 'aside'), ('userdata', 'writable'), ('build-library', 'older')):
+            with self.subTest(name=name, variant=variant):
+                case = FreshProfileTests('test_second_run_after_success_refuses')
+                case.setUp()
+                try:
+                    case.preserved()
+                    holder = case.target.portable_data.parent
+                    (holder / 'decoy').mkdir()
+                    time.sleep(0.2)                                  # genuinely older than the operation
+                    if variant == 'older' and name != 'portable_data':
+                        continue                                      # decoy lives beside the root only
+                    with mock.patch.object(fresh, '_mkdir', case.attack_mkdir(name, variant)):
+                        case.refused(case.boot, 'bootstrap_substituted')
+                    ev = case.parent / fresh.evidence_name(OP)
+                    self.assertFalse((ev / 'created.json').exists())
+                    self.assertFalse((ev / 'invalidated.json').exists())              # no result was ever claimed
+                    case.original_intact()
+                finally:
+                    case.doCleanups()
+
+    def test_documented_limit_conforming_substitute_in_the_mkdir_open_window_is_not_detectable(self):
+        """Not a security property: records what supported primitives cannot detect, and what still holds."""
+        self.preserved()
+        with mock.patch.object(fresh, '_mkdir', self.attack_mkdir('portable_data', 'conforming')):
+            result = self.boot()
+        self.assertTrue(result['created'])
+        # Whatever tree is at the path is nonetheless exactly the expected inventory with expected bytes...
+        self.assertEqual(self.files_under(self.target.portable_data), [
+            'userdata', 'userdata/addon_data', 'userdata/addon_data/script.build.manager',
+            'userdata/addon_data/script.build.manager/build-library',
+            'userdata/addon_data/script.build.manager/build-library/registry.json', 'userdata/guisettings.xml'])
+        # ...and admission re-derives its own checks on it independently.
+        self.assertIsNotNone(bridge.admit(self.helper, OP, expected_device_uuid=NEW_UUID))
+
+    def test_result_boundary_substitution_never_yields_success(self):
+        for point in ('before_created', 'after_created'):
+            with self.subTest(point=point):
+                case = FreshProfileTests('test_second_run_after_success_refuses')
+                case.setUp()
+                try:
+                    case.preserved()
+                    root = case.target.portable_data
+                    case.refused(lambda: case.boot(fault=lambda w: case.swap(root) if w == point else None),
+                                 'bootstrap_substituted')
+                    ev = case.parent / fresh.evidence_name(OP)
+                    self.assertEqual(os.listdir(root), [])                               # replacement retained, untouched
+                    self.assertTrue((root.parent / (root.name + '.moved')).exists())       # detached tree retained
+                    self.assertTrue((ev / 'invalidated.json').exists())                  # failure evidence recorded
+                    self.assertTrue((ev / 'created.json').exists())                      # never overwritten or deleted
+                    self.assertIn('NOT valid', (ev / 'invalidated.json').read_text())
+                    case.refused(case.boot, 'bootstrap_state_ambiguous')
+                    case.refused(case.recover, 'recovery_state_ambiguous')
+                finally:
+                    case.doCleanups()
+
+    def test_stable_creation_writes_no_invalidation(self):
+        self.preserved()
+        self.boot()
+        self.assertFalse((self.parent / fresh.evidence_name(OP) / 'invalidated.json').exists())
+
     def short_writes(self, nth, mode):
         real, count = os.write, [0]
 
@@ -317,22 +404,98 @@ class FreshProfileTests(unittest.TestCase):
         self.recover()
         self.refused(self.recover, 'recovery_state_ambiguous')
 
-    def test_vacant_recovery_refuses_missing_or_corrupt_intent(self):
+    def test_vacant_recovery_refuses_contradictory_or_unrecognizable_intent(self):
         self.vacant()
         ev = self.parent / fresh.evidence_name(OP)
         raw = (ev / 'intent.json').read_bytes()
-        for label, data in (('truncated', raw[:20]), ('empty', b''), ('garbage', b'not json'),
-                            ('wrong uuid', raw.replace(NEW_UUID.encode(), ORIGINAL_UUID.encode())),
-                            ('wrong head', raw.replace(b'"journal_head":"', b'"journal_head":"0'))):
+        other = NEW_UUID.replace('5', '6').encode()
+        cases = {'garbage': b'not json', 'binary': bytes(range(40)), 'wrong uuid': raw.replace(NEW_UUID.encode(), ORIGINAL_UUID.encode()),
+                 'wrong head': raw.replace(b'"journal_head":"', b'"journal_head":"0'),
+                 'wrong operation': raw.replace(OP.encode(), b'b' * 32),
+                 'extra key': raw.replace(b'"version":1', b'"version":1,"x":1'),
+                 'wrong note': raw.replace(b'creation evidence', b'something else'),
+                 'torn but altered': raw[:70][:55] + b'X' + raw[:70][56:],
+                 'torn with wrong head': raw.replace(b'"journal_head":"', b'"journal_head":"0')[:-30],
+                 'complete plus junk': raw + b'junk', 'array': b'[]', 'null': b'null',
+                 'uuid prefix not hex': b'{"device_uuid":"zz'}
+        for label, data in cases.items():
             with self.subTest(label):
                 (ev / 'intent.json').write_bytes(data)
                 self.refused(self.recover, 'recovery_intent_invalid')
                 self.assertFalse(self.target.portable_data.exists())
+                self.assertEqual((ev / 'intent.json').read_bytes(), data)               # evidence untouched
+        (ev / 'intent.json').write_bytes(raw)
+        (ev / 'extra').write_bytes(b'')
+        self.refused(self.recover, 'recovery_state_ambiguous')                          # conflicting evidence
+        (ev / 'extra').unlink()
         (ev / 'intent.json').unlink()
         self.refused(self.recover, 'recovery_state_ambiguous')
         shutil.rmtree(ev)
         self.refused(self.recover, 'recovery_intent_missing')
         self.assertFalse(self.target.portable_data.exists())
+
+    def test_torn_or_empty_intent_recovers_only_as_untrusted_evidence_then_quarantine_restore(self):
+        raw = None
+        for cut in (0, 1, 10, 16, 30, 52, 60, 120, 'minus1'):
+            with self.subTest(cut=cut):
+                case = FreshProfileTests('test_second_run_after_success_refuses')
+                case.setUp()
+                try:
+                    case.vacant()
+                    ev = case.parent / fresh.evidence_name(OP)
+                    raw = (ev / 'intent.json').read_bytes()
+                    torn = raw[:-1] if cut == 'minus1' else raw[:cut]
+                    (ev / 'intent.json').write_bytes(torn)
+                    case.refused(case.boot, 'bootstrap_state_ambiguous')               # never a silent retry
+                    case.refused(lambda: case.recover(confirm='yes'), 'explicit_gate_required')
+                    self.assertFalse(case.target.portable_data.exists())
+                    result = case.recover()
+                    self.assertEqual((result['placeholder'], result['created'], result['admission']),
+                                     (True, False, 'NOT_GRANTED'))
+                    self.assertEqual((ev / 'intent.json').read_bytes(), torn)           # torn bytes retained unchanged
+                    recovery = json.loads((ev / 'recovery.json').read_bytes())
+                    self.assertEqual((recovery['intent_state'], recovery['intent_bytes']), ('torn', len(torn)))
+                    self.assertFalse((ev / 'created.json').exists())
+                    case.refused(case.recover, 'recovery_state_ambiguous')               # repeated recovery
+                    case.refused(case.boot, 'bootstrap_state_ambiguous')
+                    self.assertEqual(os.listdir(case.target.portable_data), [])
+                    self.assertEqual(case.run_phase('quarantine')['phase'], 'parked')
+                    self.assertEqual(case.run_phase('restore')['phase'], 'restored')
+                    with p.directory(case.parent) as fd:
+                        p.verify(fd, case.paths['active'], case.before, case.helper.native)
+                    self.assertEqual((ev / 'intent.json').read_bytes(), torn)
+                finally:
+                    case.doCleanups()
+
+    def test_interrupted_intent_write_leaves_a_recoverable_state(self):
+        real = os.write
+        for mode in ('error', 'lie'):
+            with self.subTest(mode=mode):
+                case = FreshProfileTests('test_second_run_after_success_refuses')
+                case.setUp()
+                try:
+                    case.preserved()
+
+                    def fake(fd, data):
+                        if len(data) > 500:
+                            real(fd, bytes(data)[:45])
+                            if mode == 'error':
+                                raise OSError(5, 'io')
+                            return len(data)
+                        return real(fd, data)
+                    with mock.patch.object(fresh, '_write', fake):
+                        case.refused(case.boot, 'bootstrap_write')
+                    self.assertFalse(case.target.portable_data.exists())
+                    self.assertEqual(len((case.parent / fresh.evidence_name(OP) / 'intent.json').read_bytes()), 45)
+                    for step in (lambda: case.boot(), lambda: case.run_phase('quarantine'), lambda: case.run_phase('restore')):
+                        case.refused(step)                                              # stranded as reported
+                    case.recover()
+                    self.assertEqual(case.run_phase('quarantine')['phase'], 'parked')
+                    self.assertEqual(case.run_phase('restore')['phase'], 'restored')
+                    with p.directory(case.parent) as fd:
+                        p.verify(fd, case.paths['active'], case.before, case.helper.native)
+                finally:
+                    case.doCleanups()
 
     def test_vacant_recovery_refuses_created_evidence_wrong_phase_changed_original_and_collision(self):
         self.vacant()
