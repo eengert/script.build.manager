@@ -18,7 +18,10 @@ Authority and evidence
 
 Attachment: the root and every child directory are held as no-follow descriptors from the moment they are
 created; each is re-checked against its name before any further write and the whole tree is re-verified (exact
-inventory, bytes, identities, still attached at the authorized path) before ``created.json`` or success.
+inventory, bytes, identities, still attached at the authorized path) before ``created.json`` and again after it, before success.
+``created.json`` is PROVISIONAL evidence (nothing reads it as success); a failed or OSError re-check records
+``invalidated.json`` (best effort) and never returns success. Interrupted runs leave ``created.json`` that must be
+independently re-verified before any use.
 Evidence records are written completely, fsynced and read back; a short or failed write refuses.
 
 Failure and recovery (fail closed; nothing is deleted or repaired)
@@ -71,7 +74,15 @@ _mkdir = os.mkdir          # seam: fabricated tests substitute directories in th
 _write = os.write          # seam: fabricated tests inject short and failing writes
 CONFIRM = "recover-vacant-active"
 NOTE = "creation evidence only; not an admission and never read by admission"
+CREATED_NOTE = ("PROVISIONAL: written before the final attachment check; not proof of success. Valid only if "
+                "no invalidated.json exists and the tree is independently re-verified; " + NOTE)
 _TAIL = b'0000-00-00T00:00:00Z","version":1}'
+
+
+def _uuid_prefix(part: bytes) -> bool:
+    """Position by position canonical lowercase UUID syntax: hyphens only at 8, 13, 18 and 23."""
+    return len(part) <= 36 and all((c == 45) if i in (8, 13, 18, 23) else c in b"0123456789abcdef"
+                                   for i, c in enumerate(part))
 
 
 def _torn_prefix(raw: bytes, operation: str, head: str) -> bool:
@@ -81,7 +92,7 @@ def _torn_prefix(raw: bytes, operation: str, head: str) -> bool:
     """
     lead = b'{"device_uuid":"'
     if len(raw) <= len(lead) + 36:
-        return lead.startswith(raw[:len(lead)]) and re.fullmatch(rb"[0-9a-f-]*", raw[len(lead):]) is not None
+        return lead.startswith(raw[:len(lead)]) and _uuid_prefix(raw[len(lead):])
     try:
         text = raw[len(lead):len(lead) + 36].decode("ascii")
         p.need(str(uuid.UUID(text)) == text, "x")
@@ -288,22 +299,24 @@ def _bootstrap(helper: Any, operation: str, *, uuid_factory: Callable[[], Any] =
             p.need(len(created) == 7, "bootstrap_inventory_mismatch")
             _verify_tree(fd, active, tree, idents)             # unchanged through the snapshot
             fault("before_created")
-            result = dict(base, tree_identity=idents[""], nodes=len(created),
+            result = dict(base, note=CREATED_NOTE, provisional=True, tree_identity=idents[""], nodes=len(created),
                           time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             _evidence_write(evidence, "created.json", result)
             fault("after_created")
             try:                                               # success only if still attached and exact NOW
                 _attached(chain)
                 _verify_tree(fd, active, tree, idents)
-            except p.Refusal:
+            except (p.Refusal, OSError) as exc:
                 try:                                           # keep both records; never overwrite or delete
                     _evidence_write(evidence, "invalidated.json", {
                         "version": 1, "operation": operation, "reason": "tree not attached/exact after created.json",
                         "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         "note": "created.json for this operation is NOT valid; not an admission"})
                 except (p.Refusal, OSError):
-                    pass
-                raise
+                    pass                                       # invalidation unwritten: still no success
+                if isinstance(exc, p.Refusal):
+                    raise
+                raise p.Refusal("bootstrap_verification_failed") from None
         finally:
             for d in held:
                 os.close(d)
@@ -347,7 +360,8 @@ def _recover_vacant(helper: Any, operation: str, *, confirm: str,
                 try:
                     new_uuid = intent["device_uuid"]
                     base = {k: v for k, v in intent.items() if k != "time"}
-                    p.need(str(uuid.UUID(new_uuid)) == new_uuid and intent["version"] == 1 and
+                    p.need(raw == p.encoded(intent) and str(uuid.UUID(new_uuid)) == new_uuid and
+                           type(intent["version"]) is int and intent["version"] == 1 and
                            intent["operation"] == operation and intent["journal_head"] == head and
                            intent["files"] == evidence_digests(new_uuid) and isinstance(intent["time"], str) and
                            set(base) == {"version", "operation", "journal_head", "device_uuid", "files", "note"} and

@@ -314,6 +314,78 @@ class FreshProfileTests(unittest.TestCase):
                 finally:
                     case.doCleanups()
 
+    def vanish_after_created(self, path_name, err=None):
+        """Patch os.stat so a node disappears (or errors) during the post-created.json verification."""
+        state, real = {'armed': False}, os.stat
+
+        def st(path, *a, **k):
+            if state['armed'] and path == path_name and k.get('dir_fd') is not None:
+                state['armed'] = False
+                if err:
+                    raise err
+                os.unlink(path, dir_fd=k['dir_fd'])
+            return real(path, *a, **k)
+        return state, st
+
+    def test_post_created_verification_errors_invalidate_and_never_succeed(self):
+        for label, name, err in (('vanished file', 'registry.json', None), ('vanished dir child', 'guisettings.xml', None),
+                                 ('permission', 'registry.json', PermissionError(13, 'denied')),
+                                 ('io error', 'userdata', OSError(5, 'io'))):
+            with self.subTest(label):
+                case = FreshProfileTests('test_second_run_after_success_refuses')
+                case.setUp()
+                try:
+                    case.preserved()
+                    state, st = case.vanish_after_created(name, err)
+                    with mock.patch.object(os, 'stat', st):
+                        case.refused(lambda: case.boot(fault=lambda w: state.update(armed=True)
+                                                       if w == 'after_created' else None), 'bootstrap_')
+                    ev = case.parent / fresh.evidence_name(OP)
+                    self.assertEqual(sorted(f.name for f in ev.iterdir()),
+                                     ['created.json', 'intent.json', 'invalidated.json'])
+                    created = json.loads((ev / 'created.json').read_bytes())
+                    self.assertTrue(created['provisional'])
+                    self.assertIn('PROVISIONAL', created['note'])
+                    case.refused(case.boot, 'bootstrap_state_ambiguous')
+                    case.refused(case.recover, 'recovery_state_ambiguous')
+                    case.original_intact()
+                finally:
+                    case.doCleanups()
+
+    def test_failure_writing_invalidation_or_interruption_after_created_never_succeeds(self):
+        real = fresh._evidence_write
+
+        def no_invalidation(d, n, rec):
+            if n == 'invalidated.json':
+                raise OSError(28, 'full')
+            real(d, n, rec)
+        for label in ('invalidation write fails', 'interrupted after created'):
+            with self.subTest(label):
+                case = FreshProfileTests('test_second_run_after_success_refuses')
+                case.setUp()
+                try:
+                    case.preserved()
+                    root = case.target.portable_data
+                    ev = case.parent / fresh.evidence_name(OP)
+                    if label.startswith('invalidation'):
+                        with mock.patch.object(fresh, '_evidence_write', no_invalidation):
+                            case.refused(lambda: case.boot(fault=lambda w: case.swap(root) if w == 'after_created'
+                                                           else None), 'bootstrap_substituted')
+                        self.assertFalse((ev / 'invalidated.json').exists())
+                    else:
+                        def crash(w):
+                            if w == 'after_created':
+                                raise Crash(w)
+                        with self.assertRaises(Crash):
+                            case.boot(fault=crash)
+                    self.assertTrue((ev / 'created.json').is_file())                # provisional evidence retained
+                    self.assertTrue(json.loads((ev / 'created.json').read_bytes())['provisional'])
+                    case.refused(case.boot, 'bootstrap_state_ambiguous')
+                    case.refused(case.recover, 'recovery_state_ambiguous')
+                    case.original_intact()
+                finally:
+                    case.doCleanups()
+
     def test_stable_creation_writes_no_invalidation(self):
         self.preserved()
         self.boot()
@@ -417,7 +489,13 @@ class FreshProfileTests(unittest.TestCase):
                  'torn but altered': raw[:70][:55] + b'X' + raw[:70][56:],
                  'torn with wrong head': raw.replace(b'"journal_head":"', b'"journal_head":"0')[:-30],
                  'complete plus junk': raw + b'junk', 'array': b'[]', 'null': b'null',
-                 'uuid prefix not hex': b'{"device_uuid":"zz'}
+                 'uuid prefix not hex': b'{"device_uuid":"zz',
+                 'hyphen first': b'{"device_uuid":"-', 'hyphen at 3': b'{"device_uuid":"55-',
+                 'hyphen at 9': b'{"device_uuid":"55555555x-', 'uppercase': b'{"device_uuid":"5555555A',
+                 'extra hyphen late': b'{"device_uuid":"55555555-5555-4555-8555-5555-',
+                 'version true': raw.replace(b'"version":1', b'"version":true'),
+                 'version 1.0': raw.replace(b'"version":1', b'"version":1.0'),
+                 'non canonical': raw.replace(b'{"device_uuid"', b'{ "device_uuid"', 1)}
         for label, data in cases.items():
             with self.subTest(label):
                 (ev / 'intent.json').write_bytes(data)
@@ -433,6 +511,16 @@ class FreshProfileTests(unittest.TestCase):
         shutil.rmtree(ev)
         self.refused(self.recover, 'recovery_intent_missing')
         self.assertFalse(self.target.portable_data.exists())
+
+    def test_valid_complete_intent_with_integer_version_is_accepted(self):
+        self.vacant()
+        self.recover()
+        ev = self.parent / fresh.evidence_name(OP)
+        self.assertEqual(json.loads((ev / 'recovery.json').read_bytes())['intent_state'], 'valid')
+        self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        with p.directory(self.parent) as fd:
+            p.verify(fd, self.paths['active'], self.before, self.helper.native)
 
     def test_torn_or_empty_intent_recovers_only_as_untrusted_evidence_then_quarantine_restore(self):
         raw = None
