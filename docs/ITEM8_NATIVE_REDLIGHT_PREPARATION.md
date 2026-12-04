@@ -101,6 +101,8 @@ Controls (all must hold for both the pre- and post-restart process):
    could not be demonstrated (a same-host LAN-address connection was not blocked),
    so LAN reachability is mitigated only by authentication. Eric may additionally
    disconnect networking for the run.
+   *2026-12 reconciliation:* the first native smoke (no Red Light) keeps the web server **off** as well and
+   uses no host-side control; see `docs/D034_SERVICES_OFF_SMOKE_RUN_CARD.md`. This does not change product policy.
 4. Red Light's code, `router.py` and safeguards are not modified.
 
 ## 4. Enforceable no-outbound-network method (proposed)

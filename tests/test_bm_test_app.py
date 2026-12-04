@@ -3682,6 +3682,132 @@ class TestStage(StageTestCase):
             self.assertTrue((target.addons_dir / addon_id / "addon.xml").is_file())
         self.assertFalse(target.stage_area.exists())
 
+    def _kw(self, **extra):
+        return dict(candidate_id=FIXTURE.good, config=self.config, repo=FIXTURE.repo,
+                    evidence_dir=self.evidence, **extra)
+
+    def _fresh(self, name, **kw):
+        base = self.tmp / name
+        base.mkdir()
+        target = make_fake_app(base, **kw)
+        return target, make_services(target, tmp_root=self.scratch)
+
+    def _swap_root(self, target):
+        moved = target.portable_data.parent / "portable_data.moved-aside"
+        os.rename(target.portable_data, moved)
+        target.portable_data.mkdir()
+        (target.portable_data / "addons").mkdir()
+        return moved
+
+    def test_opt_in_refuses_every_existing_addons_entry_without_replacement(self):
+        for label in ("empty dir", "populated dir", "file", "symlink"):
+            target, services = self._fresh("exist-" + label.replace(" ", "-"), addons=False)
+            path = target.addons_dir
+            if label == "empty dir":
+                path.mkdir()
+            elif label == "populated dir":
+                (path / "keep.me").mkdir(parents=True)
+                (path / "keep.me" / "marker").write_bytes(b"x")
+            elif label == "file":
+                path.write_bytes(b"x")
+            else:
+                os.symlink(os.fspath(self.tmp), os.fspath(path))
+            before = sorted(p.name for p in path.parent.iterdir())
+            for dry in (True, False):
+                with self.subTest(label=label, dry=dry), self.assertRaises(bm.HelperError) as raised:
+                    bm.run_stage(services, dry_run=dry, create_addons_dir=True, **self._kw())
+                self.assertEqual(raised.exception.code, "addons_dir_exists")
+            self.assertEqual(sorted(p.name for p in path.parent.iterdir()), before)
+            self.assertFalse((path / bm.BUILD_MANAGER_ID).exists() if path.is_dir() else False)
+            self.assertFalse(target.stage_area.exists())
+
+    def test_existing_addons_without_opt_in_keeps_ordinary_replacement(self):
+        payload = self.stage()
+        self.assertTrue(payload["ok"])
+
+    def test_missing_addons_dry_run_predicts_create_and_never_mutates(self):
+        target, services = self._fresh("dry", addons=False)
+        dry = bm.run_stage(services, dry_run=True, create_addons_dir=True, **self._kw())
+        self.assertTrue(dry["would_create_addons_dir"])
+        self.assertFalse(target.addons_dir.exists())
+        self.assertFalse(target.stage_area.exists())
+
+    def test_root_substitution_during_driver_build_refuses(self):
+        target, services = self._fresh("swap-build", addons=False)
+        real = bm.build_driver
+        holder = {}
+        def swapping(*a, **k):
+            result = real(*a, **k)
+            holder["moved"] = self._swap_root(target)
+            return result
+        with mock.patch.object(bm, "build_driver", swapping), self.assertRaises(bm.HelperError) as raised:
+            bm.run_stage(services, dry_run=False, create_addons_dir=True, **self._kw())
+        self.assertEqual(raised.exception.code, "profile_identity_changed")
+        self.assertEqual(sorted(p.name for p in target.portable_data.iterdir()), ["addons"])
+        self.assertEqual(list((target.portable_data / "addons").iterdir()), [])
+        self.assertFalse((holder["moved"] / "addons").exists())     # nothing written to the old root
+        self.assertFalse((holder["moved"] / ".bm-stage").exists())
+
+    def test_root_substitution_before_first_mutation_refuses(self):
+        target, services = self._fresh("swap-first", addons=False)
+        real = bm._apply_stage
+        def swapping(*a, **k):
+            self._swap_root(target)
+            return real(*a, **k)
+        with mock.patch.object(bm, "_apply_stage", swapping), self.assertRaises(bm.HelperError) as raised:
+            bm.run_stage(services, dry_run=False, create_addons_dir=True, **self._kw())
+        self.assertEqual(raised.exception.code, "profile_identity_changed")
+        self.assertEqual(list((target.portable_data / "addons").iterdir()), [])
+
+    def test_root_substitution_before_swap_refuses_and_retains_evidence(self):
+        target, services = self._fresh("swap-late", addons=False)
+        real = bm.identify
+        state = {"n": 0}
+        def late(svc, **k):
+            result = real(svc, **k)
+            if k.get("require") == "not_running" and state["n"] == 1:
+                self._swap_root(target)
+            if k.get("require") == "not_running":
+                state["n"] += 1
+            return result
+        with mock.patch.object(bm, "identify", late), self.assertRaises(bm.HelperError) as raised:
+            bm.run_stage(services, dry_run=False, create_addons_dir=True, **self._kw())
+        self.assertEqual(raised.exception.code, "profile_identity_changed")
+        self.assertFalse((target.portable_data / "addons" / bm.BUILD_MANAGER_ID).exists())
+        (run_dir,) = self.run_dirs()
+        self.assertFalse(json.loads((run_dir / "stage_result.json").read_text())["ok"])
+
+    def test_failure_after_addons_creation_is_never_success_and_retains_state(self):
+        for exc in (OSError("sync"), KeyboardInterrupt()):
+            target, services = self._fresh("fail-" + type(exc).__name__, addons=False)
+            self.evidence = self.tmp / ("ev-" + type(exc).__name__)
+            self.evidence.mkdir()
+            with mock.patch.object(bm, "fsync_directory_strict", side_effect=exc), \
+                    self.assertRaises((OSError, KeyboardInterrupt, bm.HelperError)):
+                bm.run_stage(services, dry_run=False, create_addons_dir=True, **self._kw())
+            self.assertTrue(target.addons_dir.is_dir())                # retained, not deleted
+            self.assertFalse((target.addons_dir / bm.BUILD_MANAGER_ID).exists())
+            (run_dir,) = sorted(self.evidence.iterdir())
+            self.assertFalse(json.loads((run_dir / "stage_result.json").read_text())["ok"])
+            # automatic retry with the opt-in refuses: the directory now exists
+            with self.assertRaises(bm.HelperError) as raised:
+                bm.run_stage(services, dry_run=False, create_addons_dir=True, **self._kw())
+            self.assertEqual(raised.exception.code, "addons_dir_exists")
+
+    def test_stable_root_stages_exact_files_and_preserves_siblings(self):
+        target, services = self._fresh("stable", addons=False)
+        (target.userdata_dir).mkdir(parents=True, exist_ok=True)
+        (target.userdata_dir / "guisettings.xml").write_bytes(b"<settings/>")
+        sibling = target.portable_data.parent / "portable_data.bm-original-x"
+        sibling.mkdir()
+        (sibling / "keep").write_bytes(b"original")
+        payload = bm.run_stage(services, dry_run=False, create_addons_dir=True, **self._kw())
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["post_stage_verify"]["installed_equals_manifest"])
+        self.assertEqual((target.userdata_dir / "guisettings.xml").read_bytes(), b"<settings/>")
+        self.assertEqual((sibling / "keep").read_bytes(), b"original")
+        self.assertFalse(target.stage_area.exists())
+
     def test_opt_in_never_replaces_an_existing_or_missing_portable_layout(self):
         base = self.tmp / "optin-nodata"
         base.mkdir()
@@ -6267,7 +6393,7 @@ class TestStaticSafety(unittest.TestCase):
                         "os.rename", "os.link", "os.symlink", "shutil.copytree", "os.truncate"}:
                 found.setdefault(name, set()).add(owner)
         self.assertEqual(found, {
-            "shutil.rmtree": {"run_stage", "_remove_stage_area"},
+            "shutil.rmtree": {"_run_stage_bound", "_remove_stage_area"},
             "os.unlink": {"write_new_file_atomic"},
             "os.rename": {"_swap_in", "_rollback"},
             "os.link": {"write_new_file_atomic"},

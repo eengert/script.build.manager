@@ -199,7 +199,7 @@ ERROR_CODES = frozenset({
     # target / identity
     "target_path_not_authorized", "target_path_forbidden", "bundle_missing",
     "bundle_path_symlink", "info_plist_invalid", "bundle_executable_invalid",
-    "layout_missing", "process_listing_failed", "foreign_kodi_process_present",
+    "layout_missing", "addons_dir_exists", "profile_identity_changed", "process_listing_failed", "foreign_kodi_process_present",
     "multiple_test_app_processes", "test_app_process_mismatch",
     "test_app_process_ambiguous", "test_app_not_portable", "test_app_running",
     "test_app_not_running",
@@ -2525,6 +2525,28 @@ def _rollback(target: TestAppTarget, area: Path, done: StageJournal) -> None:
             raise HelperError("rollback_failed", failed_steps=1) from None
 
 
+def _bind_profile(target: "TestAppTarget") -> Tuple[int, Tuple[int, int]]:
+    """Hold the authorized profile root open (no-follow) and return its identity."""
+    try:
+        fd = os.open(os.fspath(target.portable_data), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise HelperError("layout_missing") from None
+    st = os.fstat(fd)
+    return fd, (st.st_dev, st.st_ino)
+
+
+def _require_attached(target: "TestAppTarget", fd: int, identity: Tuple[int, int]) -> None:
+    """The held root is still the directory attached at the authorized pathname."""
+    try:
+        held = os.fstat(fd)
+        path = os.lstat(os.fspath(target.portable_data))
+    except OSError:
+        raise HelperError("profile_identity_changed") from None
+    if (not stat.S_ISDIR(path.st_mode) or (held.st_dev, held.st_ino) != identity
+            or (path.st_dev, path.st_ino) != identity or held.st_nlink == 0):
+        raise HelperError("profile_identity_changed")
+
+
 def run_stage(
     services: "Services",
     *,
@@ -2543,13 +2565,34 @@ def run_stage(
     if adapter_values is None:
         raise HelperError("config_missing_section", section="adapter")
     adapter_values = _validate_adapter_values(adapter_values, services)
+    if create_addons_dir:
+        # Create-only contract: any existing entry (empty directory, populated directory, file,
+        # symlink) refuses; it never falls back to the replacement path.
+        try:
+            os.lstat(os.fspath(target.addons_dir))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise HelperError("addons_dir_exists") from None
+        else:
+            raise HelperError("addons_dir_exists")
     identity_before = identify(services, require="not_running")
     # A freshly bootstrapped profile has no add-ons directory yet. Only an explicit opt-in lets this
     # stage create that one empty directory (exclusively, never an existing or symlinked one).
     if not identity_before.bundle.portable_data_present or not (
             identity_before.bundle.addons_dir_present or create_addons_dir):
         raise HelperError("layout_missing")
-    creating_addons = not identity_before.bundle.addons_dir_present
+    creating_addons = create_addons_dir
+    bound_fd, bound_id = _bind_profile(target)
+    try:
+        return _run_stage_bound(services, target, repo, evidence_dir, dry_run, adapter_values,
+                                identity_before, candidate_id, creating_addons, bound_fd, bound_id)
+    finally:
+        os.close(bound_fd)
+
+
+def _run_stage_bound(services, target, repo, evidence_dir, dry_run, adapter_values,
+                     identity_before, candidate_id, creating_addons, bound_fd, bound_id):
     source = GitSource(repo, services.git_exe, services.git_runner)
     candidate = load_candidate(source, candidate_id)
     fingerprint = config_fingerprint(adapter_values)
@@ -2564,6 +2607,7 @@ def run_stage(
         driver = build_driver(candidate, adapter_values, workspace, services.python_exe, services.build_runner)
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
+    _require_attached(target, bound_fd, bound_id)       # the root must survive candidate/driver construction
     created = iso_utc(services.clock.utcnow())
     manifest = build_manifest(candidate, driver, fingerprint, created)
     manifest_data = manifest_bytes(manifest)
@@ -2612,7 +2656,7 @@ def run_stage(
     }
     try:
         outcome = _apply_stage(services, manifest, new_files, run_dir, addon_ids,
-                               create_addons=creating_addons)
+                               create_addons=creating_addons, bound=(bound_fd, bound_id))
     except BaseException as exc:
         _record_stage_failure(run_dir, payload, exc)
         raise
@@ -2724,24 +2768,39 @@ def _apply_stage(
     run_dir: Path,
     addon_ids: Sequence[str],
     create_addons: bool = False,
+    bound: Optional[Tuple[int, Tuple[int, int]]] = None,
 ) -> Dict[str, Any]:
-    """Mutate the portable add-ons directory; roll back on any failure."""
+    """Mutate the portable add-ons directory; roll back on any failure.
+
+    ``bound`` is the held profile-root descriptor and its identity from before candidate
+    construction. The root must still be attached at the authorized path before each of the
+    first mutation, the stage-area lock and the swap; a substituted root is refused.
+    """
     target = services.target
     area = target.stage_area
     target.require_chain(target.portable_data)
+    if bound is not None:
+        _require_attached(target, *bound)
     if create_addons:
-        try:
-            os.mkdir(os.fspath(target.addons_dir), 0o755)      # exclusive: refuses anything existing
+        try:   # exclusive, relative to the verified held root: refuses anything existing
+            os.mkdir(target.addons_dir.name, 0o755, dir_fd=bound[0] if bound else None)
         except OSError:
-            raise HelperError("layout_missing", reason="addons_dir_not_creatable") from None
+            raise HelperError("addons_dir_exists") from None
         fsync_directory_strict(target.portable_data)
+        if bound is not None:
+            _require_attached(target, *bound)
     target.require_chain(target.addons_dir)
     try:
-        os.mkdir(os.fspath(area), 0o700)  # exclusive: doubles as the stage lock
+        if bound is not None:
+            os.mkdir(area.name, 0o700, dir_fd=bound[0])    # exclusive: doubles as the stage lock
+        else:
+            os.mkdir(os.fspath(area), 0o700)
     except FileExistsError:
         raise HelperError("stage_area_exists") from None
     except OSError:
         raise HelperError("stage_area_invalid") from None
+    if bound is not None:
+        _require_attached(target, *bound)    # failure here retains the stage lock as uncertain state
     done = None
     committed = False
     try:
@@ -2764,6 +2823,8 @@ def _apply_stage(
         _sync_tree_directories(area)
         fsync_directory_strict(target.portable_data)
         identify(services, require="not_running")  # nothing may have launched meanwhile
+        if bound is not None:
+            _require_attached(target, *bound)
         done = StageJournal(target, area)
         _swap_in(target, area, addon_ids, done)
         done.check()

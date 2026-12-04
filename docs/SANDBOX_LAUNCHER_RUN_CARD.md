@@ -45,3 +45,6 @@ No `open`, no LaunchServices, no unsandboxed fallback, no in-app-restart substit
   (including the mach resolver path), actual listener binding, and local forwarding are
   **unverified** and reported as `NOT_ASSESSED`; neither proves the other.
 * The SBPL profile cannot restrict wildcard binds to loopback.
+
+See `docs/D034_SERVICES_OFF_SMOKE_RUN_CARD.md` for the services-off smoke procedure that uses this launcher
+(proposed; control is the real GUI only, no network control channel).
