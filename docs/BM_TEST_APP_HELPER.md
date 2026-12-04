@@ -70,6 +70,7 @@ accept `--output FILE` (written once, never overwritten).
 | --- | --- |
 | `identify` | Read-only bundle/process identity. Launches nothing. |
 | `stage --candidate SHA --config CFG --evidence-dir DIR [--repo R] [--dry-run]` | Install the candidate while the Test.app is **not running**. `--dry-run` builds and reports only. |
+| `stage ... --create-addons-dir` | Only for a freshly bootstrapped D-034 profile that has no `addons` directory yet: creates that one empty directory exclusively (refuses an existing, symlinked or otherwise unusable path) before the normal stage. `portable_data` must already exist. `--dry-run` reports `would_create_addons_dir`. Without the flag a missing `addons` stays `layout_missing`. |
 | `verify --manifest M [--repo R] [--no-git-binding]` | Read-only proof that installed trees equal the manifest (and, by default, the Git commit). |
 | `run MODE --manifest M [--config CFG] [--rpc-host H] [--rpc-port N] [--rpc-user U] [--timeout S]` | `MODE` is `install`, `retry`, `recover` or `status`. Needs a running portable Test.app. |
 | `quit [--config CFG] [--rpc-host H] [--rpc-port N] [--rpc-user U] [--timeout S]` | Gracefully quit the running portable Test.app (`Application.Quit`) and prove it exited. Never sends a signal. |

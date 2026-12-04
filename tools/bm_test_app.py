@@ -2533,6 +2533,7 @@ def run_stage(
     repo: Path,
     evidence_dir: Optional[Path],
     dry_run: bool,
+    create_addons_dir: bool = False,
 ) -> Dict[str, Any]:
     target = services.target
     repo = check_cli_path(repo, services)
@@ -2543,8 +2544,12 @@ def run_stage(
         raise HelperError("config_missing_section", section="adapter")
     adapter_values = _validate_adapter_values(adapter_values, services)
     identity_before = identify(services, require="not_running")
-    if not (identity_before.bundle.portable_data_present and identity_before.bundle.addons_dir_present):
+    # A freshly bootstrapped profile has no add-ons directory yet. Only an explicit opt-in lets this
+    # stage create that one empty directory (exclusively, never an existing or symlinked one).
+    if not identity_before.bundle.portable_data_present or not (
+            identity_before.bundle.addons_dir_present or create_addons_dir):
         raise HelperError("layout_missing")
+    creating_addons = not identity_before.bundle.addons_dir_present
     source = GitSource(repo, services.git_exe, services.git_runner)
     candidate = load_candidate(source, candidate_id)
     fingerprint = config_fingerprint(adapter_values)
@@ -2574,6 +2579,7 @@ def run_stage(
         "ok": True,
     }
     if dry_run:
+        payload["would_create_addons_dir"] = creating_addons
         payload["would_replace"] = {
             addon_id: _live_state(target.addon_dir(addon_id)) == "dir" for addon_id in addon_ids
         }
@@ -2605,7 +2611,8 @@ def run_stage(
         DRIVER_ID: [(name, data, 0o644) for name, data in driver.files],
     }
     try:
-        outcome = _apply_stage(services, manifest, new_files, run_dir, addon_ids)
+        outcome = _apply_stage(services, manifest, new_files, run_dir, addon_ids,
+                               create_addons=creating_addons)
     except BaseException as exc:
         _record_stage_failure(run_dir, payload, exc)
         raise
@@ -2716,11 +2723,18 @@ def _apply_stage(
     new_files: Mapping[str, Sequence[Tuple[str, bytes, int]]],
     run_dir: Path,
     addon_ids: Sequence[str],
+    create_addons: bool = False,
 ) -> Dict[str, Any]:
     """Mutate the portable add-ons directory; roll back on any failure."""
     target = services.target
     area = target.stage_area
     target.require_chain(target.portable_data)
+    if create_addons:
+        try:
+            os.mkdir(os.fspath(target.addons_dir), 0o755)      # exclusive: refuses anything existing
+        except OSError:
+            raise HelperError("layout_missing", reason="addons_dir_not_creatable") from None
+        fsync_directory_strict(target.portable_data)
     target.require_chain(target.addons_dir)
     try:
         os.mkdir(os.fspath(area), 0o700)  # exclusive: doubles as the stage lock
@@ -5049,6 +5063,8 @@ def build_parser() -> argparse.ArgumentParser:
     stage_parser.add_argument("--config", required=True, help="machine-local JSON config")
     stage_parser.add_argument("--evidence-dir", help="existing directory for the manifest and backups")
     stage_parser.add_argument("--repo", help="repository holding the candidate (default: this checkout)")
+    stage_parser.add_argument("--create-addons-dir", action="store_true",
+                              help="create the empty add-ons directory of a freshly bootstrapped profile")
     stage_parser.add_argument("--dry-run", action="store_true", help="build and report; change nothing")
     _add_output(stage_parser)
 
@@ -5193,6 +5209,7 @@ def _dispatch(args: argparse.Namespace, services: Services) -> Tuple[Dict[str, A
             repo=repo,
             evidence_dir=evidence,
             dry_run=args.dry_run,
+            create_addons_dir=args.create_addons_dir,
         )
         return payload, EXIT_OK
     if command == "verify":

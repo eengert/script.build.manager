@@ -3662,6 +3662,36 @@ class TestStage(StageTestCase):
         self.assertEqual((result["ok"], result["error"]["code"]), (False, "test_app_running"))
         self.assertTrue((run_dir / "replaced" / bm.BUILD_MANAGER_ID).is_dir())  # evidence kept
 
+    def test_fresh_profile_without_addons_dir_stages_only_with_explicit_opt_in(self):
+        base = self.tmp / "fresh-layout"
+        base.mkdir()
+        target = make_fake_app(base, addons=False)
+        services = make_services(target, tmp_root=self.scratch)
+        kwargs = dict(candidate_id=FIXTURE.good, config=self.config, repo=FIXTURE.repo,
+                      evidence_dir=self.evidence)
+        with self.assertRaises(bm.HelperError) as raised:           # default stays strict
+            bm.run_stage(services, dry_run=False, **kwargs)
+        self.assertEqual(raised.exception.code, "layout_missing")
+        self.assertFalse(target.addons_dir.exists())
+        dry = bm.run_stage(services, dry_run=True, create_addons_dir=True, **kwargs)
+        self.assertTrue(dry["would_create_addons_dir"])
+        self.assertFalse(target.addons_dir.exists())                # dry run changes nothing
+        payload = bm.run_stage(services, dry_run=False, create_addons_dir=True, **kwargs)
+        self.assertTrue(payload["ok"])
+        for addon_id in self.ids:
+            self.assertTrue((target.addons_dir / addon_id / "addon.xml").is_file())
+        self.assertFalse(target.stage_area.exists())
+
+    def test_opt_in_never_replaces_an_existing_or_missing_portable_layout(self):
+        base = self.tmp / "optin-nodata"
+        base.mkdir()
+        target = make_fake_app(base, portable=False)
+        services = make_services(target, tmp_root=self.scratch)
+        with self.assertRaises(bm.HelperError) as raised:
+            bm.run_stage(services, candidate_id=FIXTURE.good, config=self.config, repo=FIXTURE.repo,
+                         evidence_dir=self.evidence, dry_run=False, create_addons_dir=True)
+        self.assertEqual(raised.exception.code, "layout_missing")
+
     def test_layout_problems_refuse_before_any_work(self):
         for label, kwargs, code in (
             ("no portable_data", {"portable": False}, "layout_missing"),
