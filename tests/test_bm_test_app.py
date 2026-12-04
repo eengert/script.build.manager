@@ -3905,6 +3905,64 @@ class TestStage(StageTestCase):
             self._run_opt_in(services)
         self.assertEqual((target.addons_dir / bm.BUILD_MANAGER_ID / "foreign").read_bytes(), b"foreign-tree")
 
+    def _evidence_has(self, needle):
+        for path in self.evidence.rglob("*"):
+            if path.is_file() and needle in path.read_bytes():
+                return True
+        return False
+
+    def test_foreign_addons_content_is_never_read_or_copied_at_the_backup_boundary(self):
+        for patch_name in ("_require_empty_addons", "_backup_live_trees"):
+            self.evidence = self.tmp / ("ev-" + patch_name)
+            self.evidence.mkdir()
+            target, services = self._fresh("foreign-" + patch_name, addons=False)
+            real = getattr(bm, patch_name)
+            def swapping(*a, **k):
+                self._swap_addons(target)
+                return real(*a, **k)
+            with self.subTest(patch_name), mock.patch.object(bm, patch_name, swapping), \
+                    mock.patch.object(bm, "fingerprint_tree", side_effect=AssertionError("read")), \
+                    mock.patch.object(bm, "copy_tree_exact", side_effect=AssertionError("copied")), \
+                    self.assertRaises(bm.HelperError):
+                self._run_opt_in(services)
+            self._foreign_intact(target)
+            self.assertFalse(self._evidence_has(b"foreign-tree"))
+            self.assertFalse((next(self.evidence.iterdir()) / "replaced").exists())
+
+    def test_unexpected_content_in_the_bound_addons_directory_refuses_without_backup(self):
+        target, services = self._fresh("unexpected-content", addons=False)
+        real = bm._require_empty_addons
+        def planting(*a, **k):
+            (target.addons_dir / "planted").mkdir()
+            (target.addons_dir / "planted" / "f").write_bytes(b"planted-bytes")
+            return real(*a, **k)
+        with mock.patch.object(bm, "_require_empty_addons", planting), \
+                mock.patch.object(bm, "copy_tree_exact", side_effect=AssertionError("copied")), \
+                self.assertRaises(bm.HelperError) as raised:
+            self._run_opt_in(services)
+        self.assertEqual(raised.exception.code, "addons_dir_not_empty")
+        self.assertEqual((target.addons_dir / "planted" / "f").read_bytes(), b"planted-bytes")
+        self.assertEqual([p.name for p in target.addons_dir.iterdir()], ["planted"])
+        self.assertFalse(self._evidence_has(b"planted-bytes"))
+
+    def test_create_only_reports_both_addons_previously_absent_with_no_backup(self):
+        target, services = self._fresh("absent-report", addons=False)
+        payload = self._run_opt_in(services)
+        self.assertEqual(payload["replaced"], {
+            addon_id: {"backed_up": False, "existed": False} for addon_id in self.ids})
+        self.assertFalse((next(self.evidence.iterdir()) / "replaced").exists())
+
+    def test_ordinary_replacement_without_the_flag_still_backs_up_and_verifies(self):
+        for addon_id in self.ids:
+            live = self.target.addons_dir / addon_id
+            live.mkdir(parents=True, exist_ok=True)
+            (live / "old-file").write_bytes(b"installed-" + addon_id.encode())
+        payload = self.stage()
+        for addon_id in self.ids:
+            self.assertTrue(payload["replaced"][addon_id]["existed"])
+            self.assertTrue(payload["replaced"][addon_id]["backed_up"])
+            self.assertTrue(payload["post_stage_verify"]["installed_equals_manifest"])
+
     def test_root_substitution_during_post_commit_cleanup_is_uncertain_not_success(self):
         target, services = self._fresh("post-commit-swap", addons=False)
         real = bm._remove_stage_area

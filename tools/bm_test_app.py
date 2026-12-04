@@ -199,7 +199,7 @@ ERROR_CODES = frozenset({
     # target / identity
     "target_path_not_authorized", "target_path_forbidden", "bundle_missing",
     "bundle_path_symlink", "info_plist_invalid", "bundle_executable_invalid",
-    "layout_missing", "addons_dir_exists", "profile_identity_changed", "stage_outcome_uncertain", "process_listing_failed", "foreign_kodi_process_present",
+    "layout_missing", "addons_dir_exists", "profile_identity_changed", "stage_outcome_uncertain", "addons_dir_not_empty", "process_listing_failed", "foreign_kodi_process_present",
     "multiple_test_app_processes", "test_app_process_mismatch",
     "test_app_process_ambiguous", "test_app_not_portable", "test_app_running",
     "test_app_not_running",
@@ -2728,15 +2728,40 @@ def _record_stage_failure(run_dir: Path, payload: Mapping[str, Any], error: Base
         pass
 
 
+def _require_empty_addons(target: TestAppTarget, owner: Tuple[Any, ...]) -> None:
+    """Create-only destination check: the directory this invocation created is still bound and EMPTY.
+
+    Reads only the held-root-relative descriptor's entry list; never opens, fingerprints or copies any
+    entry, so unexpected foreign content is refused without being read.
+    """
+    (root_fd, _), addons_id = owner[0], owner[2]
+    try:
+        fd = os.open(target.addons_dir.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    except OSError:
+        raise HelperError("profile_identity_changed") from None
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != addons_id:
+            raise HelperError("profile_identity_changed")
+        if os.listdir(fd):
+            raise HelperError("addons_dir_not_empty")
+    finally:
+        os.close(fd)
+
+
 def _backup_live_trees(
-    target: TestAppTarget, run_dir: Path, addon_ids: Sequence[str]
+    target: TestAppTarget, run_dir: Path, addon_ids: Sequence[str], *, create_only: bool = False
 ) -> Dict[str, Any]:
-    """Copy every live tree that will be replaced into the evidence directory."""
+    """Copy every live tree that will be replaced into the evidence directory.
+
+    ``create_only`` (the destination was created empty by this invocation and verified empty by the
+    caller) reports both add-ons as previously absent and reads nothing from the add-ons directory.
+    """
     replaced: Dict[str, Any] = {}
     try:
         for addon_id in addon_ids:
             live = target.addon_dir(addon_id)
-            if _live_state(live) == "absent":
+            if create_only or _live_state(live) == "absent":
                 replaced[addon_id] = {"backed_up": False, "existed": False}
                 continue
             before = fingerprint_tree(live)
@@ -2861,8 +2886,11 @@ def _apply_stage(
                 raise HelperError("stage_new_tree_mismatch", addon_id=tree["addon_id"])
         if owner is not None:
             _require_owned(target, owner)          # before any backup touches the add-ons directory
+        create_only = owner is not None and owner[2] is not None
+        if create_only:
+            _require_empty_addons(target, owner)   # never read or back up foreign content
         # A verified evidence copy of everything replaced exists before any rename.
-        replaced = _backup_live_trees(target, run_dir, addon_ids)
+        replaced = _backup_live_trees(target, run_dir, addon_ids, create_only=create_only)
         _sync_tree_directories(area)
         fsync_directory_strict(target.portable_data)
         identify(services, require="not_running")  # nothing may have launched meanwhile
@@ -2873,6 +2901,8 @@ def _apply_stage(
                              **({target.addons_dir: owner[2]} if owner[2] is not None else {})})
         if owner is not None:
             _require_owned(target, owner)          # before the first publication rename
+        if create_only:
+            _require_empty_addons(target, owner)
         _swap_in(target, area, addon_ids, done)
         done.check()
         if owner is not None:
