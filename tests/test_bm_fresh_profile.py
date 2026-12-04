@@ -72,6 +72,28 @@ class FreshProfileTests(unittest.TestCase):
         self.assertNotEqual(p.identity(root.stat()), self.before[p.digest(b'')]['id'])
         self.original_intact()
 
+    def test_bootstrap_accepts_preserved_original_with_root_provenance_drift(self):
+        """Admission after a rename that rewrote the root provenance VALUE."""
+        real = p.Native.attrs
+        state = {'gen': 1}
+        root_ino = self.before[p.digest(b'')]['id'][1]
+        def seam(native, fd):
+            rows, acl = real(native, fd)
+            if os.fstat(fd).st_ino == root_ino:
+                rows = sorted(rows + [[p.PROVENANCE, p.digest(b'v%d' % state['gen'])]])
+            return [rows, acl]
+        with mock.patch.object(p.Native, 'attrs', seam):
+            with p.directory(self.parent) as fd:
+                self.before = p.snapshot(fd, self.paths['active'], self.helper.native)
+            self.preserved()
+            state['gen'] = 2                                   # drift after the authorized rename
+            self.boot()
+            self.assertTrue((self.target.portable_data / 'userdata/guisettings.xml').is_file())
+            # drift alone must not excuse a real change
+            state['gen'] = 3
+            with p.directory(self.parent) as fd:
+                p.verify(fd, self.paths['original'], self.before, self.helper.native, renamed=True)
+
     def test_no_af3_content_inherited_and_no_self_authorizing_marker(self):
         self.preserved()
         self.boot()

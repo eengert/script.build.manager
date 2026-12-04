@@ -1674,5 +1674,271 @@ with PrivateOverlayStore(sys.argv[1]).create_commit():
             path.rmdir()
 
 
+class RootProvenanceDriftTests(IsolationTests):
+    """Controlled metadata seam: macOS rewrites the root com.apple.provenance
+    VALUE on rename. The seam injects that attribute on the profile roots and
+    changes its value after a rename. Real verification/recovery logic runs."""
+    PROV = b'com.apple.provenance'
+
+    def setUp(self):
+        self.drift = {}      # root inode -> value generation
+        self.extra = {}      # root inode -> extra mutation callable(rows, acl)
+        self.roots = set()
+        real = p.Native.attrs
+        outer = self
+
+        def seam(native, fd):
+            rows, acl = real(native, fd)
+            st = os.fstat(fd)
+            if st.st_ino in outer.drift:
+                rows = [r for r in rows if r[0] != p.PROVENANCE]
+                if outer.drift[st.st_ino] is not None:
+                    rows.append([p.PROVENANCE, p.digest(b'v%d' % outer.drift[st.st_ino])])
+                rows.sort(key=lambda r: r[0])
+                if st.st_ino in outer.extra:
+                    rows, acl = outer.extra[st.st_ino](rows, acl)
+            return [rows, acl]
+        patcher = mock.patch.object(p.Native, 'attrs', seam)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._setup_base()
+
+    def _setup_base(self):
+        # replicate IsolationTests.setUp but register drift before snapshot
+        orig_snapshot = p.snapshot
+        outer = self
+
+        def register(parent, name, native, **kw):
+            if not outer.drift:
+                outer.drift[os.stat(name, dir_fd=parent).st_ino] = 1
+            return orig_snapshot(parent, name, native, **kw)
+        with mock.patch.object(p, 'snapshot', register):
+            IsolationTests.setUp(self)
+
+    def bump(self):
+        for ino in self.drift:
+            self.drift[ino] += 1
+
+    def original_root_ino(self):
+        return self.before[p.digest(b'')]['id'][1]
+
+    def preserved_with_drift(self):
+        """Simulate the live incident: exclusive rename done, then drift."""
+        real = self.helper.native.rename_between
+        def rename(*a, **k):
+            real(*a, **k)
+            self.bump()                       # macOS rewrote the root value
+        with mock.patch.object(self.helper.native, 'rename_between', rename):
+            try:
+                self.run_phase('preserve')
+            except p.Refusal as exc:
+                return exc
+        return None
+
+    def journal_phase(self):
+        with p.directory(self.parent) as fd:
+            journal = os.open(self.paths['record'], p.DIR, dir_fd=fd)
+            try:
+                return self.helper.load(journal, OP, fd)[0]['phase']
+            finally:
+                os.close(journal)
+
+    def strict_would_refuse(self):
+        with p.directory(self.parent) as fd:
+            with self.assertRaises(p.Refusal) as ctx:
+                p.verify(fd, self.paths['original'], self.before, self.helper.native)
+        self.assertIn('integrity_difference', str(ctx.exception))
+        self.assertIn('"attrs"', str(ctx.exception))
+
+    def test_reproduces_incident_with_strict_policy(self):
+        """Previous behaviour: every verification strict. Same state, real logic."""
+        strict = p.verify
+        def old_policy(*a, renamed=False, **k):
+            return strict(*a, **k)
+        with mock.patch.object(p, 'verify', old_policy):
+            exc = self.preserved_with_drift()
+        self.assertIsNotNone(exc)
+        self.assertIn('integrity_difference', str(exc))
+        self.assertIn('"attrs"', str(exc))
+        self.assertEqual(self.journal_phase(), 'prepared')       # the live topology
+        self.assertFalse((self.parent / 'portable_data').exists())
+        with mock.patch.object(p, 'verify', old_policy):
+            with self.assertRaises(p.Refusal) as ctx:             # old prepared-phase recovery refusal
+                self.run_phase('recover')
+        self.assertIn('integrity_difference', str(ctx.exception))
+        # corrected policy: the same state recovers
+        self.assertEqual(self.run_phase('recover')['phase'], 'preserved')
+
+    def test_corrected_preserve_completes_despite_drift(self):
+        real = self.helper.native.rename_between
+        def rename(*a, **k):
+            real(*a, **k)
+            self.bump()
+        with mock.patch.object(self.helper.native, 'rename_between', rename):
+            self.assertEqual(self.run_phase('preserve')['phase'], 'preserved')
+
+    def interrupted(self):
+        """Rename completed, drift applied, process died before the journal advanced."""
+        real = self.helper.native.rename_between
+        def die(*a, **k):
+            real(*a, **k)
+            self.bump()
+            raise KeyboardInterrupt
+        with mock.patch.object(self.helper.native, 'rename_between', die):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_phase('preserve')
+        self.assertEqual(self.journal_phase(), 'prepared')
+
+    def test_recover_prepared_to_preserved_without_moving_original(self):
+        self.interrupted()
+        self.strict_would_refuse()
+        with p.directory(self.parent) as fd:
+            before_stat = os.stat(self.paths['original'], dir_fd=fd)
+        with mock.patch.object(self.helper.native, 'rename', side_effect=AssertionError('moved')), \
+                mock.patch.object(self.helper.native, 'rename_between', side_effect=AssertionError('moved')):
+            self.assertEqual(self.run_phase('recover')['phase'], 'preserved')
+        self.assertEqual(self.journal_phase(), 'preserved')
+        self.assertFalse((self.parent / 'portable_data').exists())
+        with p.directory(self.parent) as fd:
+            after_stat = os.stat(self.paths['original'], dir_fd=fd)
+            self.assertEqual(p.identity(before_stat), p.identity(after_stat))
+            p.verify(fd, self.paths['original'], self.before, self.helper.native, renamed=True)
+        # journal evidence is the unchanged original snapshot
+        with p.directory(self.parent) as fd:
+            journal = os.open(self.paths['record'], p.DIR, dir_fd=fd)
+            try:
+                self.assertEqual(self.helper.load(journal, OP, fd)[0]['original'], self.before)
+            finally:
+                os.close(journal)
+
+    def test_park_then_restore_with_drift(self):
+        self.assertEqual(self.run_phase('preserve')['phase'], 'preserved')
+        self.fresh()
+        self.drift[os.stat(self.target.portable_data).st_ino] = 1
+        real = self.helper.native.rename_between
+        def drifting(*a, **k):
+            real(*a, **k)
+            self.bump()
+        with mock.patch.object(self.helper.native, 'rename_between', drifting):
+            self.assertEqual(self.run_phase('park')['phase'], 'parked')
+            self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        with p.directory(self.parent) as fd:
+            p.verify(fd, self.paths['active'], self.before, self.helper.native, renamed=True)
+
+    def test_quarantine_with_drift(self):
+        self.assertEqual(self.run_phase('preserve')['phase'], 'preserved')
+        self.fresh()
+        self.drift[os.stat(self.target.portable_data).st_ino] = 1
+        real = self.helper.native.rename_between
+        def drifting(*a, **k):
+            real(*a, **k)
+            self.bump()
+        with mock.patch.object(self.helper.native, 'rename_between', drifting):
+            self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')
+
+    # -- F: drift alone never excuses anything else --------------------------
+    def refuses_after_drift(self, mutate, expect=None):
+        self.interrupted()
+        mutate()
+        with self.assertRaises(p.Refusal) as ctx:
+            self.run_phase('recover')
+        self.assertEqual(self.journal_phase(), 'prepared')
+        if expect:
+            self.assertIn(expect, str(ctx.exception))
+
+    def original(self):
+        return self.parent / self.paths['original']
+
+    def test_changed_file_bytes_refused(self):
+        def m():
+            f = self.original() / 'userdata/addon_data/script.build.manager/build-library/registry.json'
+            f.write_bytes(b'{"fabricated":false}')
+        self.refuses_after_drift(m, 'integrity_difference')
+
+    def test_changed_nested_xattr_refused(self):
+        def m():
+            lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            d = os.fsencode(self.original() / 'userdata/addon_data/script.build.manager')
+            self.assertEqual(lib.setxattr(d, b'user.bm-fixture', b'other', 5, 0, 0), 0)
+        self.refuses_after_drift(m, 'integrity_difference')
+
+    def test_changed_root_mode_refused(self):
+        self.refuses_after_drift(lambda: os.chmod(self.original(), 0o750), 'integrity_difference')
+
+    def test_changed_root_flags_refused(self):
+        self.refuses_after_drift(lambda: os.chflags(self.original(), 0x8000 if False else 0x10), 'integrity_difference')
+
+    def test_added_unexpected_root_xattr_refused(self):
+        def m():
+            lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            self.assertEqual(lib.setxattr(os.fsencode(self.original()), b'user.extra', b'x', 1, 0, 0), 0)
+        self.refuses_after_drift(m, 'integrity_difference')
+
+    def test_changed_other_root_xattr_value_refused(self):
+        def m():
+            lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            self.assertEqual(lib.setxattr(os.fsencode(self.original()), b'user.bm-root', b'y', 1, 0, 0), 0)
+        self.refuses_after_drift(m, 'integrity_difference')
+
+    def test_removed_provenance_refused(self):
+        self.interrupted()
+        self.drift[self.original_root_ino()] = None
+        with self.assertRaises(p.Refusal):
+            self.run_phase('recover')
+        self.assertEqual(self.journal_phase(), 'prepared')
+
+    def test_added_provenance_refused(self):
+        self.interrupted()
+        stripped = {k: dict(v) for k, v in self.before.items()}
+        root = stripped[p.digest(b'')]
+        root['attrs'] = [[r for r in root['attrs'][0] if r[0] != p.PROVENANCE], root['attrs'][1]]
+        with p.directory(self.parent) as fd:
+            with self.assertRaises(p.Refusal):
+                p.verify(fd, self.paths['original'], stripped, self.helper.native, renamed=True)
+
+    def test_changed_acl_refused(self):
+        self.interrupted()
+        self.extra[self.original_root_ino()] = lambda rows, acl: (rows, p.digest(b'acl'))
+        with self.assertRaises(p.Refusal):
+            self.run_phase('recover')
+        self.assertEqual(self.journal_phase(), 'prepared')
+
+    def test_nested_provenance_drift_not_tolerated(self):
+        self.interrupted()
+        nested = self.original() / 'userdata'
+        self.drift[os.stat(nested).st_ino] = 5
+        with self.assertRaises(p.Refusal):
+            self.run_phase('recover')
+
+    def test_drift_not_tolerated_before_the_rename(self):
+        # pre-rename admission of the active tree stays strict
+        self.helper.fault = lambda point: self.bump() if point == 'before_journal_create' else None
+        with self.assertRaises(p.Refusal) as ctx:
+            self.run_phase('preserve')
+        self.assertIn('integrity_difference', str(ctx.exception))
+        self.assertTrue(self.target.portable_data.is_dir())
+
+    def test_altered_journal_refused(self):
+        self.interrupted()
+        with p.directory(self.parent) as fd:
+            journal = os.open(self.paths['record'], p.DIR, dir_fd=fd)
+            try:
+                os.unlink('000.json', dir_fd=journal)
+                fh = os.open('000.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=journal)
+                os.write(fh, b'{}')
+                os.close(fh)
+            finally:
+                os.close(journal)
+        with self.assertRaises(p.Refusal):
+            self.run_phase('recover')
+
+    def test_wrong_topology_refused(self):
+        self.interrupted()
+        (self.parent / 'portable_data').mkdir()       # both source and destination exist
+        with self.assertRaises(p.Refusal) as ctx:
+            self.run_phase('recover')
+        self.assertIn('recovery_ambiguous', str(ctx.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

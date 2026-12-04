@@ -198,6 +198,15 @@ change from authorized reads; root change time changes from rename. These two
 timestamps are explicitly excluded, not silently accepted as equal. No SQLite
 file is opened as a database by the helper.
 
+macOS rewrites the VALUE of the root directory's `com.apple.provenance` xattr
+when the profile is renamed. Verification of a tree that an authorized helper
+rename has moved (post-rename checks, recovery, restore, bootstrap and
+admission of the parked original) therefore tolerates exactly that one root
+value: the xattr name set, ACL, every other xattr value and every nested node
+must still match, and an added or removed provenance attribute is still a
+difference. The initial snapshot, pre-rename checks of the tree about to be
+renamed, and the journal evidence stay strict and are never rewritten.
+
 Initial original/fresh evidence capture flushes files and directories bottom-up; journal publication and parent
 rename publication require successful `fsync` and macOS `F_FULLFSYNC`, including
 on directories. Unsupported flush or metadata APIs refuse. Durability is the

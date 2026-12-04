@@ -198,15 +198,43 @@ def snapshot(parent, name, native, *, durable=False):
     return rows
 
 
-def verify(parent, name, expected, native):
+PROVENANCE = digest(b'com.apple.provenance')
+
+
+def _provenance_value_drift(actual, expected):
+    """True only when root xattr evidence differs solely in the VALUE of an
+    attribute present on both sides: identical name sets, identical ACL, and
+    every other attribute value unchanged. Added/removed provenance is not drift."""
+    try:
+        (a_rows, a_acl), (e_rows, e_acl) = actual, expected
+        if a_acl != e_acl or [r[0] for r in a_rows] != [r[0] for r in e_rows]:
+            return False
+        if PROVENANCE not in [r[0] for r in a_rows]:
+            return False
+        return all(a == e for a, e in zip(a_rows, e_rows) if a[0] != PROVENANCE)
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def verify(parent, name, expected, native, *, renamed=False):
+    """Strict comparison. renamed=True is passed only for a tree that this
+    operation's authorized rename has moved (or is being recovered after one):
+    macOS rewrites the ROOT directory's com.apple.provenance value on rename,
+    so that single root value is tolerated. Nothing else is."""
     actual = snapshot(parent, name, native)
     differences = []
+    root = digest(b'')
     for key in sorted(set(actual) | set(expected)):
         if key not in actual or key not in expected:
             differences.append([key, 'structure'])
         else:
-            differences.extend([key, field] for field in sorted(set(actual[key]) | set(expected[key]))
-                               if actual[key].get(field) != expected[key].get(field))
+            for field in sorted(set(actual[key]) | set(expected[key])):
+                if actual[key].get(field) == expected[key].get(field):
+                    continue
+                if (renamed and key == root and field == 'attrs' and
+                        _provenance_value_drift(actual[key].get(field), expected[key].get(field))):
+                    continue
+                differences.append([key, field])
     if differences:
         # Opaque path keys and fixed field labels only, never private names/values.
         raise Refusal('integrity_difference:' + encoded(differences).decode())
@@ -650,7 +678,7 @@ class Isolation:
             phase = self.recover(fd, prior)
             replacements = [dict(prior, phase=phase, previous=digest(encoded(prior)))]
         elif prior['phase'] in ('preserved', 'parked'):
-            verify(fd, paths['original'], prior['original'], self.native)
+            verify(fd, paths['original'], prior['original'], self.native, renamed=True)
             need(exists(fd, paths['parked'] if prior['phase'] == 'preserved' else paths['active'])
                  is None, 'recovery_ambiguous')
             if quarantine:
@@ -666,7 +694,7 @@ class Isolation:
                 if quarantine:
                     intent.update(paths=self.paths(prior['operation'], True), quarantine=True)
             else:
-                verify(fd, paths['parked'], prior['fresh'], self.native)
+                verify(fd, paths['parked'], prior['fresh'], self.native, renamed=True)
                 intent = dict(prior, phase='restoring', previous=digest(encoded(prior)))
             # An incomplete intent cannot precede a completed profile rename:
             # run() requires a complete durable intent before attempting it.
@@ -871,7 +899,7 @@ class Isolation:
         need(exists(fd, dest) is None, 'destination_collision')
         need(exists(fd, source) is not None, 'source_missing')
         need(exists(fd, source).st_dev == os.fstat(fd).st_dev, 'cross_volume')
-        verify(fd, source, evidence, self.native)
+        verify(fd, source, evidence, self.native, renamed=(phase == 'restore'))
         bound = self.clear_transactions(fd, source, relaxed, original)
         if original:
             self.bind_publication(bound, evidence)       # before any rename: same library as the evidence
@@ -886,7 +914,7 @@ class Isolation:
         self.native.sync(fd)
         self.fault('after_sync_' + phase)
         need(exists(fd, source) is None, 'source_reappeared')
-        verify(fd, dest, evidence, self.native)
+        verify(fd, dest, evidence, self.native, renamed=True)
         self.guard(fd)
 
     def run(self, action, op, *, confirm, portable):
@@ -939,7 +967,7 @@ class Isolation:
                     paths = rec['paths']          # a quarantined operation retains its evidence location
                     if action != 'recover':
                         verify(fd, paths['original'] if rec['phase'] != 'restored' else paths['active'],
-                               rec['original'], self.native)
+                               rec['original'], self.native, renamed=True)
                     if action in ('park', 'quarantine'):
                         quarantine = action == 'quarantine'
                         need(rec['phase'] == 'preserved' and (quarantine or 'quarantine' not in rec),
@@ -964,7 +992,7 @@ class Isolation:
                         phase = 'parked'
                     elif action == 'restore':
                         need(rec['phase'] == 'parked', 'phase_refused')
-                        verify(fd, paths['parked'], rec['fresh'], self.native)
+                        verify(fd, paths['parked'], rec['fresh'], self.native, renamed=True)
                         need(exists(fd, paths['active']) is None, 'destination_collision')
                         intent = dict(rec, phase='restoring', previous=digest(encoded(rec)))
                         self.save(journal, intent, index)
@@ -995,13 +1023,14 @@ class Isolation:
         paths = rec['paths']
         s, d = exists(fd, paths[src]), exists(fd, paths[dest])
         need((s is None) != (d is None), 'recovery_ambiguous')
-        verify(fd, paths[src] if s else paths[dest], rec[evidence], self.native)
+        verify(fd, paths[src] if s else paths[dest], rec[evidence], self.native,
+               renamed=(rec['phase'] == 'restoring' or not s))
         if rec['phase'] == 'prepared':
             need(exists(fd, paths['parked']) is None, 'recovery_ambiguous')
         elif rec['phase'] == 'parking':
-            verify(fd, paths['original'], rec['original'], self.native)
+            verify(fd, paths['original'], rec['original'], self.native, renamed=True)
         elif rec['phase'] == 'restoring':
-            verify(fd, paths['parked'], rec['fresh'], self.native)
+            verify(fd, paths['parked'], rec['fresh'], self.native, renamed=True)
         self.native.sync(fd)
         return before if s else after
 

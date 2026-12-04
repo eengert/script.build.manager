@@ -132,7 +132,7 @@ class DisposableAdmission:
                    and tuple(rec["original"][p.digest(b"")]["id"]) == self.original_id,
                    "admission_identity_mismatch")
             if full:
-                p.verify(fd, paths["original"], rec["original"], h.native)
+                p.verify(fd, paths["original"], rec["original"], h.native, renamed=True)
                 h.bind_publication(h.clear_transactions(fd, paths["original"], original=True), rec["original"])
                 if self.pending is None:
                     h.clear_transactions(fd, paths["active"])        # initial: disposable must be clean

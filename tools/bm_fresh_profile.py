@@ -236,7 +236,7 @@ def _preconditions(helper: Any, operation: str, fd: int, paths: dict) -> dict:
         os.close(journal)
     p.need(rec["phase"] == "preserved" and "quarantine" not in rec and rec["fresh"] is None,
            "bootstrap_phase_invalid")
-    p.verify(fd, paths["original"], rec["original"], helper.native)                  # original intact
+    p.verify(fd, paths["original"], rec["original"], helper.native, renamed=True)  # original intact
     helper.bind_publication(helper.clear_transactions(fd, paths["original"], original=True), rec["original"])
     return rec
 
