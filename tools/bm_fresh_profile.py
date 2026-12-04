@@ -47,6 +47,7 @@ import time
 import uuid
 from typing import Any, Callable
 from xml.sax.saxutils import escape
+import xml.etree.ElementTree as ET
 
 from tools import bm_profile_isolation as p
 from tools import bm_redlight_admission as bridge
@@ -64,6 +65,53 @@ def guisettings(device_uuid: str) -> bytes:
             '    <setting id="lookandfeel.skin">skin.estuary</setting>']
     rows += ['    <setting id="%s">false</setting>' % name for name in DISABLED]
     return ('<settings version="2">\n' + "\n".join(rows) + "\n</settings>\n").encode()
+
+
+def verify_services_off(operation: str, device_uuid: str, *, helper=None) -> dict:
+    """Read-only, fail-closed STOP gate to run IMMEDIATELY before the first launch.
+
+    Reads the actual authorized disposable profile's ``userdata/guisettings.xml`` through no-follow
+    descriptors and requires EXACTLY the accepted bootstrap baseline: the given device UUID, Estuary and
+    every DISABLED service (webserver, EventServer/TCP 9090, WS-Discovery, zeroconf, UPnP, AirPlay)
+    equal to ``false``. A missing, malformed, duplicated, unexpected or enabled setting refuses. It
+    never changes a setting and is not an admission.
+    """
+    helper = helper or bridge.production_isolation()
+    paths = helper.paths(operation)
+    p.need(isinstance(device_uuid, str) and device_uuid, "services_check_input")
+    with p.directory(helper.parent) as parent:
+        root = os.open(paths["active"], p.DIR, dir_fd=parent)
+        try:
+            user = os.open("userdata", p.DIR, dir_fd=root)
+            try:
+                fd = os.open("guisettings.xml", p.FILE, dir_fd=user)
+            except OSError:
+                raise p.Refusal("services_baseline_missing") from None
+            finally:
+                os.close(user)
+        finally:
+            os.close(root)
+        try:
+            data = os.read(fd, 1024 * 1024 + 1)
+        finally:
+            os.close(fd)
+    p.need(len(data) <= 1024 * 1024, "services_baseline_malformed")
+    try:
+        tree = ET.fromstring(data)
+    except ET.ParseError:
+        raise p.Refusal("services_baseline_malformed") from None
+    p.need(tree.tag == "settings" and all(c.tag == "setting" for c in tree), "services_baseline_malformed")
+    seen = {}
+    for child in tree:
+        key = child.get("id")
+        p.need(key and key not in seen and len(child) == 0, "services_baseline_malformed")
+        seen[key] = child.text or ""
+    expected = {"services.deviceuuid": device_uuid, "lookandfeel.skin": "skin.estuary"}
+    expected.update({name: "false" for name in DISABLED})
+    p.need(set(seen) == set(expected), "services_baseline_unexpected")
+    p.need(all(seen[name] == "false" for name in DISABLED), "services_enabled")
+    p.need(seen == expected, "services_baseline_mismatch")
+    return {"operation": operation, "services_off": True, "checked": sorted(DISABLED)}
 
 
 def evidence_name(operation: str) -> str:

@@ -3794,6 +3794,89 @@ class TestStage(StageTestCase):
                 bm.run_stage(services, dry_run=False, create_addons_dir=True, **self._kw())
             self.assertEqual(raised.exception.code, "addons_dir_exists")
 
+    def _swap_with_sentinel(self, target):
+        moved = self._swap_root(target)
+        (target.portable_data / bm.STAGE_AREA_NAME).mkdir()
+        (target.portable_data / bm.STAGE_AREA_NAME / "sentinel").write_bytes(b"unrelated")
+        (target.portable_data / "addons" / "unrelated-addon").mkdir()
+        return moved
+
+    def _sentinels_intact(self, target):
+        self.assertEqual((target.portable_data / bm.STAGE_AREA_NAME / "sentinel").read_bytes(), b"unrelated")
+        self.assertEqual(sorted(p.name for p in (target.portable_data / "addons").iterdir()),
+                         ["unrelated-addon"])
+
+    def _run_opt_in(self, services, **kw):
+        return bm.run_stage(services, dry_run=False, create_addons_dir=True, **self._kw())
+
+    def test_substitution_then_failure_cleanup_never_touches_the_replacement(self):
+        target, services = self._fresh("cleanup-swap", addons=False)
+        def swap_then_fail(*a, **k):
+            self._swap_with_sentinel(target)
+            raise OSError("write")
+        with mock.patch.object(bm, "write_tree", swap_then_fail), self.assertRaises(bm.HelperError):
+            self._run_opt_in(services)
+        self._sentinels_intact(target)
+
+    def test_substitution_before_journal_construction_is_refused_not_adopted(self):
+        target, services = self._fresh("journal-swap", addons=False)
+        real = bm.StageJournal
+        def swapping(*a, **k):
+            self._swap_with_sentinel(target)
+            return real(*a, **k)
+        with mock.patch.object(bm, "StageJournal", swapping), self.assertRaises(bm.HelperError) as raised:
+            self._run_opt_in(services)
+        self.assertEqual(raised.exception.code, "profile_identity_changed")
+        self._sentinels_intact(target)
+        for addon_id in self.ids:
+            self.assertFalse((target.portable_data / "addons" / addon_id).exists())
+
+    def test_substitution_before_first_publication_rename_leaves_replacement_unmodified(self):
+        target, services = self._fresh("rename-swap", addons=False)
+        real = bm._swap_in
+        def swapping(*a, **k):
+            self._swap_with_sentinel(target)
+            return real(*a, **k)
+        with mock.patch.object(bm, "_swap_in", swapping), self.assertRaises(bm.HelperError):
+            self._run_opt_in(services)
+        self._sentinels_intact(target)
+        for addon_id in self.ids:
+            self.assertFalse((target.portable_data / "addons" / addon_id).exists())
+
+    def test_substitution_after_publication_is_never_reported_as_success(self):
+        target, services = self._fresh("after-swap", addons=False)
+        real = bm._swap_in
+        def swapping(*a, **k):
+            result = real(*a, **k)
+            self._swap_with_sentinel(target)
+            return result
+        with mock.patch.object(bm, "_swap_in", swapping), self.assertRaises(bm.HelperError):
+            self._run_opt_in(services)
+        self._sentinels_intact(target)
+
+    def test_normal_failure_still_cleans_an_owned_stage_area(self):
+        target, services = self._fresh("owned-cleanup", addons=False)
+        with mock.patch.object(bm, "write_tree", side_effect=OSError("write")), \
+                self.assertRaises(bm.HelperError):
+            self._run_opt_in(services)
+        self.assertFalse(target.stage_area.exists())          # ownership verified: safely removed
+        self.assertTrue(target.addons_dir.is_dir())            # created empty dir retained, not deleted
+
+    def test_ambiguous_failure_retains_stage_lock_and_refuses_retry(self):
+        target, services = self._fresh("ambiguous", addons=False)
+        real = bm._require_owned
+        calls = {"n": 0}
+        def lost(*a, **k):
+            calls["n"] += 1
+            if calls["n"] >= 2:                              # ownership is lost after the area is created
+                raise bm.HelperError("profile_identity_changed")
+            return real(*a, **k)
+        with mock.patch.object(bm, "_require_owned", lost), self.assertRaises(bm.HelperError):
+            self._run_opt_in(services)
+        self.assertTrue(target.stage_area.is_dir())           # retained as uncertain state
+        with self.assertRaises(bm.HelperError):
+            self._run_opt_in(services)                         # no automatic retry
+
     def test_stable_root_stages_exact_files_and_preserves_siblings(self):
         target, services = self._fresh("stable", addons=False)
         (target.userdata_dir).mkdir(parents=True, exist_ok=True)

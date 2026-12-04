@@ -2404,8 +2404,22 @@ def _has_entries(path: Path) -> bool:
         return any(True for _ in iterator)
 
 
+def _require_owned(target: TestAppTarget, owner: Tuple[Tuple[int, Tuple[int, int]], Tuple[int, int]]) -> None:
+    """Both the held profile root and this invocation's stage area are still the ones created/bound here."""
+    (fd, root_id), area_id = owner
+    _require_attached(target, fd, root_id)
+    try:
+        info = lstat_real_dir(target.stage_area)
+    except (FsProblem, OSError):
+        raise HelperError("profile_identity_changed") from None
+    if (info.st_dev, info.st_ino) != area_id:
+        raise HelperError("profile_identity_changed")
+
+
 def _remove_stage_area(target: TestAppTarget, *, discard_old: bool,
-                       journal: Optional["StageJournal"] = None) -> bool:
+                       journal: Optional["StageJournal"] = None,
+                       owner: Optional[Tuple[Any, Tuple[int, int]]] = None,
+                       require_owner: bool = False) -> bool:
     """Remove the helper-owned staging area only while its full path is safe.
 
     Unless discard_old is set (only after every replaced tree has a verified
@@ -2415,7 +2429,11 @@ def _remove_stage_area(target: TestAppTarget, *, discard_old: bool,
     follow it to a relocated stage area.
     """
     area = target.stage_area
+    if require_owner and owner is None:
+        return False                  # no proven ownership: never clean by pathname
     try:
+        if owner is not None:
+            _require_owned(target, owner)
         if journal is not None:
             journal.check()
         target.require_chain(area)
@@ -2428,6 +2446,8 @@ def _remove_stage_area(target: TestAppTarget, *, discard_old: bool,
         # chain changed while the retained-old check was running.
         if journal is not None:
             journal.check()
+        if owner is not None:
+            _require_owned(target, owner)
         target.require_chain(area)
         lstat_real_dir(area)
         shutil.rmtree(area)
@@ -2439,7 +2459,8 @@ def _remove_stage_area(target: TestAppTarget, *, discard_old: bool,
 class StageJournal(list):
     """Rename intent plus directory identities fixed before the first mutation."""
 
-    def __init__(self, target: TestAppTarget, area: Path) -> None:
+    def __init__(self, target: TestAppTarget, area: Path,
+                 expect: Optional[Mapping[Path, Tuple[int, int]]] = None) -> None:
         super().__init__()
         paths = set()
         for leaf in (target.addons_dir, area / "new", area / "old", area / "failed"):
@@ -2448,6 +2469,9 @@ class StageJournal(list):
         self.identities = []
         for path in sorted(paths, key=lambda path: (len(path.parts), str(path))):
             info = lstat_real_dir(path)
+            # Authority comes from what this invocation bound, never from what is observed now.
+            if expect and path in expect and expect[path] != (info.st_dev, info.st_ino):
+                raise HelperError("profile_identity_changed")
             self.identities.append((path, (info.st_dev, info.st_ino)))
 
     def check(self) -> None:
@@ -2790,9 +2814,12 @@ def _apply_stage(
         if bound is not None:
             _require_attached(target, *bound)
     target.require_chain(target.addons_dir)
+    owner = None
     try:
         if bound is not None:
             os.mkdir(area.name, 0o700, dir_fd=bound[0])    # exclusive: doubles as the stage lock
+            made = os.stat(area.name, dir_fd=bound[0], follow_symlinks=False)
+            owner = (bound, (made.st_dev, made.st_ino))   # identity of the area THIS invocation created
         else:
             os.mkdir(os.fspath(area), 0o700)
     except FileExistsError:
@@ -2800,7 +2827,7 @@ def _apply_stage(
     except OSError:
         raise HelperError("stage_area_invalid") from None
     if bound is not None:
-        _require_attached(target, *bound)    # failure here retains the stage lock as uncertain state
+        _require_owned(target, owner)    # failure here retains the stage lock as uncertain state
     done = None
     committed = False
     try:
@@ -2823,11 +2850,16 @@ def _apply_stage(
         _sync_tree_directories(area)
         fsync_directory_strict(target.portable_data)
         identify(services, require="not_running")  # nothing may have launched meanwhile
-        if bound is not None:
-            _require_attached(target, *bound)
-        done = StageJournal(target, area)
+        if owner is not None:
+            _require_owned(target, owner)
+        done = StageJournal(target, area, None if owner is None else
+                            {target.portable_data: bound[1], area: owner[1]})
+        if owner is not None:
+            _require_owned(target, owner)          # before the first publication rename
         _swap_in(target, area, addon_ids, done)
         done.check()
+        if owner is not None:
+            _require_owned(target, owner)
         verification = verify_installed(services, manifest, git_repo=None)
         if not verification["installed_equals_manifest"]:
             raise HelperError("stage_post_verify_failed")
@@ -2840,26 +2872,36 @@ def _apply_stage(
         fsync_directory_strict(target.addons_dir)
         fsync_directory_strict(area / "old")
         done.check()
+        if owner is not None:
+            _require_owned(target, owner)          # never report success for a substituted tree
         committed = True
     except BaseException as exc:
-        if done and not committed:
+        owned = True
+        if owner is not None:
+            try:
+                _require_owned(target, owner)
+            except HelperError:
+                owned = False                       # identity lost: retain everything, touch nothing
+        if done and not committed and owned:
             try:
                 _rollback(target, area, done)
             except BaseException:
                 # Never clean a substituted chain or a partially recovered area.
                 raise
-        retain = bool(done) and isinstance(exc, HelperError) and exc.code in {
+        retain = (not owned) or (bool(done) and isinstance(exc, HelperError) and exc.code in {
             "stage_backup_failed", "rollback_ancestor_unsafe", "rollback_failed"
-        }
+        })
         if not retain:
-            _remove_stage_area(target, discard_old=False, journal=done)
+            _remove_stage_area(target, discard_old=False, journal=done, owner=owner,
+                               require_owner=bound is not None)
         if isinstance(exc, OSError) and done is not None:
             raise HelperError("stage_swap_failed") from None
         raise
     return {
         "post_stage_verify": verification,
         "replaced": replaced,
-        "stage_area_removed": _remove_stage_area(target, discard_old=True, journal=done),
+        "stage_area_removed": _remove_stage_area(target, discard_old=True, journal=done, owner=owner,
+                                                 require_owner=bound is not None),
         "durable_commit": committed,
     }
 

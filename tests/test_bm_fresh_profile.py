@@ -94,6 +94,45 @@ class FreshProfileTests(unittest.TestCase):
             with p.directory(self.parent) as fd:
                 p.verify(fd, self.paths['original'], self.before, self.helper.native, renamed=True)
 
+    # ---- services-off prelaunch gate ------------------------------------------------------------
+    def _gate(self):
+        return fresh.verify_services_off(OP, NEW_UUID, helper=self.helper)
+
+    def _settings(self):
+        return self.target.portable_data / 'userdata/guisettings.xml'
+
+    def test_services_off_gate_accepts_the_bootstrap_baseline_and_changes_nothing(self):
+        self.preserved()
+        self.boot()
+        before = self._settings().read_bytes()
+        self.assertTrue(self._gate()['services_off'])
+        self.assertEqual(self._settings().read_bytes(), before)
+
+    def test_services_off_gate_refuses_every_enabled_missing_duplicate_or_unexpected_setting(self):
+        self.preserved()
+        self.boot()
+        good = self._settings().read_text()
+        cases = {}
+        for name in fresh.DISABLED:
+            cases['enabled ' + name] = good.replace('id="%s">false' % name, 'id="%s">true' % name)
+            cases['missing ' + name] = '\n'.join(l for l in good.split('\n') if name not in l)
+        cases['duplicate'] = good.replace('</settings>', '    <setting id="services.webserver">false</setting>\n</settings>')
+        cases['unexpected'] = good.replace('</settings>', '    <setting id="services.something">false</setting>\n</settings>')
+        cases['malformed'] = good[:-20]
+        cases['wrong uuid'] = good.replace(NEW_UUID, ORIGINAL_UUID)
+        cases['wrong skin'] = good.replace('skin.estuary', 'skin.arctic.fuse.3')
+        cases['nested'] = good.replace('false</setting>', 'false<x/></setting>', 1)
+        cases['wrong root'] = good.replace('settings', 'other')
+        for label, text in cases.items():
+            self.assertNotEqual(text, good, label)
+            self._settings().write_text(text)
+            with self.subTest(label), self.assertRaises(p.Refusal):
+                self._gate()
+            self.assertEqual(self._settings().read_text(), text)      # never repaired
+        self._settings().unlink()
+        with self.assertRaises(p.Refusal):
+            self._gate()
+
     def test_no_af3_content_inherited_and_no_self_authorizing_marker(self):
         self.preserved()
         self.boot()

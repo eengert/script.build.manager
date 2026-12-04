@@ -19,8 +19,9 @@ policy. `bm_test_app.py run`/`quit` need HTTP/TCP and are **not used**.
 - Operation `f500585042ec162bab1d36edc202af68`; fresh device UUID `376f4e19-595c-45e8-918b-d43c5c98ee04`.
 - Fresh root `[16777220, 488985699]`; preserved AF3 original `[16777220, 442000438]`
   at `portable_data.bm-original-<op>`; journal `000.json`+`001.json`, phase `preserved`.
-- Candidate: the full commit id recorded in the reviewed stage dry run (tree `489e5a36...` product
-  files unchanged since `699861c`); machine-local stage config at
+- Candidate: the **full 40-hex commit SHA** of the Codex-reviewed HEAD, passed verbatim (never a branch
+  or abbreviation); the stage dry run must echo the same `candidate.commit`. Product files are unchanged
+  since `699861c`. Machine-local stage config at
   `/Users/eengert/Documents/Kodi/qualification-inputs/d034-smoke-stage-config.json` (0600, outside Git and Test.app).
 
 ## Procedure (operator: Eric, at the Mac)
@@ -29,19 +30,33 @@ policy. `bm_test_app.py run`/`quit` need HTTP/TCP and are **not used**.
 UUID passes `verify_full`; the original verifies (accepted provenance policy). Any failure: STOP.
 
 **B. One stage and verification.**
-1. `python3 tools/bm_test_app.py stage --candidate <full sha> --config <config> --evidence-dir <new empty dir outside Test.app> --create-addons-dir`
+1. `python3 tools/bm_test_app.py stage --candidate <full 40-hex sha> --config <config> --evidence-dir <NEW empty directory outside Test.app, approved by Eric> --create-addons-dir`
    (a prior `--dry-run` must report `would_create_addons_dir: true`). It refuses if `addons` already exists,
-   if the root is substituted, or if anything is running. A failure after the directory was created is
-   retained as uncertain state: do **not** retry or delete; stop and report.
+   if the root is substituted, or if anything is running. Cleanup runs only while both the bound profile
+   root and this invocation's stage area are verified; if ownership is lost, everything is retained and
+   nothing is cleaned or retried. A failure after the directory was created is retained as uncertain
+   state: do **not** retry or delete; stop and report.
 2. `python3 tools/bm_test_app.py verify --manifest <stage_manifest.json>` must report
    `installed_equals_candidate: true`.
 3. Re-run `admit(...)`: the profile must still be admitted (the stage adds only `addons/`).
 
+**C0. Services-off STOP gate (read-only, immediately before launch; nothing between it and C).**
+`python3 -c "from tools import bm_fresh_profile as F; print(F.verify_services_off('<op>','<uuid>'))"`
+It reads the actual disposable profile's `userdata/guisettings.xml` and requires exactly the bootstrap
+baseline: the device UUID, Estuary, and `services.webserver`, `services.esenabled` (TCP 9090),
+`services.esallinterfaces`, `services.wsdiscovery`, `services.zeroconf`, `services.upnp`,
+`services.upnpserver`, `services.upnpannounce`, `services.airplay` all `false`. Missing, duplicated,
+unexpected, malformed or enabled settings refuse. Anything but `services_off: True` is a STOP; never edit a
+setting to make it pass. Initial admission alone does not check this.
+
 **C. Sandboxed launch.** From a Terminal tab kept open for the whole session:
 `python3 -c "from tools import bm_sandbox_launch as L; r=L.launch(L.ProductionOperations('<op>','<uuid>')); print(r.status, r.code, r.pid)"`.
 Launch is proven only by `OK OK <pid>`: admission passed, policy hash matched, the root PID, executable
-and argv matched, and the process census was stable and `sandbox_check`ed for at least 2 s. This
-shows kernel sandbox status, **not** that all network containment holds. The launcher never kills or
+and argv matched, and the process census was stable and `sandbox_check`ed for at least 2 s. Retain the
+non-secret result next to the evidence: status, code, pid and the `LaunchRecord` fields (profile identity,
+executable and policy SHA-256, start time, observed process census, `sandbox_status_observed`). It is
+evidence only: a saved copy is **not** relaunch authority (relaunch needs the genuine in-process record), and
+it shows kernel sandbox status, **not** that network containment is enforced. The launcher never kills or
 quits anything. Identify the window by the PID's Kodi window (one portable Test.app); a second Kodi or the
 normal Kodi.app is a STOP. If the code is anything but `OK` (including Kodi failing to start under
 `sandbox-exec`, which is unverified): do not retry with another method, no unsandboxed fallback; STOP.
