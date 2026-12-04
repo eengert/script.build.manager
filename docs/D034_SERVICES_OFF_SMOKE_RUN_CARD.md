@@ -34,7 +34,9 @@ UUID passes `verify_full`; the original verifies (accepted provenance policy). A
    (a prior `--dry-run` must report `would_create_addons_dir: true`). It refuses if `addons` already exists,
    if the root is substituted, or if anything is running. Cleanup runs only while both the bound profile
    root and this invocation's stage area are verified; if ownership is lost, everything is retained and
-   nothing is cleaned or retried. A failure after the directory was created is retained as uncertain
+   nothing is cleaned or retried. The create-only `addons` directory is bound the same way. A `stage_outcome_uncertain`
+   result (ownership lost after publication) is **not** success: publication may be durable in the
+   originally held tree, the active path is unverified; retain everything and report. A failure after the directory was created is retained as uncertain
    state: do **not** retry or delete; stop and report.
 2. `python3 tools/bm_test_app.py verify --manifest <stage_manifest.json>` must report
    `installed_equals_candidate: true`.
@@ -45,8 +47,8 @@ UUID passes `verify_full`; the original verifies (accepted provenance policy). A
 It reads the actual disposable profile's `userdata/guisettings.xml` and requires exactly the bootstrap
 baseline: the device UUID, Estuary, and `services.webserver`, `services.esenabled` (TCP 9090),
 `services.esallinterfaces`, `services.wsdiscovery`, `services.zeroconf`, `services.upnp`,
-`services.upnpserver`, `services.upnpannounce`, `services.airplay` all `false`. Missing, duplicated,
-unexpected, malformed or enabled settings refuse. Anything but `services_off: True` is a STOP; never edit a
+`services.upnpserver`, `services.upnpannounce`, `services.airplay` all `false`, and the file bytes must equal the exact
+generated bootstrap baseline (any other root version, attribute, text or setting refuses). Anything but `services_off: True` is a STOP; never edit a
 setting to make it pass. Initial admission alone does not check this.
 
 **C. Sandboxed launch.** From a Terminal tab kept open for the whole session:

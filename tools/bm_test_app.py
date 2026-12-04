@@ -199,7 +199,7 @@ ERROR_CODES = frozenset({
     # target / identity
     "target_path_not_authorized", "target_path_forbidden", "bundle_missing",
     "bundle_path_symlink", "info_plist_invalid", "bundle_executable_invalid",
-    "layout_missing", "addons_dir_exists", "profile_identity_changed", "process_listing_failed", "foreign_kodi_process_present",
+    "layout_missing", "addons_dir_exists", "profile_identity_changed", "stage_outcome_uncertain", "process_listing_failed", "foreign_kodi_process_present",
     "multiple_test_app_processes", "test_app_process_mismatch",
     "test_app_process_ambiguous", "test_app_not_portable", "test_app_running",
     "test_app_not_running",
@@ -2404,16 +2404,26 @@ def _has_entries(path: Path) -> bool:
         return any(True for _ in iterator)
 
 
-def _require_owned(target: TestAppTarget, owner: Tuple[Tuple[int, Tuple[int, int]], Tuple[int, int]]) -> None:
-    """Both the held profile root and this invocation's stage area are still the ones created/bound here."""
-    (fd, root_id), area_id = owner
+def _require_owned(target: TestAppTarget, owner: Tuple[Any, ...], *, area: bool = True) -> None:
+    """The held profile root, this invocation's stage area and (when this invocation created it) the
+    add-ons directory are all still the objects bound here."""
+    (fd, root_id), area_id = owner[0], owner[1]
+    addons_id = owner[2] if len(owner) > 2 else None
     _require_attached(target, fd, root_id)
-    try:
-        info = lstat_real_dir(target.stage_area)
-    except (FsProblem, OSError):
-        raise HelperError("profile_identity_changed") from None
-    if (info.st_dev, info.st_ino) != area_id:
-        raise HelperError("profile_identity_changed")
+    if area:
+        try:
+            info = lstat_real_dir(target.stage_area)
+        except (FsProblem, OSError):
+            raise HelperError("profile_identity_changed") from None
+        if (info.st_dev, info.st_ino) != area_id:
+            raise HelperError("profile_identity_changed")
+    if addons_id is not None:
+        try:
+            addons = lstat_real_dir(target.addons_dir)
+        except (FsProblem, OSError):
+            raise HelperError("profile_identity_changed") from None
+        if (addons.st_dev, addons.st_ino) != addons_id:
+            raise HelperError("profile_identity_changed")
 
 
 def _remove_stage_area(target: TestAppTarget, *, discard_old: bool,
@@ -2805,9 +2815,13 @@ def _apply_stage(
     target.require_chain(target.portable_data)
     if bound is not None:
         _require_attached(target, *bound)
+    addons_id = None
     if create_addons:
         try:   # exclusive, relative to the verified held root: refuses anything existing
             os.mkdir(target.addons_dir.name, 0o755, dir_fd=bound[0] if bound else None)
+            if bound is not None:
+                made_addons = os.stat(target.addons_dir.name, dir_fd=bound[0], follow_symlinks=False)
+                addons_id = (made_addons.st_dev, made_addons.st_ino)   # the directory THIS invocation created
         except OSError:
             raise HelperError("addons_dir_exists") from None
         fsync_directory_strict(target.portable_data)
@@ -2819,7 +2833,7 @@ def _apply_stage(
         if bound is not None:
             os.mkdir(area.name, 0o700, dir_fd=bound[0])    # exclusive: doubles as the stage lock
             made = os.stat(area.name, dir_fd=bound[0], follow_symlinks=False)
-            owner = (bound, (made.st_dev, made.st_ino))   # identity of the area THIS invocation created
+            owner = (bound, (made.st_dev, made.st_ino), addons_id)   # areas/dirs THIS invocation created
         else:
             os.mkdir(os.fspath(area), 0o700)
     except FileExistsError:
@@ -2845,6 +2859,8 @@ def _apply_stage(
             tree = manifest[key]
             if not verify_tree_dir(area / "new" / tree["addon_id"], tree, object_format)["ok"]:
                 raise HelperError("stage_new_tree_mismatch", addon_id=tree["addon_id"])
+        if owner is not None:
+            _require_owned(target, owner)          # before any backup touches the add-ons directory
         # A verified evidence copy of everything replaced exists before any rename.
         replaced = _backup_live_trees(target, run_dir, addon_ids)
         _sync_tree_directories(area)
@@ -2853,7 +2869,8 @@ def _apply_stage(
         if owner is not None:
             _require_owned(target, owner)
         done = StageJournal(target, area, None if owner is None else
-                            {target.portable_data: bound[1], area: owner[1]})
+                            {target.portable_data: bound[1], area: owner[1],
+                             **({target.addons_dir: owner[2]} if owner[2] is not None else {})})
         if owner is not None:
             _require_owned(target, owner)          # before the first publication rename
         _swap_in(target, area, addon_ids, done)
@@ -2897,11 +2914,21 @@ def _apply_stage(
         if isinstance(exc, OSError) and done is not None:
             raise HelperError("stage_swap_failed") from None
         raise
+    removed = _remove_stage_area(target, discard_old=True, journal=done, owner=owner,
+                                 require_owner=bound is not None)
+    if owner is not None:
+        # Final success-return boundary: a lost root, area or add-ons identity (including during the
+        # post-commit cleanup itself) is never a success. Publication may already be durable in the
+        # originally held tree; nothing is rolled back or cleaned against whatever is attached now.
+        try:
+            _require_owned(target, owner, area=False)   # the area is legitimately gone after cleanup
+        except HelperError:
+            raise HelperError("stage_outcome_uncertain", durable_commit=True,
+                              publication_in_active_path="unverified") from None
     return {
         "post_stage_verify": verification,
         "replaced": replaced,
-        "stage_area_removed": _remove_stage_area(target, discard_old=True, journal=done, owner=owner,
-                                                 require_owner=bound is not None),
+        "stage_area_removed": removed,
         "durable_commit": committed,
     }
 

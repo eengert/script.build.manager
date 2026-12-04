@@ -3854,6 +3854,94 @@ class TestStage(StageTestCase):
             self._run_opt_in(services)
         self._sentinels_intact(target)
 
+    def _swap_addons(self, target):
+        moved = target.portable_data / "addons.moved-aside"
+        os.rename(target.addons_dir, moved)
+        foreign = target.addons_dir / bm.BUILD_MANAGER_ID
+        foreign.mkdir(parents=True)
+        (foreign / "foreign").write_bytes(b"foreign-tree")
+        return moved
+
+    def _foreign_intact(self, target):
+        self.assertEqual((target.addons_dir / bm.BUILD_MANAGER_ID / "foreign").read_bytes(), b"foreign-tree")
+        self.assertEqual(sorted(p.name for p in (target.addons_dir / bm.BUILD_MANAGER_ID).iterdir()), ["foreign"])
+        self.assertFalse((target.addons_dir / bm.DRIVER_ID).exists())
+
+    def _addons_swap_case(self, name, patch_name, after=False):
+        target, services = self._fresh(name, addons=False)
+        real = getattr(bm, patch_name)
+        def wrapper(*a, **k):
+            if after:
+                result = real(*a, **k)
+                self._swap_addons(target)
+                return result
+            self._swap_addons(target)
+            return real(*a, **k)
+        with mock.patch.object(bm, patch_name, wrapper), self.assertRaises(bm.HelperError) as raised:
+            self._run_opt_in(services)
+        self._foreign_intact(target)
+        (run_dir,) = self.run_dirs()
+        self.assertFalse(json.loads((run_dir / "stage_result.json").read_text())["ok"])
+        return raised.exception
+
+    def test_substituted_addons_before_backup_refuses_without_touching_the_foreign_tree(self):
+        self._addons_swap_case("addons-backup", "_backup_live_trees")
+
+    def test_substituted_addons_before_journal_construction_refuses(self):
+        exc = self._addons_swap_case("addons-journal", "StageJournal")
+        self.assertEqual(exc.code, "profile_identity_changed")
+
+    def test_substituted_addons_before_publication_refuses(self):
+        self._addons_swap_case("addons-publish", "_swap_in")
+
+    def test_substituted_addons_after_publication_is_never_success(self):
+        target, services = self._fresh("addons-after", addons=False)
+        real = bm._swap_in
+        def swapping(*a, **k):
+            result = real(*a, **k)
+            self._swap_addons(target)
+            return result
+        with mock.patch.object(bm, "_swap_in", swapping), self.assertRaises(bm.HelperError):
+            self._run_opt_in(services)
+        self.assertEqual((target.addons_dir / bm.BUILD_MANAGER_ID / "foreign").read_bytes(), b"foreign-tree")
+
+    def test_root_substitution_during_post_commit_cleanup_is_uncertain_not_success(self):
+        target, services = self._fresh("post-commit-swap", addons=False)
+        real = bm._remove_stage_area
+        holder = {}
+        def swapping(*a, **k):
+            holder["moved"] = self._swap_with_sentinel(target)
+            return real(*a, **k)
+        with mock.patch.object(bm, "_remove_stage_area", swapping), self.assertRaises(bm.HelperError) as raised:
+            self._run_opt_in(services)
+        self.assertEqual(raised.exception.code, "stage_outcome_uncertain")
+        self.assertTrue(raised.exception.detail["durable_commit"])
+        self._sentinels_intact(target)
+        self.assertTrue((holder["moved"] / "addons" / bm.BUILD_MANAGER_ID).exists())   # held tree retained
+        (run_dir,) = self.run_dirs()
+        record = json.loads((run_dir / "stage_result.json").read_text())
+        self.assertFalse(record["ok"])
+        self.assertEqual(record["error"]["code"], "stage_outcome_uncertain")
+
+    def test_benign_cleanup_failure_is_not_classified_as_ownership_loss(self):
+        target, services = self._fresh("benign-cleanup", addons=False)
+        real = shutil.rmtree
+        def failing(path, *a, **k):
+            if str(path).endswith(bm.STAGE_AREA_NAME):
+                raise OSError("cleanup")
+            return real(path, *a, **k)
+        with mock.patch.object(bm.shutil, "rmtree", failing):
+            payload = self._run_opt_in(services)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["stage_area_removed"])
+        self.assertTrue(payload["durable_commit"])
+
+    def test_owned_cleanup_succeeds_normally(self):
+        target, services = self._fresh("owned-ok", addons=False)
+        payload = self._run_opt_in(services)
+        self.assertTrue(payload["stage_area_removed"])
+        self.assertFalse(target.stage_area.exists())
+
     def test_normal_failure_still_cleans_an_owned_stage_area(self):
         target, services = self._fresh("owned-cleanup", addons=False)
         with mock.patch.object(bm, "write_tree", side_effect=OSError("write")), \

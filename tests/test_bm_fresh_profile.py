@@ -133,6 +133,25 @@ class FreshProfileTests(unittest.TestCase):
         with self.assertRaises(p.Refusal):
             self._gate()
 
+    def test_services_off_gate_requires_the_exact_generated_bytes(self):
+        self.preserved()
+        self.boot()
+        good = self._settings().read_text()
+        self.assertEqual(good.encode(), fresh.guisettings(NEW_UUID))
+        cases = {
+            'root version': good.replace('<settings version="2">', '<settings version="3">'),
+            'root attribute': good.replace('<settings version="2">', '<settings version="2" extra="1">'),
+            'setting attribute': good.replace('id="services.webserver"', 'id="services.webserver" default="true"'),
+            'stray text': good.replace('<settings version="2">', '<settings version="2">stray'),
+            'stray tail': good.replace('</setting>\n    <setting id="lookandfeel', '</setting>tail\n    <setting id="lookandfeel', 1),
+            'trailing bytes': good + 'x',
+        }
+        for label, text in cases.items():
+            self.assertNotEqual(text, good, label)
+            self._settings().write_text(text)
+            with self.subTest(label), self.assertRaises(p.Refusal):
+                self._gate()
+
     def test_no_af3_content_inherited_and_no_self_authorizing_marker(self):
         self.preserved()
         self.boot()
