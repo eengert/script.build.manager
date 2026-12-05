@@ -86,3 +86,29 @@ restoration (D-034) is a separate, later task.
 ## Failure handling summary
 Admission, stage, verify or launch refusal: stop, retain everything, report the fixed code. No retry
 with a different mechanism, no manual repair, no network service enabled "to make it work".
+
+## Resumption after a completed stage (post-stage admission)
+Status: **2026-12-05 resumption** of the already-completed stage; the stage and dry run are NOT repeated.
+Installed payload: commit `8f4d84ae1b0a434e3c81044fe8fb24362bf8802a` (evidence
+`/Users/eengert/Documents/Kodi/qualification-inputs/d034-smoke-evidence-20261205/`, manifest
+`stage-20261205T131942Z-8f4d84ae1b0a/stage_manifest.json`, SHA-256 `1d05b8f0...c79ab9`).
+
+Why ordinary initial admission refused after staging: the preserved AF3 original already holds Build
+Manager, so 90 staged files coincide with it byte for byte (`af3_content_carried_over`). Admission now
+allows exactly those coincidences, and only when it itself proves them: `bm_redlight_admission` pins the
+installed commit and the stage-manifest SHA-256 in source (no caller argument), re-reads the manifest,
+and requires both add-on trees (`script.build.manager`, `script.build.manager.bm023a_driver`) to equal the
+manifest **and** that commit's Git objects (`verify_installed` with Git binding). An overlap is excused
+only for a file of those trees whose bytes equal the manifest's; every other shared file, clone, tampered,
+missing, extra or symlinked file, or manifest/commit mismatch refuses. The pre-stage seven-node admission is
+unchanged. `ProductionOperations(...).admission()` (and so `launch`) reaches this through
+`launch_admission -> admit -> verify_full`; the relaunch (pending-restart) path is unchanged.
+
+Resumption procedure (replaces steps A-B above; C0 onward unchanged):
+1. Stopped state: no Test.app process or open files; `identify` reports `not_running`; original
+   preservation and journal (`preserved`, `000.json`+`001.json`) re-verified; fresh root and UUID unchanged.
+2. Do **not** require `addons` absent or the profile to contain only seven nodes.
+3. `python3 tools/bm_test_app.py verify --manifest <the manifest above> --repo <reviewed worktree>` must
+   report `installed_equals_candidate: true` for the original manifest and commit.
+4. `bm_redlight_admission.admit(...).verify_full()` (post-stage admission) must pass.
+5. C0 services-off gate, then C launch, D GUI session, E native Exit, F evidence, as above.

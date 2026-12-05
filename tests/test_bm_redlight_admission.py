@@ -471,5 +471,138 @@ class BridgeTests(unittest.TestCase):
         popen.assert_not_called()
 
 
+class PostStageAdmissionTests(unittest.TestCase):
+    """Admission of a fresh profile that holds the pinned, Git-verified Build Manager installation,
+    whose files legitimately coincide with the preserved original (which already held Build Manager)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests import test_bm_test_app as tba
+        cls.tba = tba
+        tba.setUpModule()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tba.tearDownModule()
+
+    fabricate = iso.IsolationTests.fabricate
+    run_phase = iso.IsolationTests.run_phase
+
+    def stage(self, services, evidence, **kw):
+        return bm.run_stage(services, candidate_id=self.tba.FIXTURE.good, config={'adapter': dict(self.tba.ADAPTER_VALUES), 'rpc': {}},
+                            repo=self.tba.FIXTURE.repo, evidence_dir=evidence, dry_run=False, **kw)
+
+    def setUp(self):
+        iso.IsolationTests.setUp(self)
+        self.scratch = Path(self.tmp.name) / 'scratch'
+        self.scratch.mkdir()
+        self.services = self.tba.make_services(self.target, process_lister=self.process, tmp_root=self.scratch)
+        self.helper = p.Isolation(self.services, scratch=True)
+        (self.target.portable_data / 'userdata/guisettings.xml').write_text(GUI % UUID_ORIGINAL)
+        ev1 = Path(self.tmp.name) / 'ev1'
+        ev1.mkdir()
+        self.stage(self.services, ev1)                          # the original already holds Build Manager
+        with p.directory(self.parent) as fd:
+            self.before = p.snapshot(fd, self.paths['active'], self.helper.native)
+        self.run_phase('preserve')
+        root = self.target.portable_data
+        root.mkdir()
+        (root / 'userdata/addon_data/script.build.manager/build-library').mkdir(parents=True)
+        (root / 'userdata/addon_data/script.build.manager/build-library/registry.json').write_text('{"e":[]}')
+        (root / 'userdata/guisettings.xml').write_text(GUI % UUID_FRESH)
+        ev2 = Path(self.tmp.name) / 'ev2'
+        ev2.mkdir()
+        result = self.stage(self.services, ev2, create_addons_dir=True)
+        self.manifest = Path(result['evidence']['manifest_path'])
+        pin = dict(commit=self.tba.FIXTURE.good,
+                   manifest_sha256=bm.sha256_hex(self.manifest.read_bytes()), manifest_path=str(self.manifest))
+        for patcher in (mock.patch.object(bridge, 'POST_STAGE_PIN', pin),
+                        mock.patch.object(bridge, 'POST_STAGE_REPO', self.tba.FIXTURE.repo)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def admit(self):
+        return bridge.admit(self.helper, OP, expected_device_uuid=UUID_FRESH)
+
+    def refused(self, code=None):
+        with self.assertRaises(p.Refusal) as ctx:
+            self.admit()
+        if code:
+            self.assertRegex(str(ctx.exception), code)
+
+    def tree_state(self):
+        with p.directory(self.parent) as fd:
+            return {n: p.snapshot(fd, n, self.helper.native)
+                    for n in (self.paths['active'], self.paths['original']) if p.exists(fd, n)}
+
+    def addons(self):
+        return self.target.portable_data / 'addons'
+
+    def test_installed_profile_is_admitted_and_the_verifier_writes_nothing(self):
+        before = self.tree_state()
+        adm = self.admit()
+        self.assertIsInstance(adm.launcher_admission(), launcher.Admission)
+        self.assertEqual(self.tree_state(), before)
+
+    def test_production_launcher_route_obtains_the_post_stage_admission(self):
+        with mock.patch.object(bridge, 'production_isolation', return_value=self.helper):
+            ops = launcher.ProductionOperations(OP, UUID_FRESH)
+            adm = ops.admission()
+            self.assertIsInstance(adm, launcher.Admission)
+            exe = launcher.FileId(bridge.PINNED_EXECUTABLE_SHA256, 1, 1, 1, 1)
+            spawned = []
+            with mock.patch.object(ops, 'file_id', return_value=exe), \
+                    mock.patch.object(ops, 'preflight_stopped'), \
+                    mock.patch.object(ops, 'spawn', side_effect=lambda argv: spawned.append(argv) or (_ for _ in ()).throw(OSError())):
+                result = launcher.launch(ops)
+        self.assertEqual(result.code, 'SPAWN_FAILED')            # past admission; nothing was launched
+        self.assertEqual(len(spawned), 1)
+
+    def test_clone_of_af3_with_a_changed_uuid_is_still_refused(self):
+        shutil.rmtree(self.target.portable_data)
+        shutil.copytree(self.parent / self.paths['original'], self.target.portable_data, symlinks=True)
+        (self.target.portable_data / 'userdata/guisettings.xml').write_text(GUI % UUID_FRESH)
+        self.refused('carried_over')
+
+    def test_overlapping_af3_file_outside_the_verified_trees_is_refused(self):
+        src = self.parent / self.paths['original'] / 'userdata/addon_data/script.build.manager/build-library/selection.json'
+        shutil.copy(src, self.target.portable_data / 'userdata/addon_data/script.build.manager/build-library/selection.json')
+        self.refused('carried_over')
+
+    def test_tampered_missing_extra_or_symlinked_installed_files_are_refused(self):
+        bmdir = self.addons() / bm.BUILD_MANAGER_ID
+        victim = sorted(f for f in bmdir.rglob('*') if f.is_file())[0]
+        original = victim.read_bytes()
+        cases = {}
+        def tamper(): victim.write_bytes(original + b'x')
+        def missing(): victim.unlink()
+        def extra(): (bmdir / 'extra.txt').write_bytes(b'e')
+        def link(): os.symlink('/etc/hosts', bmdir / 'link')
+        def extra_driver(): (self.addons() / bm.DRIVER_ID / 'extra.py').write_bytes(b'e')
+        for label, mutate in (('tamper', tamper), ('missing', missing), ('extra', extra),
+                              ('symlink', link), ('extra driver', extra_driver)):
+            mutate()
+            with self.subTest(label):
+                self.refused('post_stage|carried|unsupported_node')
+            for extra_path in (bmdir / 'extra.txt', bmdir / 'link', self.addons() / bm.DRIVER_ID / 'extra.py'):
+                if os.path.lexists(extra_path):
+                    os.unlink(extra_path)
+            victim.write_bytes(original)
+        self.admit()                                               # restored: admitted again
+
+    def test_wrong_candidate_manifest_or_untrusted_evidence_is_refused(self):
+        pin = dict(bridge.POST_STAGE_PIN)
+        for label, change in (('commit', {'commit': '0' * 40}), ('manifest hash', {'manifest_sha256': '0' * 64}),
+                              ('missing manifest', {'manifest_path': str(self.manifest) + '.absent'})):
+            with self.subTest(label), mock.patch.object(bridge, 'POST_STAGE_PIN', dict(pin, **change)):
+                self.refused('post_stage')
+        forged = self.manifest.with_name('forged.json')            # altered manifest, even self-consistent
+        forged.write_bytes(self.manifest.read_bytes() + b'\n')
+        with mock.patch.object(bridge, 'POST_STAGE_PIN', dict(pin, manifest_path=str(forged))):
+            self.refused('post_stage')
+        (self.target.portable_data / '.bm-disposable-profile.json').write_text('{"forged":true}')
+        self.admit()                                               # a self-written marker is neither authority nor harm
+
+
 if __name__ == '__main__':
     unittest.main()

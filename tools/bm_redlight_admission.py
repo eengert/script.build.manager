@@ -89,11 +89,58 @@ def _tree_uuid(parent_fd: int, name: str) -> str:
         os.close(root)
 
 
-def _disjoint(active: dict, original: dict) -> None:
+# The one reviewed installation whose files may legitimately coincide with the preserved original (which
+# already holds Build Manager). Pinned here, never supplied by a caller: the Git commit that was staged and
+# the SHA-256 of its stage manifest. Both add-on trees must still match that manifest AND the Git objects of
+# that commit at admission time; nothing written by the stage tool is trusted on its own.
+POST_STAGE_PIN = {
+    "commit": "8f4d84ae1b0a434e3c81044fe8fb24362bf8802a",
+    "manifest_sha256": "1d05b8f086bc5bc2de030e0e46db4904583ae330c0d08cefaca23053d4c79ab9",
+    "manifest_path": ("/Users/eengert/Documents/Kodi/qualification-inputs/d034-smoke-evidence-20261205/"
+                      "stage-20261205T131942Z-8f4d84ae1b0a/stage_manifest.json"),
+}
+POST_STAGE_REPO = Path(__file__).resolve().parents[1]
+
+
+def _post_stage_files(helper: Any) -> dict:
+    """{opaque path key: expected file sha256} for the two installed add-on trees, or {} when this profile
+    holds no installation of the pinned stage.
+
+    Established here, not assumed: the pinned manifest file hash, its pinned commit, and the installed trees
+    equal to both the manifest and the commit's Git objects (``verify_installed`` with Git binding). Any other
+    state of the add-on trees yields no allowance (so shared files simply refuse as before) or refuses.
+    """
+    from tools import bm_test_app as app
+    target = helper.target
+    present = [os.path.lexists(os.fspath(target.addon_dir(name))) for name in (app.BUILD_MANAGER_ID, app.DRIVER_ID)]
+    if not any(present):
+        return {}
+    pin = POST_STAGE_PIN
+    try:
+        manifest, sha = app.load_manifest(pin["manifest_path"], helper.services)
+        p.need(sha == pin["manifest_sha256"] and manifest["candidate"]["commit"] == pin["commit"],
+               "post_stage_manifest_mismatch")
+        report = app.verify_installed(helper.services, manifest, git_repo=POST_STAGE_REPO)
+        p.need(report["installed_equals_candidate"] is True, "post_stage_install_mismatch")
+    except app.HelperError:
+        raise p.Refusal("post_stage_unverified") from None
+    allowed = {}
+    for key in ("build_manager", "driver"):
+        tree = manifest[key]
+        for entry in tree["files"]:
+            rel = "/addons/%s/%s" % (tree["install_dir"], entry["path"])
+            allowed[p.digest(rel.encode())] = entry["sha256"]
+    return allowed
+
+
+def _disjoint(active: dict, original: dict, allowed: Optional[dict] = None) -> None:
+    allowed = allowed or {}
     for key, row in active.items():
         old = original.get(key)
         if ("bytes" in row and old is not None and "bytes" in old and row["size"] > 0
                 and row["bytes"] == old["bytes"] and row["size"] == old["size"]):
+            if allowed.get(key) == row["bytes"]:          # a file of the verified, pinned installation
+                continue
             raise p.Refusal("af3_content_carried_over")
 
 
@@ -136,7 +183,8 @@ class DisposableAdmission:
                 h.bind_publication(h.clear_transactions(fd, paths["original"], original=True), rec["original"])
                 if self.pending is None:
                     h.clear_transactions(fd, paths["active"])        # initial: disposable must be clean
-                    _disjoint(p.snapshot(fd, paths["active"], h.native), rec["original"])
+                    _disjoint(p.snapshot(fd, paths["active"], h.native), rec["original"],
+                              _post_stage_files(h))
                 else:
                     self._pending_guard(fd, paths["active"])         # relaunch: exactly the pending Install
                 p.need(_tree_uuid(fd, paths["active"]) == self.device_uuid
