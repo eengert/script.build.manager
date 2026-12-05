@@ -590,6 +590,70 @@ class PostStageAdmissionTests(unittest.TestCase):
             victim.write_bytes(original)
         self.admit()                                               # restored: admitted again
 
+    def _cache_cases(self):
+        bmdir, drv = self.addons() / bm.BUILD_MANAGER_ID, self.addons() / bm.DRIVER_ID
+        def pyc(root):
+            (root / '__pycache__').mkdir(exist_ok=True)
+            (root / '__pycache__' / 'x.cpython-310.pyc').write_bytes(b'unmanifested')
+        return {
+            'build manager pyc': [lambda: pyc(bmdir)],
+            'driver pyc': [lambda: pyc(drv)],
+            'empty pycache build manager': [lambda: (bmdir / '__pycache__').mkdir()],
+            'empty pycache driver': [lambda: (drv / '__pycache__').mkdir()],
+            'both': [lambda: pyc(bmdir), lambda: pyc(drv)],
+        }
+
+    def test_ignored_python_caches_refuse_post_stage_admission_and_are_never_removed(self):
+        for label, mutations in self._cache_cases().items():
+            for mutate in mutations:
+                mutate()
+            before = self.tree_state()
+            with self.subTest(label):
+                self.refused('post_stage_cache_present')
+                self.assertEqual(self.tree_state(), before)       # never cleaned or normalized
+            for root in (self.addons() / bm.BUILD_MANAGER_ID, self.addons() / bm.DRIVER_ID):
+                shutil.rmtree(root / '__pycache__', ignore_errors=True)
+        self.admit()                                               # exact staged trees, no caches: admitted
+
+    def test_missing_or_malformed_cache_counters_fail_closed(self):
+        from tools import bm_test_app as app
+        real = app.verify_installed
+        def variant(mutate):
+            def patched(*a, **k):
+                report = real(*a, **k)
+                mutate(report['trees'])
+                return report
+            return patched
+        cases = {
+            'missing counter': lambda t: t[bm.BUILD_MANAGER_ID].pop('ignored_pyc_files'),
+            'missing tree': lambda t: t.pop(bm.DRIVER_ID),
+            'non-int': lambda t: t[bm.DRIVER_ID].__setitem__('ignored_pycache_dirs', '0'),
+            'bool': lambda t: t[bm.DRIVER_ID].__setitem__('ignored_pycache_dirs', False),
+            'none': lambda t: t[bm.BUILD_MANAGER_ID].__setitem__('ignored_pycache_dirs', None),
+            'nonzero': lambda t: t[bm.BUILD_MANAGER_ID].__setitem__('ignored_pyc_files', 1),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label), mock.patch.object(app, 'verify_installed', variant(mutate)):
+                self.refused('post_stage_cache_present')
+
+    def test_ordinary_verify_installed_still_ignores_caches_and_reports_counts(self):
+        from tools import bm_test_app as app
+        (self.addons() / bm.BUILD_MANAGER_ID / '__pycache__').mkdir()
+        (self.addons() / bm.BUILD_MANAGER_ID / '__pycache__' / 'x.pyc').write_bytes(b'c')
+        manifest, _ = app.load_manifest(str(self.manifest), self.services)
+        report = app.verify_installed(self.services, manifest, git_repo=self.tba.FIXTURE.repo)
+        self.assertTrue(report['installed_equals_candidate'])
+        tree = report['trees'][bm.BUILD_MANAGER_ID]
+        self.assertEqual((tree['ignored_pycache_dirs'], tree['ignored_pyc_files']), (1, 1))
+
+    def test_production_launcher_rejects_a_cache_bearing_profile_without_spawning(self):
+        (self.addons() / bm.DRIVER_ID / '__pycache__').mkdir()
+        with mock.patch.object(bridge, 'production_isolation', return_value=self.helper):
+            ops = launcher.ProductionOperations(OP, UUID_FRESH)
+            with mock.patch.object(ops, 'spawn', side_effect=AssertionError('spawned')):
+                result = launcher.launch(ops)
+        self.assertEqual((result.status, result.code), ('STOP', 'ADMISSION_UNAVAILABLE'))
+
     def test_wrong_candidate_manifest_or_untrusted_evidence_is_refused(self):
         pin = dict(bridge.POST_STAGE_PIN)
         for label, change in (('commit', {'commit': '0' * 40}), ('manifest hash', {'manifest_sha256': '0' * 64}),

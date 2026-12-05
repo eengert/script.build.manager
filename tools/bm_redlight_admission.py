@@ -122,6 +122,14 @@ def _post_stage_files(helper: Any) -> dict:
                "post_stage_manifest_mismatch")
         report = app.verify_installed(helper.services, manifest, git_repo=POST_STAGE_REPO)
         p.need(report["installed_equals_candidate"] is True, "post_stage_install_mismatch")
+        # The shared verifier deliberately ignores Python caches (ordinary runs create them). This
+        # pre-first-launch admission requires the exact staged trees: no ignored cache directory or file.
+        for tree_id in (app.BUILD_MANAGER_ID, app.DRIVER_ID):
+            tree = report["trees"].get(tree_id)
+            p.need(isinstance(tree, dict), "post_stage_cache_present")
+            for counter in ("ignored_pycache_dirs", "ignored_pyc_files"):
+                value = tree.get(counter)
+                p.need(type(value) is int and value == 0, "post_stage_cache_present")
     except app.HelperError:
         raise p.Refusal("post_stage_unverified") from None
     allowed = {}
