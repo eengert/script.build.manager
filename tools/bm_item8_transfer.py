@@ -312,6 +312,30 @@ def _snapshot(source):
     return files
 
 
+def _provenance_matches(provenance, policy, expected):
+    """Exact match of the provenance record against identities regenerated from the pinned definitions.
+
+    Nothing in the record is trusted: every identity is compared with the authenticated canonical material,
+    the key set must be exactly the producer's, and a claimed review status is only a consistency check
+    against the pinned constant (it is never admission authority). ``overlay_values`` is descriptive text.
+    """
+    from tools import bm_item8_fixture as base
+    from tools import bm_item8_fixture_variant as variant
+    if not isinstance(provenance, dict):
+        return False
+    want = {'label': variant.LABEL if policy == 'variant' else base.LABEL,
+            'entry_id': expected['entry_id'], 'profile': base.PROFILE,
+            'software_fingerprint': expected['fingerprint'],
+            'packages': {aid: {'version': v, 'sha256': h} for aid, (v, h) in base.PACKAGES.items()},
+            'capture_performed': False, 'runtime_performed': False}
+    if policy == 'variant':
+        want.update(variant='mdblist.user', status='PENDING_INDEPENDENT_REVIEW',
+                    build_id=expected['build_id'], overlay_id=expected['overlay_id'])
+    if set(provenance) != set(want) | {'overlay_values'} or not isinstance(provenance['overlay_values'], str):
+        return False
+    return all(type(provenance[k]) is type(v) and provenance[k] == v for k, v in want.items())
+
+
 def inspect_source(source, *, admit_variant=False):
     """Authenticate an untrusted source against regenerated canonical material."""
     source = Path(source)
@@ -343,9 +367,7 @@ def inspect_source(source, *, admit_variant=False):
             want['artifacts-store/artifacts/%s.json' % digest] = jbytes
         if files != want:
             continue
-        if (provenance.get('entry_id') != expected['entry_id'] or provenance.get('capture_performed') is not False
-                or provenance.get('runtime_performed') is not False
-                or provenance.get('software_fingerprint') != expected['fingerprint']):
+        if not _provenance_matches(provenance, policy, expected):
             _refuse('SOURCE_PROVENANCE_INCONSISTENT')
         expected.pop('frozen')
         expected.pop('selection')

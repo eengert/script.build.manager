@@ -29,6 +29,9 @@ def sha(b):
     return hashlib.sha256(b).hexdigest()
 
 
+_DROP = object()
+
+
 @unittest.skipUnless(base.ARCHIVE.exists() and base.PIL_XML.exists(), 'pinned inputs unavailable')
 class TransferTests(unittest.TestCase):
     @classmethod
@@ -125,6 +128,74 @@ class TransferTests(unittest.TestCase):
         path.write_text(path.read_text().replace(variant.VARIANT_VALUE, 'SOMETHING_ELSE'))
         with self.assertRaises(t.TransferRefused):
             t.inspect_source(src, admit_variant=True)
+
+    # ---- provenance identities are authenticated against regenerated canonical material ----------
+    def _forge(self, src, **fields):
+        path = src / 'provenance.json'
+        record = json.loads(path.read_text())
+        for key, value in fields.items():
+            if value is _DROP:
+                record.pop(key, None)
+            else:
+                record[key] = value
+        path.write_text(json.dumps(record))
+
+    def test_forged_variant_provenance_is_refused_while_payload_is_unchanged(self):
+        rid = 'plugin.video.redlight'
+        pkgs = json.loads((self.var_src / 'provenance.json').read_text())['packages']
+        def pk(**change):
+            out = json.loads(json.dumps(pkgs)); out.update(change); return out
+        one = dict(pkgs[rid])
+        cases = {
+            'build_id': dict(build_id='bm-item8-forged'),
+            'overlay_id': dict(overlay_id='forged-overlay'),
+            'status': dict(status='APPROVED'),
+            'variant': dict(variant='other'),
+            'label': dict(label=base.LABEL),
+            'profile': dict(profile='other-profile'),
+            'version': dict(packages=pk(**{rid: dict(one, version='9.9.9')})),
+            'sha': dict(packages=pk(**{rid: dict(one, sha256='0' * 64)})),
+            'missing_package': dict(packages={k: v for k, v in pkgs.items() if k != rid}),
+            'extra_package': dict(packages=pk(**{'script.module.evil': one})),
+            'substituted': dict(packages={('x.' + k if k == rid else k): v for k, v in pkgs.items()}),
+            'packages_malformed': dict(packages=['not', 'a', 'map']),
+            'missing_build_id': dict(build_id=_DROP),
+            'missing_status': dict(status=_DROP),
+            'missing_packages': dict(packages=_DROP),
+            'extra_field': dict(approved=True),
+            'build_id_type': dict(build_id=['x']),
+            'overlay_values_type': dict(overlay_values=7),
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                src = self.copy_src(self.var_src)
+                self._forge(src, **fields)
+                with self.assertRaisesRegex(t.TransferRefused, 'SOURCE_PROVENANCE_INCONSISTENT'):
+                    t.inspect_source(src, admit_variant=True)
+
+    def test_unchanged_canonical_payload_cannot_legitimize_forged_provenance_even_when_stage_is_attempted(self):
+        src = self.copy_src(self.var_src)
+        self._forge(src, build_id='bm-item8-forged', overlay_id='forged', status='APPROVED')
+        before = self.tree()
+        with self.assertRaisesRegex(t.TransferRefused, 'SOURCE_PROVENANCE_INCONSISTENT'):
+            self.stage(src, admit_variant=True)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse((self.tmp / 'j').exists())
+
+    def test_forged_sentinel_provenance_is_refused(self):
+        for fields in (dict(label='x'), dict(profile='other'), dict(packages={}), dict(packages=_DROP),
+                       dict(status='APPROVED'), dict(variant='mdblist.user'), dict(build_id=base.BUILD)):
+            with self.subTest(fields):
+                src = self.copy_src(self.base_src)
+                self._forge(src, **fields)
+                with self.assertRaisesRegex(t.TransferRefused, 'SOURCE_PROVENANCE_INCONSISTENT'):
+                    t.inspect_source(src)
+
+    def test_canonical_provenance_passes_for_both_formats_and_variant_stays_refused_by_default(self):
+        self.assertEqual(t.inspect_source(self.base_src)['policy'], 'sentinel-only')
+        self.assertTrue(t.inspect_source(self.var_src, admit_variant=True)['policy'].endswith('PENDING-REVIEW'))
+        with self.assertRaisesRegex(t.TransferRefused, 'SOURCE_NOT_CANONICAL'):
+            t.inspect_source(self.var_src)
 
     def test_unsafe_or_inconsistent_source_is_refused(self):
         digest = base.PACKAGES['plugin.video.redlight'][1]
