@@ -141,6 +141,22 @@ def _post_stage_files(helper: Any) -> dict:
     return allowed
 
 
+_FIXTURE_ARTIFACT_DIR = "/userdata/addon_data/script.build.manager/frozen-artifacts/artifacts/"
+
+
+def _fixture_artifact_files() -> dict:
+    """{opaque path key: pinned sha256} for the six public ZIPs of the reviewed Item 8 fixture only.
+
+    These are content-addressed public packages that the preserved original may legitimately also hold. This
+    allowance is about disjointness of identical files ONLY: the exact canonical path plus a file hash equal to
+    the pinned package hash. It is not evidence that the frozen artifacts are intact; package integrity is
+    authenticated elsewhere (the transfer's artifact validation). No sidecar, library state, overlay or other path.
+    """
+    from tools import bm_item8_fixture as fixture
+    return {p.digest((_FIXTURE_ARTIFACT_DIR + sha + ".zip").encode()): sha
+            for _version, sha in fixture.PACKAGES.values()}
+
+
 def _disjoint(active: dict, original: dict, allowed: Optional[dict] = None) -> None:
     allowed = allowed or {}
     for key, row in active.items():
@@ -191,8 +207,10 @@ class DisposableAdmission:
                 h.bind_publication(h.clear_transactions(fd, paths["original"], original=True), rec["original"])
                 if self.pending is None:
                     h.clear_transactions(fd, paths["active"])        # initial: disposable must be clean
-                    _disjoint(p.snapshot(fd, paths["active"], h.native), rec["original"],
-                              _post_stage_files(h))
+                    allowed = _post_stage_files(h)
+                    if allowed:                                   # only beside the verified, pinned installation
+                        allowed = {**_fixture_artifact_files(), **allowed}
+                    _disjoint(p.snapshot(fd, paths["active"], h.native), rec["original"], allowed)
                 else:
                     self._pending_guard(fd, paths["active"])         # relaunch: exactly the pending Install
                 p.need(_tree_uuid(fd, paths["active"]) == self.device_uuid

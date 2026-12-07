@@ -502,6 +502,7 @@ class PostStageAdmissionTests(unittest.TestCase):
         ev1 = Path(self.tmp.name) / 'ev1'
         ev1.mkdir()
         self.stage(self.services, ev1)                          # the original already holds Build Manager
+        self.seed_original()
         with p.directory(self.parent) as fd:
             self.before = p.snapshot(fd, self.paths['active'], self.helper.native)
         self.run_phase('preserve')
@@ -520,6 +521,9 @@ class PostStageAdmissionTests(unittest.TestCase):
                         mock.patch.object(bridge, 'POST_STAGE_REPO', self.tba.FIXTURE.repo)):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def seed_original(self):
+        """Hook: extra files of the original before it is preserved (none by default)."""
 
     def admit(self):
         return bridge.admit(self.helper, OP, expected_device_uuid=UUID_FRESH)
@@ -670,3 +674,202 @@ class PostStageAdmissionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FixtureArtifactOverlapTests(PostStageAdmissionTests):
+    """The six pinned public fixture ZIPs may coincide with the preserved original; nothing else may.
+
+    The allowance is about disjointness only; package integrity is authenticated by the transfer."""
+
+    ART = 'userdata/addon_data/script.build.manager/frozen-artifacts/artifacts/'
+    UNPINNED = __import__('hashlib').sha256(b'PK not a pinned package').hexdigest()     # valid name, not a fixture pin
+
+    def setUp(self):
+        self.blobs = {'pkg.%d' % i: b'PK public fixture package %d' % i for i in range(6)}
+        self.pins = {aid: ('1.0.%d' % i, bridge.p.digest and __import__('hashlib').sha256(b).hexdigest())
+                     for i, (aid, b) in enumerate(self.blobs.items())}
+        patcher = mock.patch.dict(fixture_base.PACKAGES, self.pins, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def sha(self, aid):
+        return self.pins[aid][1]
+
+    def put(self, root, rel, data):
+        path = Path(root) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def seed_original(self):
+        root = self.target.portable_data                        # still the original here
+        for aid, data in self.blobs.items():
+            self.put(root, self.ART + self.sha(aid) + '.zip', data)
+            self.put(root, self.ART + self.sha(aid) + '.json', b'{"sidecar":true}')
+        self.put(root, 'userdata/addon_data/plugin.video.redlight/settings.xml', b'<settings>af3-private</settings>')
+        self.put(root, 'userdata/addon_data/skin.estuary/settings.xml', b'<settings>af3-skin</settings>')
+        self.put(root, 'addons/packages/unrelated.zip', self.blobs['pkg.0'])
+        self.put(root, self.ART + self.UNPINNED + '.zip', b'PK not a pinned package')
+
+    def install(self, aids=None, **extra):
+        root = self.target.portable_data
+        for aid in (aids if aids is not None else self.blobs):
+            self.put(root, self.ART + self.sha(aid) + '.zip', self.blobs[aid])
+        for rel, data in extra.items():
+            self.put(root, rel.replace('__', '/'), data)
+
+    def test_current_revision_refused_exact_pinned_zip_overlap_before_the_allowance(self):
+        self.install()
+        with mock.patch.object(bridge, '_fixture_artifact_files', return_value={}):
+            self.refused('carried_over')                          # the reported blocker, reproduced
+
+    def test_every_exact_pinned_public_zip_overlap_is_admitted_and_nothing_is_written(self):
+        self.install()
+        before = self.tree_state()
+        adm = self.admit()
+        adm.verify_full()
+        self.assertIsInstance(adm.launcher_admission(), launcher.Admission)
+        self.assertEqual(self.tree_state(), before)
+
+    def test_each_pinned_zip_is_admitted_on_its_own(self):
+        for aid in self.blobs:
+            with self.subTest(aid):
+                root = self.target.portable_data
+                for other in self.blobs:
+                    (root / (self.ART + self.sha(other) + '.zip')).unlink(missing_ok=True)
+                self.install([aid])
+                self.admit().verify_full()
+
+    def test_no_overlap_means_clean_admission_is_unchanged(self):
+        self.admit().verify_full()
+
+    def refuse_with(self, label, mutate, code='carried_over'):
+        self.install()
+        mutate()
+        with self.subTest(label):
+            self.refused(code)
+
+    def test_af3_configuration_credentials_and_library_state_still_refuse(self):
+        root = self.target.portable_data
+        orig = self.parent / self.paths['original']
+        for rel in ('userdata/addon_data/plugin.video.redlight/settings.xml', 'userdata/addon_data/skin.estuary/settings.xml',
+                    'userdata/addon_data/script.build.manager/build-library/selection.json',
+                    'userdata/addon_data/script.build.manager/build-library/applied.json',
+                    'userdata/addon_data/script.build.manager/private_overlays/fixture-overlay.json'):
+            with self.subTest(rel):
+                self.install()
+                self.put(root, rel, (orig / rel).read_bytes())
+                self.refused('carried_over')
+                (root / rel).unlink()
+        self.install(); self.admit()                              # restored: admitted again
+
+    def test_pinned_zip_at_unrelated_or_nested_location_still_refuses(self):
+        root = self.target.portable_data
+        for rel, data in (('addons/packages/unrelated.zip', self.blobs['pkg.0']),):
+            with self.subTest(rel):
+                self.install()
+                self.put(root, rel, data)
+                self.refused('carried_over')
+                (root / rel).unlink()
+
+    def test_non_pinned_digest_zip_at_the_canonical_directory_refuses(self):
+        self.install()
+        self.put(self.target.portable_data, self.ART + self.UNPINNED + '.zip', b'PK not a pinned package')
+        self.refused('carried_over')
+
+    def test_a_pinned_path_holding_other_bytes_gets_no_exception(self):
+        # The original holds the genuine bytes. Other bytes at the pinned name do not overlap AF3, so the
+        # allowance is not used; and a non-pinned AF3-identical file next to it still refuses.
+        self.install([a for a in self.blobs if a != 'pkg.2'])
+        self.put(self.target.portable_data, self.ART + self.sha('pkg.2') + '.zip', b'forged other bytes')
+        self.admit().verify_full()
+        table = bridge._fixture_artifact_files()
+        key = p.digest(('/' + self.ART + self.sha('pkg.2') + '.zip').encode())
+        self.assertEqual(table[key], self.sha('pkg.2'))
+        self.assertNotEqual(__import__('hashlib').sha256(b'forged other bytes').hexdigest(), table[key])
+        self.put(self.target.portable_data, self.ART + self.UNPINNED + '.zip', b'PK not a pinned package')
+        self.refused('carried_over')
+
+    def test_json_sidecars_and_other_extensions_are_not_exempt(self):
+        root = self.target.portable_data
+        for rel in (self.ART + self.sha('pkg.0') + '.json', self.ART + self.sha('pkg.5') + '.json'):
+            with self.subTest(rel):
+                self.install()
+                self.put(root, rel, b'{"sidecar":true}')
+                self.refused('carried_over')
+                (root / rel).unlink()
+
+    def test_symlinked_or_unsafe_entries_remain_refused(self):
+        self.install()
+        victim = self.target.portable_data / (self.ART + self.sha('pkg.3') + '.zip')
+        victim.unlink()
+        os.symlink('/etc/hosts', victim)
+        self.refused()
+
+    def test_allowance_needs_the_verified_pinned_installation(self):
+        self.install()
+        shutil.rmtree(self.addons() / bm.BUILD_MANAGER_ID)
+        self.refused()
+        shutil.rmtree(self.addons() / bm.DRIVER_ID)                    # no installation at all: no allowance
+        self.refused('carried_over')
+
+    def test_tampered_pin_or_cache_still_refuses_with_valid_zips(self):
+        self.install()
+        bmdir = self.addons() / bm.BUILD_MANAGER_ID
+        victim = sorted(f for f in bmdir.rglob('*') if f.is_file())[0]
+        original = victim.read_bytes()
+        victim.write_bytes(original + b'x')
+        self.refused('post_stage|carried')
+        victim.write_bytes(original)
+        cache = bmdir / '__pycache__'
+        cache.mkdir()
+        (cache / 'x.cpython-311.pyc').write_bytes(b'c')
+        self.refused('post_stage_cache_present')
+
+    def test_copied_af3_profile_and_mixed_valid_and_copied_files_refuse(self):
+        self.install()
+        self.put(self.target.portable_data, 'userdata/addon_data/plugin.video.redlight/settings.xml',
+                 b'<settings>af3-private</settings>')
+        self.refused('carried_over')
+        shutil.rmtree(self.target.portable_data)
+        shutil.copytree(self.parent / self.paths['original'], self.target.portable_data, symlinks=True)
+        (self.target.portable_data / 'userdata/guisettings.xml').write_text(GUI % UUID_FRESH)
+        self.refused('carried_over')
+
+    def test_markers_and_caller_assertions_grant_no_exception(self):
+        self.install()
+        self.put(self.target.portable_data, 'userdata/addon_data/script.build.manager/.bm-transfer-attempted',
+                 b'{"approved": true, "pinned": ["unpinned.zip"]}')
+        self.put(self.target.portable_data, self.ART + self.UNPINNED + '.zip', b'PK not a pinned package')
+        self.refused('carried_over')
+
+    def test_allowance_table_is_exactly_the_six_pinned_canonical_zip_paths(self):
+        table = bridge._fixture_artifact_files()
+        self.assertEqual(len(table), 6)
+        want = {p.digest(('/' + self.ART + self.sha(a) + '.zip').encode()): self.sha(a) for a in self.blobs}
+        self.assertEqual(table, want)
+
+
+for _name in [n for n in dir(PostStageAdmissionTests) if n.startswith('test_')]:
+    setattr(FixtureArtifactOverlapTests, _name, None)        # inherit the fixture, not the parent's tests
+
+
+class AlteredOriginalArtifactTests(FixtureArtifactOverlapTests):
+    """The original holds other bytes under a pinned name: copying them is AF3 content, not the pinned package."""
+    ALTERED = b'altered AF3 bytes under a pinned name'
+
+    def seed_original(self):
+        super().seed_original()
+        self.put(self.target.portable_data, self.ART + self.sha('pkg.5') + '.zip', self.ALTERED)
+
+    def test_copying_altered_af3_bytes_under_a_pinned_name_refuses(self):
+        self.install([a for a in self.blobs if a != 'pkg.5'])
+        self.put(self.target.portable_data, self.ART + self.sha('pkg.5') + '.zip', self.ALTERED)
+        self.refused('carried_over')
+        self.put(self.target.portable_data, self.ART + self.sha('pkg.5') + '.zip', self.blobs['pkg.5'])
+        self.admit().verify_full()                                   # the genuine pinned bytes are fine
+
+
+for _name in [n for n in dir(FixtureArtifactOverlapTests) if n.startswith('test_')
+              and n != 'test_copying_altered_af3_bytes_under_a_pinned_name_refuses']:
+    setattr(AlteredOriginalArtifactTests, _name, None)
