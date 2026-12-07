@@ -93,6 +93,7 @@ def prepare(*, archive, pil_xml, output):
                   and output.name.startswith('bm-item8-') and output.name not in ('.', '..'))
     frozen, blobs = base.validate_inputs(archive, pil_xml)
     frozen = variant_frozen(frozen)
+    base.validate_builtin_closure(frozen)
     bundle, overlay = material(frozen)
     validate_variant_overlay(frozen, overlay)
     with _directory('/private/tmp') as parent:

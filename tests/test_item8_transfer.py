@@ -122,6 +122,56 @@ class TransferTests(unittest.TestCase):
         self.assertEqual([(v.field_id, v.value) for r in overlay.resources for v in r.values],
                          [('mdblist.user', 'BM_FAKE_NONFUNCTIONAL_USER')])
 
+    def _source_graph(self, src, admit_variant):
+        from resources.lib.frozen import FrozenBuildManifest
+        info = t.inspect_source(src, admit_variant=admit_variant)
+        return info, FrozenBuildManifest.from_dict(json.loads(info['envelope'])['frozen'])
+
+    def test_both_fresh_sources_carry_the_corrected_closed_graph_and_consistent_identities(self):
+        for src, admit, overlay_id, fixture in [(self.base_src, False, base.OVERLAY, base),
+                                                (self.var_src, True, variant.OVERLAY, variant)]:
+            with self.subTest(src.name):
+                info, frozen = self._source_graph(src, admit)
+                base.validate_builtin_closure(frozen)
+                self.assertEqual(len(frozen.addons), 9)
+                self.assertEqual({a.addon_id for a in frozen.addons} - {'xbmc.core', 'xbmc.python', 'script.module.pil'},
+                                 set(base.PACKAGES))
+                for node in frozen.addons:
+                    if node.addon_id in base.PACKAGES:
+                        self.assertEqual(node.artifact.sha256, base.PACKAGES[node.addon_id][1])
+                record = json.loads((src / 'provenance.json').read_text())
+                self.assertEqual(record['software_fingerprint'], frozen.fingerprint())
+                overlay = PrivateOverlayStore(src / 'profile').load(overlay_id)
+                self.assertEqual(overlay.target_build_id, 'sha256:' + frozen.fingerprint())
+                zips = sorted(p.name for p in (src / 'artifacts-store' / 'artifacts').glob('*.zip'))
+                self.assertEqual(zips, sorted(h + '.zip' for _v, h in base.PACKAGES.values()))
+                blob = (src / 'provenance.json').read_text() + json.dumps(overlay.to_dict())
+                for secret in ('token', 'refresh', 'password'):
+                    self.assertNotIn('"%s": "' % secret, blob)
+        _, b_graph = self._source_graph(self.base_src, False)
+        _, v_graph = self._source_graph(self.var_src, True)
+        self.assertEqual(b_graph.addons, v_graph.addons)          # graph inherited unchanged
+        self.assertEqual(b_graph.fingerprint(), v_graph.fingerprint())   # software fingerprint ignores build id/name
+        self.assertNotEqual(json.loads((self.base_src / 'provenance.json').read_text())['entry_id'],
+                            json.loads((self.var_src / 'provenance.json').read_text())['entry_id'])
+        self.assertEqual([(v.field_id, v.value) for r in PrivateOverlayStore(self.base_src / 'profile').load(base.OVERLAY).resources
+                          for v in r.values], [('pm.account_id', 'empty_setting')])
+        self.assertEqual([(v.field_id, v.value) for r in PrivateOverlayStore(self.var_src / 'profile').load(variant.OVERLAY).resources
+                          for v in r.values], [('mdblist.user', 'BM_FAKE_NONFUNCTIONAL_USER')])
+
+    def test_overlay_bound_to_the_previous_graph_fingerprint_is_refused(self):
+        stale = '602a2eceb3c3a46bfa2f41dee61e02d2f5f10a3da1fb9d36e4722f644b41fe1e'   # historical (pre-correction) fingerprint
+        for original, overlay_id, admit in [(self.var_src, variant.OVERLAY, True), (self.base_src, base.OVERLAY, False)]:
+            with self.subTest(overlay_id):
+                src = self.copy_src(original)
+                path = PrivateOverlayStore(src / 'profile').path_for(overlay_id)
+                text = path.read_text()
+                _, frozen = self._source_graph(src, admit)
+                self.assertIn(frozen.fingerprint(), text)
+                path.write_text(text.replace(frozen.fingerprint(), stale))
+                with self.assertRaises(t.TransferRefused):
+                    t.inspect_source(src, admit_variant=admit)
+
     def test_tampered_overlay_value_is_not_admitted(self):
         src = self.copy_src(self.var_src)
         path = PrivateOverlayStore(src / 'profile').path_for(variant.OVERLAY)

@@ -73,6 +73,31 @@ def _edges(xml):
                  for n in xml.findall('./requires/import'))
 
 
+CORE_ID, CORE_VERSION = 'xbmc.core', '0.1.0'
+
+
+def validate_builtin_closure(frozen):
+    """The authored graph must declare the platform's mandatory Python -> core requirement.
+
+    These are declared requirements only. They are not observations of Kodi: native Install still
+    proves each builtin against the target at review time (``verify_platform_requirements``).
+    """
+    by_id = {}
+    for node in frozen.addons:
+        _require(node.addon_id not in by_id)
+        by_id[node.addon_id] = node
+    core, python = by_id.get(CORE_ID), by_id.get('xbmc.python')
+    _require(core is not None and python is not None)
+    for node in (core, python):
+        _require(node.system and not node.platform_provided and not node.optional and node.desired_enabled
+                 and node.artifact is None and node.addon_type == 'system'
+                 and node.status is CaptureStatus.SYSTEM)
+    _require(core.version == CORE_VERSION and not core.dependency_edges and python.version == '3.0.0')
+    edges = [e for e in python.dependency_edges if e.addon_id == CORE_ID]
+    _require(len(edges) == 1 and edges[0].min_version == CORE_VERSION and not edges[0].optional)
+    _require(_version_satisfies(core.version, edges[0].min_version))
+
+
 def validate_dependency_requirements(frozen):
     """Graph completeness and each package-declared minimum, without guessing."""
     nodes = {n.addon_id: n for n in frozen.addons}
@@ -131,10 +156,14 @@ def validate_inputs(archive, pil_xml):
         ProvenanceStatus.MANUAL_OR_UNKNOWN, dependency_edges=_edges(pil),
         status=CaptureStatus.PLATFORM_PROVIDED, platform_provided=True))
     nodes.append(AddonCaptureNode('xbmc.python', '3.0.0', 'system', True,
+        ProvenanceStatus.MANUAL_OR_UNKNOWN, system=True, status=CaptureStatus.SYSTEM,
+        dependency_edges=(DependencyEdge(CORE_ID, CORE_VERSION),)))
+    nodes.append(AddonCaptureNode(CORE_ID, CORE_VERSION, 'system', True,
         ProvenanceStatus.MANUAL_OR_UNKNOWN, system=True, status=CaptureStatus.SYSTEM))
     frozen = FrozenBuildManifest(2, BUILD, 'Item 8 authored qualification',
         '2026-10-15T00:00:00Z', '21.3', 'macos', CaptureStatus.COMPLETE, tuple(nodes))
     validate_dependency_requirements(frozen)
+    validate_builtin_closure(frozen)
     return frozen, blobs
 
 
@@ -178,6 +207,7 @@ def prepare(*, archive, pil_xml, output):
     _require(output.is_absolute() and output.parent == Path('/private/tmp')
              and output.name.startswith('bm-item8-') and output.name not in ('.', '..'))
     frozen, blobs = validate_inputs(archive, pil_xml)
+    validate_builtin_closure(frozen)
     bundle, overlay = material(frozen)
     validate_authored_overlay(frozen, overlay)
     # Preserve evidence on interruption. A repeat refuses instead of overwriting,
