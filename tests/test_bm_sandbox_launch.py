@@ -399,6 +399,122 @@ class TransientListingRecoveryTests(unittest.TestCase):
         self.assertEqual((again.status, again.code), ('OK', 'OK'))
 
 
+class Timed(FakeOps):
+    """Observation time is spent INSIDE the fake operations (not only by sleep). Listing fails before ``ok_from``;
+    ``costs`` maps an observation's start time to seconds its root sandbox check takes."""
+
+    def __init__(self, clock, ok_from=0.0, costs=None, **kw):
+        super().__init__(**kw)
+        self.clock, self.ok_from, self.costs = clock, ok_from, dict(costs or {})
+        self.starts, self._cost = [], 0.0
+
+    def argv(self, pid):                                    # exactly once per observation
+        self.starts.append(round(self.clock.t, 4))
+        self._cost = self.costs.get(self.starts[-1], 0.0)
+        return super().argv(pid)
+
+    def census(self, root):
+        if self.clock.t < self.ok_from:
+            self.clock.t += 0.0
+            raise RuntimeError('ps')
+        return super().census(root)
+
+    def sandboxed(self, pid):
+        if pid == PID and self._cost:
+            self.clock.t += self._cost                       # a time-consuming operation inside the observation
+            self._cost = 0.0
+        return super().sandboxed(pid)
+
+
+def run_timed(**kw):
+    c = Clock()
+    ops = Timed(c, **kw)
+    issued = len(L._ISSUED)
+    r = L.launch(ops, clock=c, sleep=c.sleep)
+    return r, ops, c, len(L._ISSUED) - issued
+
+
+class DeadlineTests(unittest.TestCase):
+    """The absolute 15 s deadline bounds the whole verification, including the duration of one observation."""
+
+    def test_final_observation_finishing_after_the_deadline_is_a_stop_without_a_record(self):
+        # listing fails until 13.00; stable from 13.00; the 14.75 look spends 0.50 s and ends at 15.25
+        r, ops, c, issued = run_timed(ok_from=13.0, costs={14.75: 0.5})
+        self.assertEqual((r.status, issued, len(ops.spawned)), ('STOP', 0, 1))
+        self.assertEqual(r.code, 'VERIFY_TIMEOUT')
+        self.assertGreater(c.t, L.VERIFY_DEADLINE_SECONDS)
+
+    def test_a_complete_stable_window_finishing_exactly_at_the_deadline_is_ok(self):
+        r, ops, c, issued = run_timed(ok_from=13.0, costs={14.75: 0.25})
+        self.assertEqual((r.status, r.code, issued, len(ops.spawned)), ('OK', 'OK', 1, 1))
+        self.assertEqual(c.t, L.VERIFY_DEADLINE_SECONDS)
+        self.assertGreaterEqual(c.t - 13.0, L.MIN_STABLE_SECONDS)
+
+    def test_just_before_exactly_and_just_after_the_deadline(self):
+        # the first valid look ends at 12.99 / 13.00 / 13.01, the last ends 2 s later at 14.99 / 15.00 / 15.01
+        cases = {'just before': (12.75, 0.24, 14.99, 'OK'), 'exactly': (13.0, 0.0, 15.0, 'OK'),
+                 'just after': (12.75, 0.26, 15.01, 'STOP')}
+        for label, (first_start, first_cost, last_end, want) in cases.items():
+            with self.subTest(label):
+                end_first = first_start + first_cost
+                costs = {round(first_start, 4): first_cost}
+                last_start = round(end_first + 0.25 * round((last_end - 0.25 - end_first) / 0.25), 4)
+                costs[last_start] = round(last_end - last_start, 4)
+                r, ops, c, issued = run_timed(ok_from=first_start, costs=costs)
+                self.assertEqual(r.status, want if want == 'OK' else 'STOP')
+                self.assertEqual((issued, len(ops.spawned)), (1 if want == 'OK' else 0, 1))
+                if want == 'OK':
+                    self.assertLessEqual(c.t, L.VERIFY_DEADLINE_SECONDS)
+
+    def test_no_observation_begins_once_the_deadline_has_been_reached(self):
+        class Slow(Timed):
+            def census(self, root):
+                self.clock.t += 0.6                          # every look is slow and fails
+                raise RuntimeError('ps')
+        c = Clock()
+        ops = Slow(c)
+        r = L.launch(ops, clock=c, sleep=c.sleep)
+        self.assertEqual((r.status, r.code), ('STOP', 'PROCESS_LISTING_FAILED'))
+        self.assertTrue(all(t < L.VERIFY_DEADLINE_SECONDS for t in ops.starts), ops.starts)
+        self.assertEqual(len(ops.spawned), 1)
+
+    def test_a_sleep_that_crosses_the_deadline_is_not_followed_by_another_look(self):
+        c = Clock()
+        ops = Timed(c, ok_from=10 ** 6)                      # always failing
+        r = L.launch(ops, clock=c, sleep=lambda s: setattr(c, 't', c.t + 4.9))    # coarse sleeps
+        self.assertEqual(r.status, 'STOP')
+        self.assertTrue(all(t < L.VERIFY_DEADLINE_SECONDS for t in ops.starts), ops.starts)
+
+    def test_failure_followed_by_a_valid_look_that_crosses_the_deadline_is_a_stop(self):
+        r, ops, c, issued = run_timed(ok_from=14.5, costs={14.5: 0.75})
+        self.assertEqual((r.status, issued), ('STOP', 0))
+
+    def test_an_incomplete_stable_window_at_the_deadline_is_a_stop(self):
+        r, ops, c, issued = run_timed(ok_from=14.0)
+        self.assertEqual((r.status, issued, len(ops.spawned)), ('STOP', 0, 1))
+
+    def test_hard_failures_near_the_deadline_keep_their_immediate_codes(self):
+        r, ops, c, issued = run_timed(ok_from=13.0, sandbox={PID: False})
+        self.assertEqual((r.status, r.code, issued), ('STOP', 'SANDBOX_UNVERIFIED', 0))
+        ops = Timed(Clock(), ok_from=14.0, children=[(4300, '/x/h', 'S')], sandbox={PID: True, 4300: False})
+        ops.start[4300] = 'S'
+        c = ops.clock
+        r = L.launch(ops, clock=c, sleep=c.sleep)
+        self.assertEqual((r.status, r.code), ('STOP', 'UNSANDBOXED_PROCESS'))
+
+    def test_failure_resets_the_window_and_normal_recovery_is_still_ok(self):
+        r, ops, c, issued = run_timed(ok_from=11.0)
+        self.assertEqual((r.status, issued), ('OK', 1))
+        self.assertGreaterEqual(c.t - 11.0, L.MIN_STABLE_SECONDS)
+        self.assertLess(c.t, L.VERIFY_DEADLINE_SECONDS)
+
+    def test_stop_record_cannot_authorize_relaunch_but_the_exact_boundary_record_can(self):
+        stop, *_ = run_timed(ok_from=13.0, costs={14.75: 0.5})
+        self.assertEqual(go(FakeOps(), prior=stop.record).code, 'RELAUNCH_NOT_ADMITTED')
+        ok, *_ = run_timed(ok_from=13.0, costs={14.75: 0.25})
+        self.assertEqual(go(FakeOps(), prior=ok.record).status, 'OK')
+
+
 class TimingTests(unittest.TestCase):
     def test_success_requires_a_real_stable_window(self):
         c = Clock()

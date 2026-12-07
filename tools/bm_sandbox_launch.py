@@ -194,7 +194,9 @@ def verify_process_tree(ops: Operations, pid: int, start: str, *, clock: Callabl
     """
     begin = clock()
     stable_since, last, pending, seen_ok, unstable = None, None, False, False, False
-    for _ in range(int(VERIFY_DEADLINE_SECONDS / VERIFY_INTERVAL_SECONDS) + 2):   # also bounds a frozen clock
+    for attempt in range(int(VERIFY_DEADLINE_SECONDS / VERIFY_INTERVAL_SECONDS) + 2):   # also bounds a frozen clock
+        if attempt and clock() - begin >= VERIFY_DEADLINE_SECONDS:
+            break                                    # never begin an observation once the deadline is reached
         result = _observe(ops, pid, start)
         now = clock()
         if result.status != "OK":
@@ -207,6 +209,8 @@ def verify_process_tree(ops: Operations, pid: int, start: str, *, clock: Callabl
                     return _stop("IDENTITY_MISMATCH", pid) if result.code == "EXEC_PENDING" else result
                 pending, stable_since, unstable = True, None, False
         else:
+            if now - begin > VERIFY_DEADLINE_SECONDS:
+                break                                # finished AFTER the absolute deadline: never OK (exactly at it may be)
             seen_ok, unstable = True, False
             if result.record.census != last:
                 last, stable_since = result.record.census, now
