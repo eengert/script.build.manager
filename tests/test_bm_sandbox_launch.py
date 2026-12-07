@@ -248,6 +248,157 @@ class ProcessIdentityTests(unittest.TestCase):
         self.assertEqual(len(ops.spawned), 1)
 
 
+class Scripted(FakeOps):
+    """Census behaviour per call: 'ok', 'raise', 'child' (with a helper), 'malformed'. Records call times."""
+    HELPER = (4300, '/x/helper', 'S')
+
+    def __init__(self, clock, script, default='ok', **kw):
+        super().__init__(**kw)
+        self.clock, self.script, self.default, self.calls, self.failed_at = clock, list(script), default, 0, []
+        self.start[4300] = 'S'
+
+    def census(self, root):
+        self.calls += 1
+        step = self.script.pop(0) if self.script else self.default
+        if callable(step):
+            step = step(self)
+        if step == 'raise':
+            self.failed_at.append(self.clock.t)
+            raise RuntimeError('ps')
+        if step == 'malformed':
+            self.failed_at.append(self.clock.t)
+            return super().census(root) + [(4301, '?', 'S')]
+        if step == 'child':
+            return super().census(root) + [self.HELPER]
+        return super().census(root)
+
+
+def run_scripted(script, default='ok', **kw):
+    c = Clock()
+    ops = Scripted(c, script, default, **kw)
+    issued = len(L._ISSUED)
+    r = L.launch(ops, clock=c, sleep=c.sleep)
+    return r, ops, c, len(L._ISSUED) - issued
+
+
+class TransientListingRecoveryTests(unittest.TestCase):
+    def assertRecovered(self, r, ops, c, issued):
+        self.assertEqual((r.status, r.code), ('OK', 'OK'))
+        self.assertEqual(len(ops.spawned), 1)
+        self.assertEqual(issued, 1)
+        self.assertTrue(ops.failed_at)
+        # a fresh, uninterrupted window after the LAST failure
+        self.assertGreaterEqual(c.t - ops.failed_at[-1], L.MIN_STABLE_SECONDS)
+
+    def test_first_census_call_failing_once_recovers_with_one_spawn_and_one_record(self):
+        self.assertRecovered(*run_scripted(['raise']))
+
+    def test_second_census_read_failing_once_recovers(self):
+        self.assertRecovered(*run_scripted(['ok', 'raise']))
+
+    def test_census_changing_during_child_startup_recovers_once_stable(self):
+        r, ops, c, issued = run_scripted(['ok', 'child'], default='child')    # looks disagree, then settle
+        self.assertEqual((r.status, r.code, issued, len(ops.spawned)), ('OK', 'OK', 1, 1))
+        self.assertIn(Scripted.HELPER[0], [x[0] for x in r.record.processes])
+        self.assertGreaterEqual(c.t, L.MIN_STABLE_SECONDS)
+
+    def test_malformed_child_entry_that_becomes_readable_recovers(self):
+        self.assertRecovered(*run_scripted(['malformed', 'malformed'], default='child'))
+
+    def test_a_failure_just_before_the_window_closes_restarts_the_whole_window(self):
+        # stable for ~1.75 s, one failure, then stable again: OK only after a fresh full window
+        script = ['ok'] * 7 + ['raise']          # two census reads per look: 3.5 looks stable
+        r, ops, c, issued = run_scripted(script)
+        self.assertRecovered(r, ops, c, issued)
+        self.assertGreaterEqual(c.t, ops.failed_at[0] + L.MIN_STABLE_SECONDS)
+
+    def test_failures_more_frequent_than_the_window_never_pass(self):
+        def flaky(ops):
+            return 'raise' if ops.calls % 5 == 0 else 'ok'
+        r, ops, c, issued = run_scripted([], default=flaky)
+        self.assertEqual(r.status, 'STOP')
+        self.assertIn(r.code, ('PROCESS_LISTING_FAILED', 'VERIFY_TIMEOUT'))
+        self.assertEqual((len(ops.spawned), issued), (1, 0))
+        self.assertGreaterEqual(c.t, L.VERIFY_DEADLINE_SECONDS)
+
+    def test_repeated_listing_failures_exhaust_the_deadline_without_a_record(self):
+        r, ops, c, issued = run_scripted([], default='raise')
+        self.assertEqual((r.status, r.code), ('STOP', 'PROCESS_LISTING_FAILED'))
+        self.assertEqual((len(ops.spawned), issued), (1, 0))
+        self.assertGreaterEqual(c.t, L.VERIFY_DEADLINE_SECONDS)
+        self.assertFalse(r.record.sandbox_status_observed)
+
+    def test_a_never_stabilizing_or_oscillating_census_stops(self):
+        r, ops, c, issued = run_scripted([], default=lambda o: 'child' if o.calls % 3 else 'ok')
+        self.assertEqual(r.status, 'STOP')
+        self.assertEqual((len(ops.spawned), issued), (1, 0))
+
+    def test_substantive_failures_after_a_transient_one_are_not_retried(self):
+        def flip(attr, value):
+            def step(ops):
+                setattr(ops, attr, value)
+                return 'ok'
+            return step
+        cases = {
+            'start time changes': (['raise', flip('start', {PID: 'Tue Nov 25 10:00:00 2026'})], 'IDENTITY_MISMATCH'),
+            'root vanishes': (['raise', flip('root_in_census', False)], 'ROOT_MISSING'),
+            'sandbox lost': (['raise', flip('sandbox', {PID: False})], 'SANDBOX_UNVERIFIED'),
+            'sandbox unknown': (['raise', flip('sandbox', {})], 'SANDBOX_UNVERIFIED'),
+            'oversized census': (['raise', flip('children', [(5000 + i, '/x/h', 'S') for i in range(L.MAX_CENSUS + 1)])],
+                                 'CENSUS_TOO_LARGE'),
+        }
+        for label, (script, code) in cases.items():
+            with self.subTest(label):
+                r, ops, c, issued = run_scripted(script)
+                self.assertEqual((r.status, r.code), ('STOP', code))
+                self.assertEqual((len(ops.spawned), issued), (1, 0))
+                self.assertLess(c.t, L.VERIFY_DEADLINE_SECONDS)          # refused at once, not retried to the deadline
+
+    def test_unsandboxed_child_after_a_transient_failure_refuses(self):
+        r, ops, c, issued = run_scripted(['raise'], default='child', sandbox={PID: True, 4300: False})
+        self.assertEqual((r.status, r.code, issued), ('STOP', 'UNSANDBOXED_PROCESS', 0))
+
+    def test_wrong_executable_or_argv_after_a_successful_look_is_not_retried(self):
+        class Swap(Scripted):
+            def argv(self, pid):
+                return (EXE, '-p') if self.calls < 2 else (EXE, '-p', '--other')
+        c = Clock()
+        ops = Swap(c, [], 'ok')
+        r = L.launch(ops, clock=c, sleep=c.sleep)
+        self.assertEqual((r.status, r.code), ('STOP', 'IDENTITY_MISMATCH'))
+        self.assertEqual(len(ops.spawned), 1)
+
+    def test_wrong_program_is_never_retried_after_a_listing_recovery(self):
+        class Wrong(Scripted):
+            def executable(self, pid):
+                return '/usr/bin/sandbox-exec' if self.calls >= 2 else self.exe
+        c = Clock()
+        ops = Wrong(c, ['ok', 'raise'], 'ok')
+        r = L.launch(ops, clock=c, sleep=c.sleep)
+        self.assertEqual(r.status, 'STOP')
+        self.assertNotEqual(r.code, 'OK')
+        self.assertEqual(len(ops.spawned), 1)
+
+    def test_pins_and_admission_are_unchanged_by_the_recovery_path(self):
+        self.assertEqual(go(FakeOps(policy=b'x')).code, 'POLICY_INVALID')
+        self.assertEqual(go(FakeOps(adm=L.Admission('p', L.PINNED_POLICY_SHA256, '1' * 64))).code, 'ADMISSION_MISMATCH')
+
+    def test_a_stop_result_cannot_authorize_a_relaunch_and_a_fabricated_record_stays_invalid(self):
+        r, ops, c, issued = run_scripted([], default='raise')
+        self.assertEqual(r.status, 'STOP')
+        again = go(FakeOps(), prior=r.record)
+        self.assertEqual((again.status, again.code), ('STOP', 'RELAUNCH_NOT_ADMITTED'))
+        fake = L.LaunchRecord(pid=PID, start=START, executable=EXE, executable_sha256=EXE_ID.sha256,
+                              policy_sha256=L.PINNED_POLICY_SHA256, profile_identity='profile-A')
+        self.assertEqual(go(FakeOps(), prior=fake).code, 'RELAUNCH_NOT_ADMITTED')
+
+    def test_success_after_recovery_is_a_genuine_issued_record_usable_for_relaunch(self):
+        r, ops, c, issued = run_scripted(['raise'])
+        self.assertEqual(issued, 1)
+        again = go(FakeOps(), prior=r.record)
+        self.assertEqual((again.status, again.code), ('OK', 'OK'))
+
+
 class TimingTests(unittest.TestCase):
     def test_success_requires_a_real_stable_window(self):
         c = Clock()

@@ -185,25 +185,37 @@ def _observe(ops: Operations, pid: int, start: str) -> Result:
 
 def verify_process_tree(ops: Operations, pid: int, start: str, *, clock: Callable[[], float] = time.monotonic,
                         sleep: Callable[[float], None] = time.sleep) -> Result:
-    """Bounded monotonic window: the identical, fully sandboxed census must hold for MIN_STABLE_SECONDS."""
+    """Bounded monotonic window: the identical, fully sandboxed census must hold for MIN_STABLE_SECONDS.
+
+    Only an unstable OBSERVATION (``PROCESS_LISTING_FAILED``: a listing that raised, a malformed or not yet
+    readable census entry, or two looks that disagree) is reconsidered, and only inside the same deadline. Every
+    such failure discards the stability window, so OK always needs a fresh, complete, uninterrupted window.
+    Identity, sandbox, executable/argv, census-size and root-presence failures are never retried.
+    """
     begin = clock()
-    stable_since, last, pending = None, None, False
+    stable_since, last, pending, seen_ok, unstable = None, None, False, False, False
     for _ in range(int(VERIFY_DEADLINE_SECONDS / VERIFY_INTERVAL_SECONDS) + 2):   # also bounds a frozen clock
         result = _observe(ops, pid, start)
         now = clock()
         if result.status != "OK":
-            # The exec becomes visible shortly after spawn; only that state is retried.
-            if not (result.code == "EXEC_PENDING" and last is None):
-                return _stop("IDENTITY_MISMATCH", pid) if result.code == "EXEC_PENDING" else result
-            pending, stable_since = True, None
-        elif result.record.census != last:
-            last, stable_since = result.record.census, now
-        elif now - stable_since >= MIN_STABLE_SECONDS:
-            return result
+            if result.code == "PROCESS_LISTING_FAILED":
+                last, stable_since, unstable = None, None, True          # recoverable instability; window restarts
+            else:
+                # The exec becomes visible shortly after spawn; only that state is retried, and only before the
+                # first successful observation.
+                if not (result.code == "EXEC_PENDING" and not seen_ok):
+                    return _stop("IDENTITY_MISMATCH", pid) if result.code == "EXEC_PENDING" else result
+                pending, stable_since, unstable = True, None, False
+        else:
+            seen_ok, unstable = True, False
+            if result.record.census != last:
+                last, stable_since = result.record.census, now
+            elif now - stable_since >= MIN_STABLE_SECONDS:
+                return result
         if now - begin >= VERIFY_DEADLINE_SECONDS:
-            return _stop("IDENTITY_MISMATCH" if pending else "VERIFY_TIMEOUT", pid)
+            break
         sleep(VERIFY_INTERVAL_SECONDS)
-    return _stop("IDENTITY_MISMATCH" if pending else "VERIFY_TIMEOUT", pid)
+    return _stop("PROCESS_LISTING_FAILED" if unstable else ("IDENTITY_MISMATCH" if pending else "VERIFY_TIMEOUT"), pid)
 
 
 def launch(ops: Operations, *, prior: Optional[LaunchRecord] = None,
