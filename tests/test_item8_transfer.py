@@ -182,6 +182,123 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.tree(), before)
         self.assertFalse((self.tmp / 'j').exists())
 
+    # ---- duplicate JSON members in provenance.json are refused before any comparison or write ----
+    def _raw(self, src, text):
+        (src / 'provenance.json').write_text(text) if isinstance(text, str) else (src / 'provenance.json').write_bytes(text)
+
+    def _canon(self, src):
+        return json.loads((src / 'provenance.json').read_text())
+
+    def _assert_refused_before_write(self, src, code='SOURCE_PROVENANCE_INVALID', admit_variant=True):
+        with self.assertRaisesRegex(t.TransferRefused, code):
+            t.inspect_source(src, admit_variant=admit_variant)
+        before = self.tree()
+        with self.assertRaisesRegex(t.TransferRefused, code):
+            self.stage(src, admit_variant=admit_variant)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse((self.tmp / 'j').exists())
+        self.assertFalse((self.user / AD / t.ATTEMPT_MARKER).exists())
+
+    def test_duplicate_members_at_every_depth_and_order_are_refused_before_destination_mutation(self):
+        v = self._canon(self.var_src)
+        rid = 'plugin.video.redlight'
+        top = json.dumps(v)
+        def dup_top(key, value, first):
+            member = '%s: %s' % (json.dumps(key), json.dumps(value))
+            return ('{' + member + ', ' + top[1:]) if first else (top[:-1] + ', ' + member + '}')
+        cases = {}
+        for key in ('build_id', 'overlay_id', 'entry_id', 'status', 'profile', 'packages', 'variant', 'label',
+                    'software_fingerprint', 'capture_performed', 'overlay_values'):
+            cases['%s_forged_first' % key] = dup_top(key, 'forged', True)
+            cases['%s_forged_last' % key] = dup_top(key, 'forged', False)
+            cases['%s_identical' % key] = dup_top(key, v[key], False)
+        cases['packages_identical_object'] = dup_top('packages', v['packages'], True)
+        cases['escaped_key'] = top[:-1] + ', "build\\u005fid": "forged"}'
+        cases['escaped_key_first'] = '{"\\u0062uild_id": "forged", ' + top[1:]
+        pk = json.dumps(v['packages'])
+        one = json.dumps(v['packages'][rid])
+        ver = json.dumps(v['packages'][rid]['version']); sha = json.dumps(v['packages'][rid]['sha256'])
+        for name, repl in {
+            'pkg_id_dup_identical': pk[:-1] + ', %s: %s}' % (json.dumps(rid), one),
+            'pkg_id_dup_forged_last': pk[:-1] + ', %s: {"version": "9", "sha256": "0"}}' % json.dumps(rid),
+            'pkg_id_dup_forged_first': '{%s: {"version": "9", "sha256": "0"}, ' % json.dumps(rid) + pk[1:],
+            'pkg_id_escaped': pk[:-1] + ', "plugin.video.redl\\u0069ght": %s}' % one,
+        }.items():
+            cases[name] = top.replace(pk, repl, 1)
+        rec = json.dumps(v['packages'][rid])
+        for name, repl in {
+            'version_dup_identical': rec[:-1] + ', "version": %s}' % ver,
+            'version_dup_forged_last': rec[:-1] + ', "version": "9.9.9"}',
+            'version_dup_forged_first': '{"version": "9.9.9", ' + rec[1:],
+            'sha_dup_identical': rec[:-1] + ', "sha256": %s}' % sha,
+            'sha_dup_forged_last': rec[:-1] + ', "sha256": "%s"}' % ('0' * 64),
+            'sha_dup_forged_first': '{"sha256": "%s", ' % ('0' * 64) + rec[1:],
+        }.items():
+            cases[name] = top.replace(rec, repl, 1)
+        # whitespace/indent variations must not hide a duplicate
+        cases['pretty_printed_dup'] = json.dumps(dict(v), indent=4)[:-2] + ',\n    "build_id": "forged"\n}'
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(text, top)
+                src = self.copy_src(self.var_src)
+                self._raw(src, text)
+                self._assert_refused_before_write(src)
+
+    def test_duplicate_members_in_sentinel_provenance_are_refused(self):
+        b = self._canon(self.base_src)
+        top = json.dumps(b)
+        for name, text in {'entry_last': top[:-1] + ', "entry_id": "x"}', 'entry_identical': top[:-1] + ', "entry_id": %s}' % json.dumps(b['entry_id']),
+                           'first': '{"profile": "x", ' + top[1:],
+                           'pkg_nested': top.replace('"version"', '"version": "0", "version"', 1)}.items():
+            with self.subTest(name):
+                src = self.copy_src(self.base_src)
+                self._raw(src, text)
+                self._assert_refused_before_write(src, admit_variant=False)
+
+    def test_malformed_provenance_documents_fail_closed_with_sanitized_refusals(self):
+        b = json.dumps(self._canon(self.var_src))
+        for name, text in {'syntax': b[:-1], 'empty': '', 'list': '[]', 'string': '"x"', 'number': '1', 'null': 'null',
+                           'nan_value': b.replace('false', 'NaN', 1), 'infinity': b.replace('false', 'Infinity', 1),
+                           'bom': '\ufeff' + b, 'trailing': b + ' {}', 'invalid_utf8': b'\xff\xfe{}',
+                           'deep': '[' * 5000 + ']' * 5000}.items():
+            with self.subTest(name):
+                src = self.copy_src(self.var_src)
+                self._raw(src, text)
+                with self.assertRaises(t.TransferRefused) as ctx:
+                    t.inspect_source(src, admit_variant=True)
+                self.assertRegex(str(ctx.exception), 'SOURCE_PROVENANCE_(INVALID|INCONSISTENT)')
+        for name, rec in {'null_package': None, 'str_package': 'x', 'list_package': []}.items():
+            with self.subTest(name):
+                src = self.copy_src(self.var_src)
+                v = self._canon(src); v['packages']['plugin.video.redlight'] = rec
+                self._raw(src, json.dumps(v))
+                with self.assertRaisesRegex(t.TransferRefused, 'SOURCE_PROVENANCE_INCONSISTENT'):
+                    t.inspect_source(src, admit_variant=True)
+
+    def test_value_type_confusion_in_unique_documents_is_refused(self):
+        top = json.dumps(self._canon(self.var_src))
+        for name, text in {'inf_float_status': top.replace('"PENDING_INDEPENDENT_REVIEW"', '1e999'),
+                           'int_for_false': top.replace('"capture_performed": false', '"capture_performed": 0'),
+                           'int_for_false_runtime': top.replace('"runtime_performed": false', '"runtime_performed": 0.0'),
+                           'big_int_overlay_values': top.replace('"overlay_values": "', '"overlay_values": %s, "x": "' % ('9' * 400), 1),
+                           'unicode_lookalike_key': top.replace('"build_id"', '"build_i\\u0064"').replace('"build_i\\u0064"', '"buil\\u0064_id"', 1)
+                           .replace('"overlay_id"', '"overlay_\\u0131d"', 1)}.items():
+            with self.subTest(name):
+                self.assertNotEqual(text, top)
+                src = self.copy_src(self.var_src)
+                self._raw(src, text)
+                with self.assertRaisesRegex(t.TransferRefused, 'SOURCE_PROVENANCE_(INVALID|INCONSISTENT)'):
+                    t.inspect_source(src, admit_variant=True)
+
+    def test_equivalent_canonical_json_spellings_are_still_admitted(self):
+        for base_src, kw in ((self.var_src, dict(admit_variant=True)), (self.base_src, {})):
+            v = self._canon(base_src)
+            for text in (json.dumps(v), json.dumps(v, indent=4) + '\n', json.dumps(v, sort_keys=True, separators=(',', ':')),
+                         json.dumps(dict(reversed(list(v.items()))), indent=1)):
+                src = self.copy_src(base_src)
+                self._raw(src, text)
+                self.assertTrue(t.inspect_source(src, **kw)['policy'])
+
     def test_forged_sentinel_provenance_is_refused(self):
         for fields in (dict(label='x'), dict(profile='other'), dict(packages={}), dict(packages=_DROP),
                        dict(status='APPROVED'), dict(variant='mdblist.user'), dict(build_id=base.BUILD)):

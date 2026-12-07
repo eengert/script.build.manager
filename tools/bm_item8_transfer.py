@@ -312,6 +312,25 @@ def _snapshot(source):
     return files
 
 
+def _unique_members(pairs):
+    """object_pairs_hook: refuse a repeated member name at any depth (names are already unescaped)."""
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError('duplicate member')
+        out[key] = value
+    return out
+
+
+def _refuse_constant(_name):
+    raise ValueError('non-finite constant')
+
+
+def _load_provenance(raw):
+    """Strict UTF-8 JSON with no duplicate members and no NaN/Infinity; anything else raises."""
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_members, parse_constant=_refuse_constant)
+
+
 def _provenance_matches(provenance, policy, expected):
     """Exact match of the provenance record against identities regenerated from the pinned definitions.
 
@@ -349,7 +368,7 @@ def inspect_source(source, *, admit_variant=False):
             _refuse('SOURCE_NOT_CANONICAL')
         files.pop(rel, None)
     try:
-        provenance = json.loads(files.pop('provenance.json'))
+        provenance = _load_provenance(files.pop('provenance.json'))
     except Exception:
         _refuse('SOURCE_PROVENANCE_INVALID')
     policies = ['sentinel'] + (['variant'] if admit_variant else [])
