@@ -30,6 +30,15 @@ def _settle_presentation(presentation, frozen_result) -> None:
         pass
 
 
+def _recover_deferred_reservations() -> None:
+    """After backend startup recovery: resolve reservations that waited on it (never raises)."""
+    try:
+        from resources.lib.completion_presentation import recover_deferred_reservations
+        recover_deferred_reservations()
+    except Exception:
+        pass
+
+
 def _gui_ready(xbmc, xbmcgui) -> bool:
     """Home window active and no modal dialog (Kodi 21: HasActiveModalDialog / HasVisibleModalDialog)."""
     return (xbmcgui.getCurrentWindowId() == 10000
@@ -128,6 +137,9 @@ def main() -> None:
                 "[script.build.manager] BM-022 startup/resume unavailable",
                 xbmc.LOGERROR,
             )
+        # Backend startup recovery (including publication recovery) is done: resolve the
+        # reservations that waited on it so their outcome is presentable in THIS startup.
+        _recover_deferred_reservations()
     except Exception:  # Kodi must retain a bounded, fail-closed service.
         xbmc.log("[script.build.manager] BM-020C startup/resume unavailable", xbmc.LOGERROR)
         return

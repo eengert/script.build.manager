@@ -302,7 +302,8 @@ class RestartAuthorityTests(RestartBase):
         result = auth.dispatch(restart_action.RESTART_APP, boundary, execute)
         self.assertEqual((result.requested, seen), (True, {"replaced": False}))
         self.assertEqual(self.store.inspect(), held())        # and the lock is released afterwards
-        self.assertTrue(self.store.locked().__enter__() is not None)
+        with self.store.locked():                                 # ... and the lock is free again
+            pass
 
     def test_a_busy_owner_is_a_competing_operation_and_blocks_dispatch(self):
         self.store.create(held())
@@ -782,6 +783,7 @@ class PresentationOwnership(TempCase):
             self.assertFalse(during)
         proc.kill()
         proc.wait()
+        proc.stdout.close()
         with self.store.claim() as after:
             self.assertTrue(after)
 
@@ -1238,6 +1240,262 @@ def _fake_library(*, journal, applied, unresolved=False, skipped=False):
     record = SimpleNamespace(resolution=InstallResolution.SKIPPED if skipped else InstallResolution.EXACT)
     library._resolution.return_value = SimpleNamespace(records=(record,))
     return library
+
+
+class SessionInitialization(TempCase):
+    """Codex 1: Kodi session initialization is atomic across independent interpreter contexts."""
+
+    class Window:
+        """A shared global window whose first read by thread 'A' can be stalled (Codex's interleaving)."""
+        def __init__(self, preset=""):
+            self.properties = {"script.build.manager.kodi_session_id": preset} if preset else {}
+            self.a_read, self.a_go = threading.Event(), threading.Event()
+            self.stall = False
+
+        def getProperty(self, key):
+            value = self.properties.get(key, "")
+            if self.stall and threading.current_thread().name == "A" and not self.a_read.is_set():
+                self.a_read.set()
+                self.a_go.wait(5)                        # A has read the property, then stalls
+            return value
+
+        def setProperty(self, key, value):
+            self.properties[key] = value
+
+    def get(self, window, token, lock_path=None):
+        from resources.lib.session import get_current_kodi_session_id
+        return get_current_kodi_session_id(window=window, token_factory=lambda: token, lock_path=lock_path)
+
+    def exact_codex_interleaving(self, lock_path):
+        window = self.Window()
+        window.stall = True
+        out = {}
+        a = threading.Thread(name="A", target=lambda: out.setdefault("a", self.get(window, SESSION_OLD, lock_path)))
+        a.start()
+        self.assertTrue(window.a_read.wait(5))            # interpreter A read the (empty) property
+        b = threading.Thread(name="B", target=lambda: out.setdefault("b", self.get(window, SESSION_NEW, lock_path)))
+        b.start()                                         # interpreter B initializes... or must wait for A
+        time.sleep(0.2)
+        window.a_go.set()
+        a.join(5)
+        b.join(5)
+        return window, out
+
+    def test_codex_interleaving_both_callers_obtain_one_established_identity(self):
+        for lock_path in (None, str(self.root / "kodi_session.lock")):          # seam lock and the cross-context file lock
+            with self.subTest(lock="file" if lock_path else "seam"):
+                window, out = self.exact_codex_interleaving(lock_path)
+                self.assertEqual(out["a"], out["b"])
+                self.assertEqual(window.properties["script.build.manager.kodi_session_id"], out["a"])
+
+    def test_the_live_reservation_survives_recovery_after_the_race(self):
+        """Through the production initialization and reservation-recovery paths."""
+        from resources.lib.session import get_current_kodi_session_id
+        window = self.Window()
+        window.stall = True
+        out = {}
+        a = threading.Thread(name="A", target=lambda: out.setdefault("a", self.get(window, SESSION_OLD)))
+        a.start()
+        window.a_read.wait(5)
+        store = PresentationStore(self.root)
+        b_session = {}
+        def interpreter_b():
+            b_session["id"] = self.get(window, SESSION_NEW)
+            ResultRecorder(store, session=lambda: b_session["id"]).reserve(ENTRY, PROFILE)   # an ACTIVE completion
+        b = threading.Thread(name="B", target=interpreter_b)
+        b.start()
+        time.sleep(0.2)
+        window.a_go.set()
+        a.join(5)
+        b.join(5)
+        startup_session = get_current_kodi_session_id(window=window)           # a startup in the same process
+        self.assertEqual(startup_session, b_session["id"])
+        store.recover_reservations(startup_session, None, lambda op, target: None)
+        self.assertEqual([(e.state, e.outcome) for e in store.read()], [("reserved", "unconfirmed")])
+        self.assertEqual(sum(1 for e in store.read() if e.state == "pending"), 0)    # no unconfirmed + complete pair
+
+    def test_independent_interpreters_all_obtain_the_same_identity(self):
+        shared = self.root / "window.json"
+        shared.write_text("{}")
+        code = ("import sys, json, time, uuid; sys.path.insert(0, %r)\n"
+                "from resources.lib.session import get_current_kodi_session_id\n"
+                "class W:\n"
+                "    def getProperty(self, k):\n"
+                "        with open(sys.argv[1]) as f: return json.load(f).get(k, '')\n"
+                "    def setProperty(self, k, v):\n"
+                "        with open(sys.argv[1]) as f: d = json.load(f)\n"
+                "        d[k] = v\n"
+                "        with open(sys.argv[1], 'w') as f: json.dump(d, f)\n"
+                "def factory():\n"
+                "    time.sleep(0.1)\n"
+                "    return str(uuid.uuid4())\n"
+                "print(get_current_kodi_session_id(window=W(), token_factory=factory, lock_path=sys.argv[2]))\n"
+                % str(Path(__file__).resolve().parents[1]))
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(shared), str(self.root / "kodi_session.lock")],
+                                  stdout=subprocess.PIPE) for _ in range(6)]
+        ids = {p.communicate(timeout=60)[0].strip() for p in procs}
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(ids, {json.loads(shared.read_text())["script.build.manager.kodi_session_id"].encode()})
+
+    def test_an_established_identity_is_never_overwritten_and_needs_no_lock(self):
+        from resources.lib.transaction import TransactionLock
+        window = self.Window(preset=SESSION_OLD)
+        lock_path = str(self.root / "kodi_session.lock")
+        holder = TransactionLock(lock_path)
+        holder.acquire()
+        try:
+            self.assertEqual(self.get(window, SESSION_NEW, lock_path), SESSION_OLD)
+        finally:
+            holder.release()
+        self.assertEqual(window.properties["script.build.manager.kodi_session_id"], SESSION_OLD)
+
+    def test_a_genuine_process_restart_gets_a_new_identity_and_a_malformed_value_is_replaced(self):
+        self.assertNotEqual(self.get(self.Window(), SESSION_OLD), self.get(self.Window(), SESSION_NEW))
+        window = self.Window(preset="not-a-uuid")
+        self.assertEqual(self.get(window, SESSION_NEW), SESSION_NEW)
+
+    def test_contention_or_lock_failure_never_fabricates_an_identity(self):
+        from resources.lib import session as session_module
+        from resources.lib.session import SessionIdentityError
+        from resources.lib.transaction import TransactionLock
+        lock_path = str(self.root / "kodi_session.lock")
+        holder = TransactionLock(lock_path)
+        holder.acquire()
+        window = self.Window()
+        try:
+            with patch.object(session_module, "_LOCK_ATTEMPTS", 3), patch.object(session_module, "_LOCK_PAUSE", 0):
+                with self.assertRaises(SessionIdentityError):
+                    self.get(window, SESSION_OLD, lock_path)
+        finally:
+            holder.release()
+        self.assertEqual(window.properties, {})                       # nothing authoritative was invented
+        blocked = str(self.root / "kodi_session.lock" / "child.lock")       # the parent is a file: unusable
+        with self.assertRaises(SessionIdentityError):
+            self.get(self.Window(), SESSION_OLD, blocked)
+        modules = {"xbmcgui": SimpleNamespace(Window=lambda _id: self.Window())}        # production path, no profile dir
+        with patch.dict(sys.modules, modules), patch.object(session_module, "_default_lock_path", return_value=None):
+            with self.assertRaises(SessionIdentityError):
+                session_module.get_current_kodi_session_id()
+
+    def test_session_lock_is_a_leaf_that_cannot_deadlock_with_other_locks(self):
+        """Holding the presentation, claim and transaction locks never blocks session initialization."""
+        store = PresentationStore(self.root)
+        frozen = FrozenInstallStore(self.root / "frozen")
+        done = {}
+        def init():
+            done["id"] = self.get(self.Window(), SESSION_NEW, str(self.root / "kodi_session.lock"))
+        with store._guard(), store.claim(), frozen.locked():
+            worker = threading.Thread(target=init)
+            worker.start()
+            worker.join(5)
+        self.assertEqual(done.get("id"), SESSION_NEW)
+        # and nothing is acquired while the session lock is held
+        from resources.lib.transaction import TransactionLock
+        acquired = []
+        real = TransactionLock.acquire
+        window = self.Window()
+        def factory():
+            acquired.append(sorted(Path(p).name for p in self.root.glob("*.lock")))
+            return SESSION_OLD
+        with patch.object(TransactionLock, "acquire", autospec=True,
+                          side_effect=lambda lock: (acquired.append(Path(lock.path).name), real(lock))[1]):
+            from resources.lib.session import get_current_kodi_session_id
+            get_current_kodi_session_id(window=window, token_factory=factory, lock_path=str(self.root / "kodi_session.lock"))
+        self.assertEqual([a for a in acquired if isinstance(a, str)], ["kodi_session.lock"])
+
+
+class DeferredPublicationRecovery(ServiceBase):
+    """Codex 2: a publication-pending reservation resolves in the SAME startup, after backend recovery."""
+
+    OP_TXN = staticmethod(lambda op, phase: transaction(phase, transaction_id=op))
+
+    def run_publication_startup(self, *, session=SESSION_NEW, journal=True, unresolved=False,
+                                recovery="completes", ok_answers=(True,), skip_second_recovery=False):
+        token = self.presentation.reserve(TARGET, SESSION_OLD)
+        op = operation_id(token)
+        self.store.create(self.OP_TXN(op, FrozenInstallPhase.PUBLICATION_PENDING))
+        candidate = _assoc(ENTRY, PROFILE, "d" * 64)
+        library = _fake_library(journal=_journal(op, candidate, "acknowledged") if journal else None,
+                                applied=candidate, unresolved=unresolved)
+        order = []
+        def backend_recovery(**kwargs):
+            order.append("backend-publication-recovery")
+            if recovery == "completes":
+                self.store.transaction_path.unlink()               # publication recovery finished and cleared it
+                return FrozenInstallResult("complete")
+            return FrozenInstallResult("needs_attention", code="APPLIED_PUBLICATION_PENDING")
+        real_recover = PresentationStore.recover_reservations
+        def spy(store_self, *args, **kwargs):
+            order.append("reservation-recovery")
+            return real_recover(store_self, *args, **kwargs)
+        patches = [patch("resources.lib.build_library.authoritative_build_library", return_value=library),
+                   patch.object(PresentationStore, "recover_reservations", spy)]
+        if skip_second_recovery:                                    # the service dies right after backend recovery
+            patches.append(patch("resources.lib.completion_presentation.recover_deferred_reservations"))
+        self.library = library
+        modules, shown, _ = kodi_stubs(session=session, ok_answers=ok_answers)
+        self.frozen = Mock(side_effect=backend_recovery)
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for item in [patch.dict(sys.modules, modules),
+                         patch("resources.lib.frozen_install.run_frozen_install_startup", self.frozen)] + patches:
+                stack.enter_context(item)
+            runpy.run_path(str(SERVICE))
+        return shown, order
+
+    def test_exact_pre_hook_publication_recovery_settlement_sequence_presents_in_the_same_startup(self):
+        shown, order = self.run_publication_startup()
+        self.assertEqual(order, ["reservation-recovery", "backend-publication-recovery", "reservation-recovery"])
+        self.assertEqual(shown, [(STRINGS[33030], STRINGS[33036])])      # a verified terminal result, this startup
+        self.assertEqual(self.entries(), [])                               # acknowledged: consumed
+        self.assertEqual(self.frozen.call_count, 1)                        # no duplicate operation execution
+
+    def test_a_still_unresolved_publication_remains_deferred(self):
+        shown, _ = self.run_publication_startup(recovery="unresolved")
+        self.assertEqual(shown, [])
+        self.assertEqual([(e["state"], e["outcome"]) for e in self.entries()], [("reserved", "unconfirmed")])
+
+    def test_uncertain_outcomes_never_become_fabricated_success(self):
+        for name, kwargs in (("no-journal", dict(journal=False)), ("unresolved-publication", dict(unresolved=True))):
+            with self.subTest(name):
+                self.store.transaction_path.unlink() if self.store.transaction_path.exists() else None
+                self.presentation.discard()
+                shown, _ = self.run_publication_startup(**kwargs)
+                self.assertEqual(shown, [(STRINGS[33035], STRINGS[33041])])
+                self.assertNotIn(STRINGS[33036], json.dumps(shown))
+
+    def test_same_session_reservations_are_untouched(self):
+        shown, _ = self.run_publication_startup(session=SESSION_OLD)
+        self.assertEqual(shown, [])
+        self.assertEqual([e["state"] for e in self.entries()], ["reserved"])
+
+    def test_interruption_before_the_second_recovery_is_resolved_by_the_next_startup(self):
+        shown, _ = self.run_publication_startup(skip_second_recovery=True)
+        self.assertEqual((shown, [e["state"] for e in self.entries()]), ([], ["reserved"]))
+        modules, shown, _ = kodi_stubs(session="cccccccc-cccc-4ccc-8ccc-cccccccccccc", ok_answers=(True,))
+        with patch.dict(sys.modules, modules), \
+             patch("resources.lib.build_library.authoritative_build_library", return_value=self.library), \
+             patch("resources.lib.frozen_install.run_frozen_install_startup", return_value=None):
+            runpy.run_path(str(SERVICE))
+        self.assertEqual(shown, [(STRINGS[33030], STRINGS[33036])])          # the verified outcome, never lost
+        self.assertEqual(self.entries(), [])
+
+    def test_no_duplicate_result_on_the_following_startup(self):
+        self.run_publication_startup()
+        modules, shown, _ = kodi_stubs(session=SESSION_NEW)
+        with patch.dict(sys.modules, modules), patch("resources.lib.frozen_install.run_frozen_install_startup",
+                                                     return_value=None):
+            runpy.run_path(str(SERVICE))
+        self.assertEqual((shown, self.entries()), ([], []))
+
+    def test_recovery_hook_never_raises_and_touches_nothing_without_reservations(self):
+        from resources.lib.completion_presentation import recover_deferred_reservations
+        recover_deferred_reservations(self.presentation, FrozenInstallStore(self.root / "tx"), lambda *a: None, lambda: SESSION_NEW)
+        self.assertEqual(self.presentation.read(), [])
+        self.presentation.reserve(TARGET, SESSION_OLD)
+        with patch.object(PresentationStore, "_guard", side_effect=PresentationUnavailable("down")):
+            recover_deferred_reservations(self.presentation, FrozenInstallStore(self.root / "tx"), lambda *a: None, lambda: SESSION_NEW)
+        self.assertEqual([e.state for e in self.presentation.read()], ["reserved"])
 
 
 class CompositionRoots(unittest.TestCase):

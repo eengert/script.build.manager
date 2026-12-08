@@ -563,6 +563,32 @@ def begin_if_continuing(store: Optional[PresentationStore] = None, transaction_s
         return ContinuationTracker(store, baseline, False) if awaiting else None
 
 
+def recover_deferred_reservations(store: Optional[PresentationStore] = None, transaction_store=None,
+                                  evidence: Optional[Callable[[str, str], Optional[str]]] = None,
+                                  session: Optional[Callable[[], str]] = None) -> None:
+    """Re-evaluate reservations the pre-continuation hook deferred, AFTER backend startup recovery.
+
+    A previous-session reservation whose transaction was still ``publication_pending`` is left
+    reserved by :func:`begin_if_continuing`. The backend's own startup recovery then resolves
+    that publication; this runs after it (and before results are selected for presentation) so a
+    newly verified outcome is presentable during the SAME startup. It applies exactly the same
+    operation-bound evidence rules: a still-unresolved publication stays deferred, an outcome
+    that cannot be proven becomes ``unconfirmed`` (never success), and a reservation of the
+    running session is never touched. It reads the transaction record and writes only
+    presentation state. Never raises.
+    """
+    try:
+        from resources.lib.frozen_install import FrozenInstallStore
+        store = store or PresentationStore()
+        if not any(e.state == STATE_RESERVED for e in store.read()):
+            return
+        transaction = (transaction_store or FrozenInstallStore(create=False)).inspect()
+        store.recover_reservations((session or default_session)(), transaction,
+                                   evidence or default_completion_evidence)
+    except Exception:
+        pass
+
+
 def further_restart_required(baseline: Optional[ContinuationBaseline], result) -> bool:
     """True only when the continuation durably established a NEW restart boundary.
 
