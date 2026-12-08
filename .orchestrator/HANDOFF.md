@@ -1,4 +1,45 @@
-# Current Handoff — Build Manager Manual Mode (refreshed 2026-11-20)
+# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-08)
+
+## December 8 checkpoint — AUTHORITATIVE: beta exit reconciliation (documentation only)
+
+Head `ebad21351fbe8ca02e4ce4fc2e05ca95f4d43a20` on `agent/claude`, local and unpushed, nothing integrated into `matrix`. This section supersedes the November 24 "nothing is qualified" and "next technical task" text below and the stale "Next step" section at the end of this file.
+
+### Supervisor acceptance decisions (2026-12-08)
+
+- Accepted: the December 8 D-034 controlled native Red Light restoration; the restart/completion UX implementation (`cb638e1` through `73cf24d`); all independent offline reviews; Eric's firsthand successful interactive UX demonstration; the offline terminal verification and AF3 restoration of the follow-up attempt.
+- The follow-up controlled native UX attempt remains **NOT PASS as a protocol-qualified run**. Keep accepted interactive UX behavior distinct from controlled runtime qualification. Do not repeat the Red Light installation.
+- Recorded deviations in that attempt: (1) Eric manually relaunched Kodi instead of the persistent controller performing the authorized relaunch; (2) Eric confirmed he opened the normal Kodi.app (about 17:00) before the Test.app relaunch; (3) Claude listed modification times in the normal Kodi profile directory (read-only, names and mtimes only, no contents). Normal Kodi and its profile stay strictly off-limits, including read-only metadata inspection. The second run's log has no network lines, which does not prove network isolation. AF3 was quarantined and restored, verified against the journal and the independent backup, with all evidence retained. Evidence: `/Users/eengert/Documents/Kodi/qualification-inputs/d034-ux-*-20261208/`.
+
+### Eight-item matrix (details in the task report)
+
+| # | Item | Disposition |
+|---|------|-------------|
+| 1 | Clean trustworthy candidate | OUTSTANDING |
+| 2 | Supported restart/resume/recovery | PARTIAL |
+| 3 | Frozen install/artifact truth | PARTIAL (accepted backend evidence, needs candidate binding) |
+| 4 | Configuration/skin/private resources | PASS (Red Light D-034 accepted by Supervisor) |
+| 5 | Truthful final validation | PARTIAL (accepted backend evidence, needs candidate binding) |
+| 6 | Second reconciliation | PARTIAL (accepted backend evidence, needs candidate binding) |
+| 7 | No harmful residual state | PARTIAL |
+| 8 | Complete user-facing workflow | PARTIAL |
+
+### Limitations
+
+- Evidence is spread across candidates: `4a02b833` (backend baseline, second reconciliation), `a6f4dab`/`7b625cc` (October live UI paths), `9f686dc` (November 16 Create/Install/Verify), the staged `73cf24d8` product (December Red Light and UX). About 60 product files changed after `7b625cc`, including the November UI redesign and the December restart/completion UX. No single exact candidate carries all evidence.
+- Live restart/resume demonstrations other than the D-034 Red Light scenario stay deferred (D-030). Advanced interrupted-Create recovery stays post-beta (D-029).
+- The December 8 completion dialog's title, text and OK were not captured by the controlled run; the Exit Kodi action is known from Eric's report. Normal Kodi activity on December 8 means the real profile's state cannot be asserted by Claude.
+- Item 8's October live proofs ran on older UI; the Estuary pass and second-run/no-op presentation on one final candidate are not recorded. The November 23 repository install test (`.qualification-evidence/bm-repo-install-test-20261123/`) holds a crash report and no recorded verdict here. The November 12 full-suite run on `afb774b` was FAIL (classified as environment-blocked, order-sensitive and one stale expectation, no product regression identified); the current baseline (3156 tests; the same 2 failures, 4 keychain errors, 5 skips) is environmental and recorded in memory notes.
+- Publication to the Eengert Repository and repository-distributed qualification: not done, not authorized.
+
+### Remaining mandatory work, in order
+
+1. Designate and freeze one beta candidate commit; record its tree identity and re-run the full suite once, classifying known environmental failures.
+2. Re-bind accepted evidence: one reviewed table mapping items 2, 3, 5, 6, 7 to the frozen candidate (unchanged product bytes versus changed bytes), with a native re-run only where product bytes changed on the exercised path.
+3. One native Test.app pass of the final candidate over Create, Install, Update/Repair, Status, Settings, Help, Estuary, error states and a second-run/no-op, for item 8.
+4. Resolve the November 23 repository install test outcome; then the Eengert Repository package build, publication (separately authorized) and install/update qualification in portable Test.app.
+5. Supervisor acceptance of item 8; only then, a separately authorized normal Kodi/Shield task.
+
+Post-beta or optional: a protocol-qualified repeat of the restart UX run (only if Supervisor wants it as a controlled result), qualification-infrastructure maintenance, D-030 restart demonstrations, D-029 recovery.
 
 ## November 24 checkpoint — Red Light restoration is a pre-beta requirement (D-034)
 
@@ -153,9 +194,9 @@ Offline Update / Repair chain: `866080ef9d687879fdcb02efa480e34ae34dff99`, `326e
 - No push, release, force-push, or history rewrite without explicit authorization. The only standing exception is the agent-switch push in D-026.
 - Do not expose credentials, tokens, private overlay values, or secrets.
 
-## Next step
+## Next step (superseded by the December 8 checkpoint above)
 
-The next project task is to reassess remaining beta exit gaps under D-030. ChatGPT chooses the next bounded task and names its blocker. Open decisions for Eric and ChatGPT:
+Historical: the next project task is to reassess remaining beta exit gaps under D-030. ChatGPT chooses the next bounded task and names its blocker. Open decisions for Eric and ChatGPT:
 
 - when and how to integrate into `matrix`.
 
