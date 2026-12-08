@@ -208,6 +208,27 @@ class RepairWorkflowTests(unittest.TestCase):
             resolution_choices={}, interactive=False)
         self.ui.repair_message.assert_called_with(32809)
 
+    def test_terminal_results_are_recorded_before_presentation_and_nonterminal_never(self):
+        from unittest.mock import call
+        for outcome, record in (('complete', 'complete'), ('needs_attention', 'needs_attention'), ('failed', 'failed')):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.ui.repair_approve.return_value = True
+                self.coordinator.install_target.return_value = FrozenInstallResult(outcome)
+                order = Mock()
+                order.attach_mock(self.ui.record_terminal_result, 'record')
+                order.attach_mock(self.ui.repair_message, 'message')
+                self.run_flow()
+                self.assertEqual(order.mock_calls[0], call.record(record))
+                self.assertEqual(order.mock_calls[1][0], 'message')
+        for outcome in ('awaiting_restart', 'cancelled'):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.ui.repair_approve.return_value = True
+                self.coordinator.install_target.return_value = FrozenInstallResult(outcome)
+                self.run_flow()
+                self.ui.record_terminal_result.assert_not_called()
+
     def test_declined_or_unconfirmed_changes_never_validate_or_execute(self):
         self.ui.repair_approve.return_value = False
         self.run_flow()

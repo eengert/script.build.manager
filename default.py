@@ -56,10 +56,13 @@ def main():
         def repair_provider():
             from resources.lib.update_repair_workflow import runtime_update_repair_workflow
             return runtime_update_repair_workflow()
+        from resources.lib.restart_action import RestartService
+        from resources.lib.completion_presentation import ResultRecorder
         busy = background_busy(xbmcgui, addon.getLocalizedString(32101))
         NativeDialogs(addon, xbmcgui.Dialog(), xbmc.sleep, status_provider(xbmc),
                       create_provider=runtime_create_workflow, busy=busy, install_provider=install_provider,
-                      repair_provider=repair_provider).run()
+                      repair_provider=repair_provider, restart_service=RestartService(),
+                      result_recorder=ResultRecorder()).run()
     except Exception:
         # Never expose runtime exceptions or private settings in fallback text.
         xbmcgui.Dialog().ok(addon.getLocalizedString(32126),

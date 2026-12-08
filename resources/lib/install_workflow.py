@@ -113,8 +113,24 @@ class InstallWorkflow:
                 emit('install.coordinator_result')
                 return result
             result = call('install.execution_wrapper', lambda: ui.execute_install(execute))
+            outcome = terminal_outcome(result, target)
+            if outcome is not None:
+                call('install.result_record', lambda: ui.record_terminal_result(outcome))
             call('install.result_presentation', lambda: ui.install_message(result_message(result, target)))
             return
+
+
+def terminal_outcome(result, target, *, exceptions=False):
+    """The durable presentation outcome of a finished attempt, or None while it is not terminal.
+
+    Restart-required, cancelled and user-resolution results are not terminal and are never
+    recorded as a result.
+    """
+    if result.outcome == 'complete':
+        return 'partial' if (target.choices or exceptions) else 'complete'
+    if result.outcome in ('needs_attention', 'failed'):
+        return result.outcome
+    return None
 
 
 def result_message(result, target):

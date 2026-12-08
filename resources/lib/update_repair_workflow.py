@@ -11,7 +11,8 @@ as blocked before Apply and never worked around.
 """
 from resources.lib.build_library import LibraryInstallTarget
 from resources.lib.frozen_resolution import InstallResolution, ResolutionChoice
-from resources.lib.install_workflow import result_message, runtime_library_services, settle_library_plan
+from resources.lib.install_workflow import (
+    result_message, runtime_library_services, settle_library_plan, terminal_outcome)
 from resources.lib.plan_model import PlanState
 from resources.lib.ui import repair_view as view
 
@@ -150,6 +151,10 @@ class UpdateRepairWorkflow:
             if result.outcome == 'complete' and (choices or _accepted_exceptions(target)):
                 # Accepted skips carried from the applied outcome are exceptions too.
                 message = view.S_COMPLETE_WITH_EXCEPTIONS
+            outcome = terminal_outcome(result, target,
+                                       exceptions=message == view.S_COMPLETE_WITH_EXCEPTIONS)
+            if outcome is not None:
+                ui.record_terminal_result(outcome)
             ui.repair_message(message)
             return result
 

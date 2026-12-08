@@ -1231,3 +1231,92 @@ msgstr ""
 msgctxt "#32818"
 msgid "WARNING: Applying a build can overwrite your current Kodi configuration. Review the proposed changes before continuing."
 msgstr ""
+
+# Restart Required and persistent completion dialogs
+msgctxt "#33020"
+msgid "Restart Required"
+msgstr ""
+
+msgctxt "#33021"
+msgid "Kodi needs to restart to finish installing your build. Build Manager will continue when Kodi reopens."
+msgstr ""
+
+msgctxt "#33022"
+msgid "Kodi needs to restart to finish updating or repairing your build. Build Manager will continue when Kodi reopens."
+msgstr ""
+
+msgctxt "#33023"
+msgid "Restart Later"
+msgstr ""
+
+msgctxt "#33024"
+msgid "Restart Now"
+msgstr ""
+
+msgctxt "#33025"
+msgid "Exit Kodi"
+msgstr ""
+
+msgctxt "#33026"
+msgid "Kodi cannot restart itself on this device. Choose Exit Kodi, then open Kodi again."
+msgstr ""
+
+msgctxt "#33027"
+msgid "Close Kodi completely, then open it again. Build Manager will continue when Kodi reopens. This operation is not complete until then."
+msgstr ""
+
+msgctxt "#33028"
+msgid "Kodi could not be closed automatically. Close Kodi completely, then open it again. Build Manager will continue when Kodi reopens."
+msgstr ""
+
+msgctxt "#33030"
+msgid "Build Applied"
+msgstr ""
+
+msgctxt "#33031"
+msgid "No Changes Needed"
+msgstr ""
+
+msgctxt "#33032"
+msgid "Build Partly Applied"
+msgstr ""
+
+msgctxt "#33033"
+msgid "Build Could Not Be Applied"
+msgstr ""
+
+msgctxt "#33034"
+msgid "Build Manager Needs Attention"
+msgstr ""
+
+msgctxt "#33035"
+msgid "Result Not Confirmed"
+msgstr ""
+
+msgctxt "#33036"
+msgid "Your build has been applied and verified. All required software and configuration have been applied."
+msgstr ""
+
+msgctxt "#33037"
+msgid "Your Kodi already matched this build. No changes were needed."
+msgstr ""
+
+msgctxt "#33038"
+msgid "Your build was applied and verified with the reviewed exceptions. It may differ from the captured build."
+msgstr ""
+
+msgctxt "#33039"
+msgid "The build could not be applied safely. Open Build Status to check what needs attention."
+msgstr ""
+
+msgctxt "#33040"
+msgid "The operation needs attention. Open Build Status for a fresh check."
+msgstr ""
+
+msgctxt "#33041"
+msgid "Build Manager could not confirm the result of the last operation. Open Build Status to check your Kodi."
+msgstr ""
+
+msgctxt "#33029"
+msgid "Kodi needs to restart again to finish applying your build. Build Manager will continue when Kodi reopens."
+msgstr ""

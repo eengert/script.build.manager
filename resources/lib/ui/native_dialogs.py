@@ -11,9 +11,11 @@ from resources.lib.ui.status_view import (
 )
 from resources.lib.failure_diagnostics import call, emit
 from resources.lib.plan_model import PlanState
+S_RESTART_PENDING = 32810    # "Kodi must be fully closed and reopened to continue this operation."
 
 class NativeDialogs:
-    def __init__(self, addon, dialog, settle, status_provider=None, create_provider=None, busy=None, install_provider=None, repair_provider=None, create_dialogs=None, main_select=None):
+    def __init__(self, addon, dialog, settle, status_provider=None, create_provider=None, busy=None, install_provider=None, repair_provider=None, create_dialogs=None, main_select=None,
+                 restart_service=None, result_recorder=None):
         self.addon = addon
         self.dialog = dialog
         self.settle = settle
@@ -26,6 +28,9 @@ class NativeDialogs:
         self.create_dialogs = create_dialogs
         self.main_selection = 0
         self.help_selection = 0
+        self.restart_service = restart_service      # injected: capability() / request(capability)
+        self.result_recorder = result_recorder      # injected: record(outcome) / acknowledge(token)
+        self._inflight = None
 
     def text(self, identifier):
         return self.addon.getLocalizedString(identifier)
@@ -292,8 +297,74 @@ class NativeDialogs:
 
     # Install presentation keeps all target/review/lifecycle state in the workflow.
     def install_message(self, string_id):
-        self.dialog.ok(self.text(32101), self.text(string_id))
+        if string_id == S_RESTART_PENDING:
+            return self.restart_required('install')
+        self._present_ok(self.text(32101), self.text(string_id))
+
+    def record_terminal_result(self, outcome):
+        """Durably record an immediate terminal result BEFORE its dialog is shown.
+
+        The same presentation store used after a restart is reused (through the injected
+        recorder). If Kodi exits before an explicit OK, the result is presented at the next
+        startup instead of being lost. A persistence failure never blocks, changes or
+        repeats the finished operation.
+        """
+        self._inflight = None
+        try:
+            if self.result_recorder is not None:
+                self._inflight = self.result_recorder.record(outcome)
+        except Exception:
+            self._inflight = None
+
+    def _present_ok(self, heading, body):
+        token, self._inflight = self._inflight, None
+        answer = self.dialog.ok(heading, body)
+        if answer is True and token is not None:
+            # Only an explicit OK (Dialog.ok returns False for Back, dismissal and shutdown).
+            try:
+                self.result_recorder.acknowledge(token)
+            except Exception:
+                pass            # stays pending; shown again, never repeats the operation
         self.settle(200)
+
+    def restart_required(self, kind):
+        """Actionable Restart Required dialog for Install (``install``), Update / Repair
+        (``repair``) or a further restart during continuation (``continue``).
+
+        Restart Later, Back and any failure leave the transaction, activation hold and
+        continuation untouched, and Restart Later holds the initial focus. The action is
+        requested only through the injected reviewed service, which first re-proves that
+        the restart is durably pending.
+        """
+        heading = self.text(33020)
+        service = self.restart_service
+        try:
+            capability = service.capability() if service is not None else 'manual'
+        except Exception:
+            capability = 'manual'
+        if capability not in ('restart_app', 'exit_kodi'):
+            self.dialog.ok(heading, self.text(33027))
+            self.settle(200)
+            return
+        body = self.text({'install': 33021, 'repair': 33022}.get(kind, 33029))
+        if capability == 'exit_kodi':
+            body = body + ' ' + self.text(33026)
+        dialogs = self.create_dialogs
+        if dialogs is None:
+            from resources.lib.ui.create_dialogs import CreateDialogs
+            dialogs = self.create_dialogs = CreateDialogs(self.addon)
+        action = self.text(33024 if capability == 'restart_app' else 33025)
+        result, _ = dialogs.information(heading, body, (('restart', action), ('cancel', self.text(33023))), focus=202)
+        self.settle(200)
+        if result != 'restart':
+            return
+        try:
+            requested = service.request(capability) is True
+        except Exception:
+            requested = False
+        if not requested:
+            self.dialog.ok(heading, self.text(33028))
+            self.settle(200)
 
     @staticmethod
     def install_label(value):
@@ -393,8 +464,9 @@ class NativeDialogs:
             self.repair_message(repair.S_NOT_APPLIED)
 
     def repair_message(self, string_id):
-        self.dialog.ok(self.text(repair.S_TITLE), self.text(string_id))
-        self.settle(200)
+        if string_id == S_RESTART_PENDING:
+            return self.restart_required('repair')
+        self._present_ok(self.text(repair.S_TITLE), self.text(string_id))
 
     def repair_prepare(self, prepare):
         # Visible preparation label; retrieval only, never an Update or Repair claim.

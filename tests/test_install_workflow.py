@@ -87,6 +87,25 @@ class WorkflowTests(unittest.TestCase):
         self.library.current_selection.assert_not_called()
         self.ui.install_message.assert_called_once_with(32809)
 
+    def test_terminal_results_are_recorded_before_presentation_and_nonterminal_never(self):
+        from unittest.mock import call
+        for outcome, record, message in (('complete', 'complete', 32809), ('needs_attention', 'needs_attention', 32817),
+                                         ('failed', 'failed', 32814)):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.coordinator.install_target.return_value = FrozenInstallResult(outcome)
+                order = Mock()
+                order.attach_mock(self.ui.record_terminal_result, 'record')
+                order.attach_mock(self.ui.install_message, 'message')
+                self.run_flow()
+                self.assertEqual(order.mock_calls, [call.record(record), call.message(message)])
+        for outcome in ('awaiting_restart', 'cancelled', 'user_resolution_required'):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.coordinator.install_target.return_value = FrozenInstallResult(outcome)
+                self.run_flow()
+                self.ui.record_terminal_result.assert_not_called()
+
     def test_empty_library(self):
         self.library.list_builds.return_value = ()
         self.run_flow()
