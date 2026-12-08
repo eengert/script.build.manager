@@ -94,10 +94,10 @@ def _tree_uuid(parent_fd: int, name: str) -> str:
 # the SHA-256 of its stage manifest. Both add-on trees must still match that manifest AND the Git objects of
 # that commit at admission time; nothing written by the stage tool is trusted on its own.
 POST_STAGE_PIN = {
-    "commit": "8f4d84ae1b0a434e3c81044fe8fb24362bf8802a",
-    "manifest_sha256": "1d05b8f086bc5bc2de030e0e46db4904583ae330c0d08cefaca23053d4c79ab9",
-    "manifest_path": ("/Users/eengert/Documents/Kodi/qualification-inputs/d034-smoke-evidence-20261205/"
-                      "stage-20261205T131942Z-8f4d84ae1b0a/stage_manifest.json"),
+    "commit": "73cf24d8074715660f9485ab749b0dd3e1f289bd",
+    "manifest_sha256": "23e91782ea2ba357d68ecb464b4bd8cfe6014fc7ff3415e1ef1ae4cb46365b64",
+    "manifest_path": ("/Users/eengert/Documents/Kodi/qualification-inputs/d034-ux-stage-evidence-20261208/"
+                      "stage-20261208T211437Z-73cf24d80747/stage_manifest.json"),
 }
 POST_STAGE_REPO = Path(__file__).resolve().parents[1]
 
