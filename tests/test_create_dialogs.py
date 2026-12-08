@@ -583,7 +583,9 @@ class KodiBindingTests(unittest.TestCase):
                         else:
                             w.onAction(SimpleNamespace(getId=lambda: 10 if leave == 'escape' else 92))
                         w.onClick(201)
-                        self.assertEqual((page.result, w.closed), ('cancel', 1))
+                        # The healthy page's one button is an explicit OK; Back/Escape/remote never are.
+                        explicit_ok = kind == 'healthy' and leave == 'back'
+                        self.assertEqual((page.result, w.closed), ('ok' if explicit_ok else 'cancel', 1))
                         return page.result
                     dialog = Mock()
                     ui = NativeDialogs(Addon(), dialog, lambda ms: None,

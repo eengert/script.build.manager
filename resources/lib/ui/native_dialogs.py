@@ -28,9 +28,11 @@ class NativeDialogs:
         self.create_dialogs = create_dialogs
         self.main_selection = 0
         self.help_selection = 0
-        self.restart_service = restart_service      # injected: capability() / request(capability)
-        self.result_recorder = result_recorder      # injected: record(outcome) / acknowledge(token)
-        self._inflight = None
+        self.restart_service = restart_service      # injected: capability() / capture() / request()
+        self.result_recorder = result_recorder      # injected: reserve / settle / release / present
+        self._reservation = None      # reserved before execution; settled by record_terminal_result
+        self._inflight = None         # the settled, pending result its own dialog will present
+        self._persist_failed = False
 
     def text(self, identifier):
         return self.addon.getLocalizedString(identifier)
@@ -301,47 +303,75 @@ class NativeDialogs:
             return self.restart_required('install')
         self._present_ok(self.text(32101), self.text(string_id))
 
-    def record_terminal_result(self, outcome):
-        """Durably record an immediate terminal result BEFORE its dialog is shown.
+    def reserve_result(self, entry_id, device_profile_id):
+        """Reserve presentation capacity BEFORE a confirmed operation executes.
 
-        The same presentation store used after a restart is reused (through the injected
-        recorder). If Kodi exits before an explicit OK, the result is presented at the next
-        startup instead of being lost. A persistence failure never blocks, changes or
-        repeats the finished operation.
+        A reservation is not evidence of success; it only ensures the eventual outcome cannot
+        silently vanish. Returns the operation id for the caller to hand to the coordinator. If it cannot be made, the operation still proceeds and the result is
+        shown with an honest notice that it was not saved for later.
         """
-        self._inflight = None
-        try:
-            if self.result_recorder is not None:
-                self._inflight = self.result_recorder.record(outcome)
-        except Exception:
-            self._inflight = None
+        self._reservation, self._inflight, self._persist_failed = None, None, False
+        if self.result_recorder is None:
+            return None
+        token = self.result_recorder.reserve(entry_id, device_profile_id)
+        self._reservation, self._persist_failed = token, token is None
+        # The operation id its transaction must carry, binding durable evidence to this operation.
+        return self.result_recorder.operation_id(token)
+
+    def release_result_reservation(self):
+        """The attempt ended without a terminal result (restart required, cancelled, ...)."""
+        token, self._reservation, self._persist_failed = self._reservation, None, False
+        if token is not None and self.result_recorder is not None:
+            self.result_recorder.release(token)
+
+    def record_terminal_result(self, outcome):
+        """Settle the reservation (or append) with the confirmed outcome BEFORE its dialog.
+
+        If Kodi exits before an explicit OK, the result is presented at the next startup. A
+        storage problem never blocks, changes or repeats the finished operation.
+        """
+        if self.result_recorder is None:
+            return
+        token = self.result_recorder.settle(self._reservation, outcome)
+        self._reservation, self._inflight, self._persist_failed = None, token, token is None
+
+    def _take_inflight(self):
+        token, failed = self._inflight, self._persist_failed
+        self._inflight, self._persist_failed = None, False
+        return token, failed
 
     def _present_ok(self, heading, body):
-        token, self._inflight = self._inflight, None
-        answer = self.dialog.ok(heading, body)
-        if answer is True and token is not None:
-            # Only an explicit OK (Dialog.ok returns False for Back, dismissal and shutdown).
-            try:
-                self.result_recorder.acknowledge(token)
-            except Exception:
-                pass            # stays pending; shown again, never repeats the operation
+        token, failed = self._take_inflight()
+        if token is not None and self.result_recorder is not None:
+            # One owner at a time across Kodi contexts; the result is re-checked as pending first,
+            # so one the startup service already had acknowledged is never shown again.
+            self.result_recorder.present(token, lambda: self.dialog.ok(heading, body))
+        else:
+            if failed:
+                body = body + '\n\n' + self.text(33042)
+            self.dialog.ok(heading, body)
         self.settle(200)
 
     def restart_required(self, kind):
         """Actionable Restart Required dialog for Install (``install``), Update / Repair
         (``repair``) or a further restart during continuation (``continue``).
 
-        Restart Later, Back and any failure leave the transaction, activation hold and
-        continuation untouched, and Restart Later holds the initial focus. The action is
-        requested only through the injected reviewed service, which first re-proves that
-        the restart is durably pending.
+        The choice is bound to the exact durable restart boundary captured when the dialog
+        opens; the injected service re-proves that same boundary (and locks it) at
+        confirmation. Restart Later, Back, a stale boundary and any failure change nothing and
+        dispatch nothing; Restart Later holds the initial focus.
         """
         heading = self.text(33020)
         service = self.restart_service
         try:
             capability = service.capability() if service is not None else 'manual'
+            boundary = service.capture() if service is not None else None
         except Exception:
-            capability = 'manual'
+            capability, boundary = 'manual', None
+        if boundary is None:
+            self.dialog.ok(heading, self.text(33043))
+            self.settle(200)
+            return
         if capability not in ('restart_app', 'exit_kodi'):
             self.dialog.ok(heading, self.text(33027))
             self.settle(200)
@@ -359,12 +389,13 @@ class NativeDialogs:
         if result != 'restart':
             return
         try:
-            requested = service.request(capability) is True
+            code = service.request(capability, boundary)
         except Exception:
-            requested = False
-        if not requested:
-            self.dialog.ok(heading, self.text(33028))
-            self.settle(200)
+            code = 'ACTION_FAILED'
+        if code == 'REQUESTED':
+            return
+        self.dialog.ok(heading, self.text(33043 if code in ('RESTART_NOT_PENDING', 'RESTART_STALE') else 33028))
+        self.settle(200)
 
     @staticmethod
     def install_label(value):
@@ -512,8 +543,14 @@ class NativeDialogs:
 
     def repair_show_healthy(self, model):
         parts = (self.text(repair.S_HEALTHY_BODY), self.review_body(model))
-        self.information(self.text(repair.S_HEALTHY_TITLE), '\n\n'.join(part for part in parts if part),
-                         (('cancel', self.text(repair.S_BACK)),))
+        body = '\n\n'.join(part for part in parts if part)
+        token, failed = self._take_inflight()
+        show = lambda: self.information(self.text(repair.S_HEALTHY_TITLE), body,
+                                        (('ok', self.text(32744)),))[0] == 'ok'
+        if token is not None and self.result_recorder is not None:
+            self.result_recorder.present(token, show)       # explicit OK acknowledges; Back never does
+        else:
+            show()
 
     def repair_approve(self, summary, model):
         """Reviewed changes only. Apply Changes must be chosen, then explicitly confirmed."""

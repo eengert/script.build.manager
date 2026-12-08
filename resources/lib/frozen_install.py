@@ -32,6 +32,7 @@ import stat
 import sys
 import plistlib
 from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from enum import Enum
@@ -1029,6 +1030,32 @@ def write_lifecycle_record(path: Path, record: dict, verify: Callable, sync: Cal
                 staged.unlink()
             except OSError:
                 pass
+
+
+_OPERATION_ID = contextvars.ContextVar("bm_frozen_operation_id", default=None)
+
+
+@contextmanager
+def operation_scope(operation_id):
+    """Let the presentation layer name the transaction a confirmed Install is about to create.
+
+    The only effect is that the new transaction (and so its publication journal) carries the
+    reserved operation id instead of a random one, which is what binds a result reservation to
+    its operation's durable evidence. It confers no authority and is ignored when absent or
+    not a canonical UUID.
+    """
+    token = None
+    if isinstance(operation_id, str):
+        try:
+            if str(uuid.UUID(operation_id)) == operation_id:
+                token = _OPERATION_ID.set(operation_id)
+        except ValueError:
+            pass
+    try:
+        yield
+    finally:
+        if token is not None:
+            _OPERATION_ID.reset(token)
 
 
 def default_frozen_install_root() -> Path:
@@ -3389,7 +3416,7 @@ class FrozenInstallCoordinator:
             else:
                 original = AddonUpdatePolicy(self.policy_backend.get_policy())
                 transaction = FrozenInstallTransaction(
-                    transaction_id=str(uuid.uuid4()),
+                    transaction_id=_OPERATION_ID.get() or str(uuid.uuid4()),
                     library_target=library_target,
                     build_id=manifest.build_id,
                     manifest_path=manifest_path,
@@ -4289,6 +4316,33 @@ class FrozenInstallCoordinator:
                 recoverability=recoverability,
                 resolution_manifest=resolution_manifest,
             )
+
+    def restart_hold_requirement_satisfied(self, transaction) -> bool:
+        """Read-only: does the stored activation hold equal what this plan requires for a restart?
+
+        Mirrors the checks the post-restart resume performs (same plan-derived hold and
+        readiness sets, same transaction hold and stage), but changes nothing. A restart
+        action may be offered only when this holds; any error fails closed.
+        """
+        try:
+            manifest = load_transaction_manifest(transaction, self.manifest_loader)
+            plan, _records, _resolution = self._restore_resolution(
+                manifest, transaction, allow_uninstalled=True)
+            desired_profile = self._transaction_profile(transaction)
+            required = tuple(self._activation_hold_ids(plan, desired_profile))
+            readiness = self._registry_readiness_ids(desired_profile)
+        except Exception:
+            return False
+        if required != tuple(transaction.activation_hold_ids):
+            return False
+        if required:
+            return (bool(readiness) and set(readiness).issubset(required)
+                    and not transaction.activation_hold_released
+                    and transaction.lifecycle_stage in (
+                        FrozenLifecycleStage.QUIESCENCE_AWAITING_RESTART,
+                        FrozenLifecycleStage.CONFIGURATION_AWAITING_RESTART))
+        return (transaction.activation_hold_released
+                and transaction.lifecycle_stage is FrozenLifecycleStage.NONE)
 
     def abandon(self, *, acknowledge_restore_failure: bool = False) -> FrozenInstallResult:
         transaction = self._safe_inspect()

@@ -418,7 +418,7 @@ class RepairWorkflowTests(unittest.TestCase):
 
     def test_healthy_check_of_the_applied_revision_uses_revision_neutral_wording(self):
         self.service.preview.return_value = plan(PlanState.NO_CHANGES)
-        dialog = Dialog(['check', 'cancel', 'cancel'])
+        dialog = Dialog(['check', 'ok', 'cancel'])
         NativeDialogs(Addon(), dialog, lambda ms: None, create_dialogs=CreateDialogs(Addon(), show=dialog.show_page), repair_provider=lambda: self.workflow).repair()
         self.assertEqual(self.service.preview.call_args.args[0], self.applied)
         healthy = next(p for p in dialog.pages if p.title == STRINGS[repair.S_HEALTHY_TITLE])
@@ -435,7 +435,7 @@ class RepairWorkflowTests(unittest.TestCase):
         self.library.plan_target.return_value = desired
         self.service.preview.return_value = plan(PlanState.NO_CHANGES)
         # Choose Different Revision, pick the alternate, Check for Changes, then Back.
-        dialog = Dialog(['revision', 1, 'check', 'cancel', 'cancel'])
+        dialog = Dialog(['revision', 1, 'check', 'ok', 'cancel'])
         NativeDialogs(Addon(), dialog, lambda ms: None, create_dialogs=CreateDialogs(Addon(), show=dialog.show_page), repair_provider=lambda: self.workflow).repair()
         self.library.plan_target.assert_called_once_with(other.entry_id, 'other')
         self.assertEqual(self.service.preview.call_args.args[0], desired)
@@ -524,7 +524,7 @@ class RepairNativeTests(unittest.TestCase):
                     _summary(), _changes_model()))
 
     def test_blocked_and_no_op_presentation_never_offers_apply(self):
-        dialog = self.dialog(['cancel', 'cancel'])
+        dialog = self.dialog(['cancel', 'ok'])
         ui = self.ui(dialog)
         ui.repair_show(_blocked_model(), (repair.S_NOTE_DIFFERENT_VERSION,))
         ui.repair_show_healthy(_changes_model())
@@ -535,7 +535,8 @@ class RepairNativeTests(unittest.TestCase):
         self.assertEqual(dialog.pages[1].title, STRINGS[repair.S_HEALTHY_TITLE])
         self.assertEqual(dialog.pages[1].body, '\n\n'.join((HEALTHY_BODY, ui.review_body(_changes_model()))))
         for page in dialog.pages:
-            self.assertEqual(page.actions, (('cancel', 'Back'),))
+            healthy = page.title == STRINGS[repair.S_HEALTHY_TITLE]
+            self.assertEqual(page.actions, (('ok', 'OK'),) if healthy else (('cancel', 'Back'),))
             self.assertEqual((page.rows, page.selected, page.focus), ((), None, 201))
             self.assertFalse(hasattr(page, 'native_close'))
 
@@ -616,7 +617,7 @@ class RepairNativeTests(unittest.TestCase):
         service.preview.return_value = plan(PlanState.NO_CHANGES)
         factory = Mock()
         workflow = UpdateRepairWorkflow(library, service, Mock(), factory)
-        dialog = self.dialog(['check', 'cancel', 'cancel'])
+        dialog = self.dialog(['check', 'ok', 'cancel'])
         NativeDialogs(Addon(), dialog, lambda ms: None, create_dialogs=CreateDialogs(Addon(), show=dialog.show_page), repair_provider=lambda: workflow).repair()
         service.preview.assert_called_once()
         self.assertFalse(dialog.oks)

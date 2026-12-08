@@ -1320,3 +1320,11 @@ msgstr ""
 msgctxt "#33029"
 msgid "Kodi needs to restart again to finish applying your build. Build Manager will continue when Kodi reopens."
 msgstr ""
+
+msgctxt "#33042"
+msgid "Build Manager could not save this result for later, so it will not be shown again."
+msgstr ""
+
+msgctxt "#33043"
+msgid "Build Manager can no longer confirm that this restart is pending, so nothing was closed. If you were asked to restart Kodi, close it completely and open it again, then open Build Status to check the current state."
+msgstr ""

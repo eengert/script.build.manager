@@ -3,6 +3,7 @@ from dataclasses import replace
 from resources.lib.failure_diagnostics import call, emit
 
 from resources.lib.build_library import LibraryInstallTarget
+from resources.lib.frozen_install import operation_scope
 from resources.lib.frozen_resolution import ResolutionChoice
 from resources.lib.plan_model import DecisionChoice, PlanState
 from resources.lib.repository_preparation import PreparationCode
@@ -107,17 +108,33 @@ class InstallWorkflow:
                 # Resolve method and arguments before marking the invocation boundary.
                 method = coordinator.install_target
                 choices = {aid: ResolutionChoice(c.value) for aid, c in target.choices}
-                result = call('install.coordinator_invoke', lambda: method(
-                    install_target, prepared_resolution=target.prepared_resolution,
-                    resolution_choices=choices, interactive=False))
+                with operation_scope(operation_id):
+                    result = call('install.coordinator_invoke', lambda: method(
+                        install_target, prepared_resolution=target.prepared_resolution,
+                        resolution_choices=choices, interactive=False))
                 emit('install.coordinator_result')
                 return result
+            operation_id = call('install.result_reserve', lambda: reserve_result(ui, target))
             result = call('install.execution_wrapper', lambda: ui.execute_install(execute))
             outcome = terminal_outcome(result, target)
             if outcome is not None:
                 call('install.result_record', lambda: ui.record_terminal_result(outcome))
+            else:
+                call('install.result_release', ui.release_result_reservation)
             call('install.result_presentation', lambda: ui.install_message(result_message(result, target)))
             return
+
+
+def reserve_result(ui, target):
+    """Reserve presentation capacity BEFORE a confirmed operation runs (not evidence of success).
+
+    Returns the operation id the coordinator's transaction should carry, or None.
+    """
+    source = getattr(target, 'library_source', None)
+    if source is None:
+        return None
+    operation_id = ui.reserve_result(source.entry_id, target.device_profile_id)
+    return operation_id if isinstance(operation_id, str) else None
 
 
 def terminal_outcome(result, target, *, exceptions=False):

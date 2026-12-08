@@ -10,9 +10,10 @@ owners. Unsupported version changes and broken-add-on repair (G6) are reported
 as blocked before Apply and never worked around.
 """
 from resources.lib.build_library import LibraryInstallTarget
+from resources.lib.frozen_install import operation_scope
 from resources.lib.frozen_resolution import InstallResolution, ResolutionChoice
 from resources.lib.install_workflow import (
-    result_message, runtime_library_services, settle_library_plan, terminal_outcome)
+    reserve_result, result_message, runtime_library_services, settle_library_plan, terminal_outcome)
 from resources.lib.plan_model import PlanState
 from resources.lib.ui import repair_view as view
 
@@ -126,6 +127,8 @@ class UpdateRepairWorkflow:
                 return None
             target, plan, model = settled
             if plan.state is PlanState.NO_CHANGES:
+                # An explicitly requested check whose terminal outcome is "already current".
+                ui.record_terminal_result('no_changes')
                 ui.repair_show_healthy(model)
                 return None
             notes = _limit_notes(plan)
@@ -143,10 +146,14 @@ class UpdateRepairWorkflow:
                 continue  # fresh preview and a new explicit approval, never silent approval
             install_target = LibraryInstallTarget.from_plan_target(target)
             choices = _session_choices(target)
-            result = ui.execute_install(lambda: self.coordinator_provider().install_target(
-                install_target, prepared_resolution=target.prepared_resolution,
-                prior_resolution=target.install_resolution,
-                resolution_choices=choices, interactive=False))
+            operation_id = reserve_result(ui, target)
+            def apply():
+                with operation_scope(operation_id):
+                    return self.coordinator_provider().install_target(
+                        install_target, prepared_resolution=target.prepared_resolution,
+                        prior_resolution=target.install_resolution,
+                        resolution_choices=choices, interactive=False)
+            result = ui.execute_install(apply)
             message = result_message(result, target)
             if result.outcome == 'complete' and (choices or _accepted_exceptions(target)):
                 # Accepted skips carried from the applied outcome are exceptions too.
@@ -155,6 +162,8 @@ class UpdateRepairWorkflow:
                                        exceptions=message == view.S_COMPLETE_WITH_EXCEPTIONS)
             if outcome is not None:
                 ui.record_terminal_result(outcome)
+            else:
+                ui.release_result_reservation()
             ui.repair_message(message)
             return result
 

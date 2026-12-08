@@ -442,6 +442,29 @@ class FrozenInstallTest(unittest.TestCase):
         with self.assertRaises(FrozenInstallValidationError):
             validate_frozen_manifest(self._manifest(cycle=True), self.artifacts)
 
+    def _created_transaction_id(self, scope):
+        created = []
+        real_create = self.store.create
+        def spy(transaction):
+            created.append(transaction.transaction_id)
+            return real_create(transaction)
+        self.store.create = spy
+        from resources.lib.frozen_install import operation_scope
+        with operation_scope(scope):
+            result = self._coordinator(configuration_runner=lambda request: SimpleNamespace(outcome="complete")).install(
+                self._manifest(), manifest_path="/fixture.json", device_profile_id="test")
+        self.assertEqual(result.outcome, "complete")
+        return created[0]
+
+    def test_operation_scope_names_the_created_transaction_and_changes_nothing_else(self):
+        operation = "4a4a4a4a-4a4a-4a4a-8a4a-4a4a4a4a4a4a"
+        self.assertEqual(self._created_transaction_id(operation), operation)
+        self.assertEqual(self.policy.policy, AddonUpdatePolicy.NOTIFY_ONLY)   # semantics unchanged
+        for scope in (None, "not-a-uuid", operation.upper(), 7):
+            with self.subTest(scope=scope):
+                self.setUp()
+                self.assertNotEqual(self._created_transaction_id(scope), operation)
+
     def test_complete_install_restores_policy_and_clears_transaction(self):
         calls = []
 

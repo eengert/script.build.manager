@@ -2,30 +2,46 @@
 
 
 _RESTART_PROMPT = []     # one entry when this startup's continuation established a new restart boundary
+_UNSAVED = []            # outcomes the presentation store could not record; shown inline, once
 
 
 def _settle_presentation(presentation, frozen_result) -> None:
     """Record the terminal continuation outcome for later acknowledgement; never raises.
 
     Recording is presentation state only. It runs after the frozen owner has already
-    finalized, and it can neither retry nor change that outcome.
+    finalized, and it can neither retry nor change that outcome. If it cannot be recorded
+    (capacity, contention or storage), the outcome is shown inline instead of being lost.
     """
     if presentation is None:
         return
     try:
         from resources.lib.completion_presentation import further_restart_required, outcome_for_result
-        store, baseline = presentation
-        store.settle(outcome_for_result(frozen_result))
-        if further_restart_required(baseline, frozen_result):
+        outcome = outcome_for_result(frozen_result)
+        try:
+            if not presentation.recorded:
+                raise RuntimeError("continuation marker was not recorded")
+            presentation.store.settle(outcome)
+        except Exception:
+            if outcome is not None:
+                _UNSAVED.append(outcome)
+        if further_restart_required(presentation.baseline, frozen_result):
             _RESTART_PROMPT.append(True)
     except Exception:
         pass
 
 
+def _gui_ready(xbmc, xbmcgui) -> bool:
+    """Home window active and no modal dialog (Kodi 21: HasActiveModalDialog / HasVisibleModalDialog)."""
+    return (xbmcgui.getCurrentWindowId() == 10000
+            and not xbmc.getCondVisibility("System.HasActiveModalDialog")
+            and not xbmc.getCondVisibility("System.HasVisibleModalDialog"))
+
+
 def _present_pending_result() -> None:
-    """Show a pending result in a persistent OK dialog once Kodi's GUI can take it.
+    """Show pending results in persistent OK dialogs once Kodi's GUI can take them.
 
     Abort-aware and bounded; shutdown before acknowledgement leaves the record pending.
+    Ownership is the store's cross-context claim, never a window property.
     """
     try:
         import time
@@ -33,20 +49,18 @@ def _present_pending_result() -> None:
         import xbmcaddon
         import xbmcgui
         from resources.lib.completion_presentation import (
-            PresentationStore, _PRESENTING_PROPERTY, present_pending_result)
+            OUTCOME_TEXT, UNSAVED_NOTICE_ID, PresentationStore, present_pending_result)
         store = PresentationStore()
         startup_ids = frozenset(e.record_id for e in store.pending())
-        if not startup_ids and not _RESTART_PROMPT:
+        if not startup_ids and not _RESTART_PROMPT and not _UNSAVED:
             return
         monitor = xbmc.Monitor()
         addon = xbmcaddon.Addon("script.build.manager")
-        window = xbmcgui.Window(10000)
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             if monitor.abortRequested():
                 return
-            if (xbmcgui.getCurrentWindowId() == 10000
-                    and not xbmc.getCondVisibility("System.HasModalDialog")):
+            if _gui_ready(xbmc, xbmcgui):
                 break
             if monitor.waitForAbort(1.0):
                 return
@@ -55,10 +69,14 @@ def _present_pending_result() -> None:
         status = present_pending_result(
             store, text=addon.getLocalizedString,
             ok_dialog=xbmcgui.Dialog().ok,
-            abort_requested=monitor.abortRequested, only=startup_ids,
-            get_flag=lambda: window.getProperty(_PRESENTING_PROPERTY),
-            set_flag=lambda value: window.setProperty(_PRESENTING_PROPERTY, value))
-        if _RESTART_PROMPT and status in ("none", "acknowledged", "unacknowledged") and not monitor.abortRequested():
+            abort_requested=monitor.abortRequested, only=startup_ids)
+        while _UNSAVED and not monitor.abortRequested():
+            heading_id, body_id = OUTCOME_TEXT[_UNSAVED.pop(0)]
+            xbmcgui.Dialog().ok(addon.getLocalizedString(heading_id),
+                                addon.getLocalizedString(body_id) + "\n\n"
+                                + addon.getLocalizedString(UNSAVED_NOTICE_ID))
+        if _RESTART_PROMPT and status in ("none", "acknowledged", "unacknowledged") \
+                and not monitor.abortRequested():
             # Another legitimate restart is now durably pending: offer the same explicit,
             # operator-driven choice. Nothing restarts automatically and nothing loops.
             del _RESTART_PROMPT[:]
