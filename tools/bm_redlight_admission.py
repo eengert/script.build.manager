@@ -245,9 +245,7 @@ class DisposableAdmission:
                         # regular file, one link, our uid, no group/other write, stable identity, and a
                         # non-blocking exclusive lock (so no live writer). Never deleted or modified.
                         h.probe_lock(data, name)
-                    elif ("transaction" in name or "hold" in name or name.endswith(".lock")
-                          or name == "applied-publication.json" or name.startswith((".stage-", ".frozen-install."))
-                          or p.unexpected_ux_name(name)):
+                    elif p.unexpected_state_name(name):
                         # An unknown lock, or a result record / interrupted write (not the supported state).
                         raise p.Refusal("pending_state_unexpected")
                     elif name == "build-library":

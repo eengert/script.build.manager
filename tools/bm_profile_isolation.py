@@ -61,6 +61,15 @@ def unexpected_ux_name(name):
     """True for any product-UX-looking name or lock-carrier suffix that is not an exact accepted lock."""
     lowered = name.lower()          # APFS is case-insensitive: a re-cased spelling must not escape either
     return lowered.endswith('.claim') or lowered.startswith(UX_PREFIXES)
+
+
+def unexpected_state_name(name):
+    """Any non-admitted transaction/hold/lock/publication/UX name. Case-insensitive (APFS folds case);
+    admitted lock names stay exact and case-sensitive at their call sites."""
+    lowered = name.lower()
+    return ('transaction' in lowered or 'hold' in lowered or lowered.endswith('.lock') or
+            lowered == 'applied-publication.json' or lowered.startswith(('.stage-', '.frozen-install.')) or
+            unexpected_ux_name(name))
 FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
@@ -403,9 +412,7 @@ class Isolation:
                 self.probe_lock(fd, name)
             elif library and name == 'applied-publication.json' and publication_ok is not None:
                 publication_ok(fd)             # ORIGINAL profile only; ``fd`` IS the inspected library
-            elif ('transaction' in name or 'hold' in name or name.endswith('.lock') or
-                  name == 'applied-publication.json' or name.startswith(('.stage-', '.frozen-install.')) or
-                  unexpected_ux_name(name)):
+            elif unexpected_state_name(name):
                 raise Refusal('transaction_or_hold_requires_reconciliation')
             elif library and name == 'builds':
                 self.producer_directory(fd, name, lambda child: self.producer_guard(child, 'builds'))

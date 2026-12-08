@@ -645,6 +645,66 @@ class BridgeTests(unittest.TestCase):
                 path.unlink()
         self.assertEqual(self.relaunch(first.record)[0].status, 'OK')      # control
 
+    CASE_VARIANTS = ('other.lock', 'other.LOCK', 'other.Lock', 'OTHER.lOcK', 'Other.LOCK',
+                     'Restart_Transaction.lock', 'FROZEN_INSTALL_TRANSACTION.LOCK',
+                     'Create_Capture_Transaction.Lock', 'Activation_HOLD.x', 'Applied-Publication.JSON',
+                     '.STAGE-x', '.Frozen-Install.tmp')
+
+    def hold_lock(self, path):
+        import fcntl
+        handle = open(path, 'rb')
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+
+    def test_unknown_lock_names_refuse_in_every_case_held_or_unheld_at_pending_admission(self):
+        first = self.pending_with_first_launch()
+        self.ux_session()
+        self.ux_startup_recovery()
+        data = self.target.bm_data_dir
+        for name in self.CASE_VARIANTS:
+            for held in (False, True):
+                with self.subTest(name=name, held=held):
+                    path = data / name
+                    path.write_bytes(b'')
+                    os.chmod(path, 0o600)
+                    handle = self.hold_lock(path) if held else None
+                    try:
+                        self.stop_without_spawn(first)
+                    finally:
+                        if handle:
+                            handle.close()
+                        path.unlink()
+        self.assertEqual(self.relaunch(first.record)[0].status, 'OK')      # control
+
+    def test_unknown_lock_names_refuse_in_every_case_held_or_unheld_at_initial_admission(self):
+        self.ready()
+        data = self.target.bm_data_dir
+        for name in self.CASE_VARIANTS:
+            for held in (False, True):
+                with self.subTest(name=name, held=held):
+                    path = data / name
+                    path.write_bytes(b'')
+                    os.chmod(path, 0o600)
+                    handle = self.hold_lock(path) if held else None
+                    try:
+                        self.refused(lambda: bridge.launch_admission(self.helper, OP, UUID_FRESH))
+                    finally:
+                        if handle:
+                            handle.close()
+                        path.unlink()
+
+    def test_admitted_lock_names_remain_exact_and_case_sensitive(self):
+        import tools.bm_profile_isolation as iso
+        for name in iso.UX_LOCKS:
+            self.assertFalse(iso.unexpected_state_name(name) and name not in iso.UX_LOCKS)
+            self.assertTrue(iso.unexpected_state_name(name.upper()))
+            self.assertTrue(iso.unexpected_state_name(name.title()))
+        for name in ('restart_transaction.lock', 'frozen_install_transaction.lock',
+                     'create_capture_transaction.lock'):
+            self.assertTrue(iso.unexpected_state_name(name.upper()))
+        for benign in ('addon.xml', 'settings.xml', 'Thumbnails'):
+            self.assertFalse(iso.unexpected_state_name(benign))
+
     def test_a_pending_result_record_is_not_the_supported_pending_install_state(self):
         first = self.pending_with_first_launch()
         self.ux_session()
