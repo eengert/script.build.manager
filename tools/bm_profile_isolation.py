@@ -45,6 +45,22 @@ def identity(st):
 
 
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+# Exact runtime files of the supported restart / completion UX, in the add-on data directory. A profile
+# that holds any of them has RUN Kodi: it is never a clean/initial or original profile, so the general
+# coordinator guard refuses them by name (the .claim, record and temporary names would otherwise match no
+# pattern and escape inspection). Only the pending-restart relaunch guard in bm_redlight_admission admits
+# the lock-carrier names, and only after the descriptor-bound ``probe_lock`` verification.
+UX_LOCKS = ('kodi_session.lock', 'completion_presentation.lock', 'completion_presentation.claim')
+UX_RECORD = 'completion_presentation.json'
+UX_TEMP_PREFIX = '.completion_presentation.'
+UX_PREFIXES = ('kodi_session', 'completion_presentation', UX_TEMP_PREFIX)
+
+
+def unexpected_ux_name(name):
+    """True for any product-UX-looking name or lock-carrier suffix that is not an exact accepted lock."""
+    lowered = name.lower()          # APFS is case-insensitive: a re-cased spelling must not escape either
+    return lowered.endswith('.claim') or lowered.startswith(UX_PREFIXES)
 FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
@@ -388,7 +404,8 @@ class Isolation:
             elif library and name == 'applied-publication.json' and publication_ok is not None:
                 publication_ok(fd)             # ORIGINAL profile only; ``fd`` IS the inspected library
             elif ('transaction' in name or 'hold' in name or name.endswith('.lock') or
-                  name == 'applied-publication.json' or name.startswith(('.stage-', '.frozen-install.'))):
+                  name == 'applied-publication.json' or name.startswith(('.stage-', '.frozen-install.')) or
+                  unexpected_ux_name(name)):
                 raise Refusal('transaction_or_hold_requires_reconciliation')
             elif library and name == 'builds':
                 self.producer_directory(fd, name, lambda child: self.producer_guard(child, 'builds'))

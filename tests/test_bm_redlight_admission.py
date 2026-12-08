@@ -459,6 +459,269 @@ class BridgeTests(unittest.TestCase):
         (self.target.bm_data_dir / '.bm-transfer-attempted').write_bytes(b'{}')   # ignored by guards, kept
         self.assertEqual(self.relaunch(first.record)[0].status, 'OK')
 
+
+    # ---- restart / completion UX runtime footprint (real production creators, fabricated profile) -------
+    UX_SESSION = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    UX_LOCKS = ('kodi_session.lock', 'completion_presentation.lock', 'completion_presentation.claim')
+
+    class _Window:
+        def __init__(self): self.properties = {}
+        def getProperty(self, key): return self.properties.get(key, '')
+        def setProperty(self, key, value): self.properties[key] = value
+
+    def ux_session(self):
+        """Kodi's service startup: the REAL session initialization creates ``kodi_session.lock``."""
+        from resources.lib.session import get_current_kodi_session_id
+        data = self.target.bm_data_dir
+        get_current_kodi_session_id(window=self._Window(), token_factory=lambda: self.UX_SESSION,
+                                    lock_path=str(data / 'kodi_session.lock'))
+
+    def ux_store(self):
+        from resources.lib.completion_presentation import PresentationStore
+        return PresentationStore(str(self.target.bm_data_dir))
+
+    def ux_startup_recovery(self):
+        """Service startup recovery: the REAL store takes (and so creates) its mutation lock."""
+        self.ux_store().recover_reservations(self.UX_SESSION, None, lambda *a: None)
+
+    def ux_install_sequence(self):
+        """The supported Install: reserve a result, then release it because a restart is required."""
+        from resources.lib.completion_presentation import ResultRecorder
+        recorder = ResultRecorder(self.ux_store(), session=lambda: self.UX_SESSION)
+        token = recorder.reserve('a' * 64, 'devprofile')
+        self.assertTrue(self.ux_store().path.exists())
+        recorder.release(token)
+        self.assertFalse(self.ux_store().path.exists())          # no result record remains pending
+
+    def ux_present(self):
+        """A completion dialog: the REAL presenter's claim creates ``completion_presentation.claim``."""
+        with self.ux_store().claim() as owned:
+            self.assertTrue(owned)
+
+    def ux_files(self):
+        return sorted(n for n in os.listdir(self.target.bm_data_dir)
+                      if n.startswith(('kodi_session', 'completion_presentation', '.completion_presentation')))
+
+    def pending_with_first_launch(self):
+        first = self.first_launch()
+        self.pending()
+        return first
+
+    def test_the_real_install_ux_footprint_is_admitted_for_relaunch(self):
+        first = self.pending_with_first_launch()
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_install_sequence()
+        self.assertEqual(self.ux_files(), ['completion_presentation.lock', 'kodi_session.lock'])
+        before = self.tree_state()
+        r, ops = self.relaunch(first.record)
+        self.assertEqual((r.status, r.code), ('OK', 'OK'))
+        self.assertEqual(len(ops.spawned), 1)
+        self.assertEqual(self.tree_state(), before)              # nothing deleted, released or advanced
+        self.assertEqual(self.ux_files(), ['completion_presentation.lock', 'kodi_session.lock'])
+
+    def test_each_product_lock_alone_and_the_presentation_claim_are_admitted_when_safe_and_unheld(self):
+        first = self.pending_with_first_launch()
+        steps = {'kodi_session.lock': self.ux_session, 'completion_presentation.lock': self.ux_startup_recovery,
+                 'completion_presentation.claim': self.ux_present}
+        for name, make in steps.items():
+            with self.subTest(name):
+                make()
+                self.assertIn(name, self.ux_files())
+                self.assertEqual(self.relaunch(first.record)[0].status, 'OK')
+                (self.target.bm_data_dir / name).unlink()           # test hygiene only; admission never deletes
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_present()
+        self.assertEqual(self.ux_files(), list(sorted(self.UX_LOCKS)))
+        self.assertEqual(self.relaunch(first.record)[0].status, 'OK')     # the whole footprint together
+
+    def test_a_held_product_lock_refuses_and_is_admitted_again_once_released(self):
+        import fcntl
+        first = self.pending_with_first_launch()
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_present()
+        for name in self.UX_LOCKS:
+            with self.subTest(name):
+                handle = os.open(self.target.bm_data_dir / name, os.O_RDWR)
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)       # an active writer
+                    self.stop_without_spawn(first)
+                finally:
+                    os.close(handle)
+                self.assertEqual(self.relaunch(first.record)[0].status, 'OK')
+
+    def test_unsafe_product_locks_refuse(self):
+        first = self.pending_with_first_launch()
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_present()
+        data = self.target.bm_data_dir
+        for name in self.UX_LOCKS:
+            lock = data / name
+            with self.subTest(name + ' symlink'):
+                saved = lock.read_bytes()
+                lock.unlink()
+                other = data / 'other-target'
+                other.write_bytes(b'')
+                os.chmod(other, 0o600)
+                lock.symlink_to(other)
+                self.stop_without_spawn(first)
+                lock.unlink()
+                other.unlink()
+                lock.write_bytes(saved)
+                os.chmod(lock, 0o600)
+            with self.subTest(name + ' hardlink'):
+                alias = data / 'hardlink-alias'
+                os.link(lock, alias)
+                self.stop_without_spawn(first)
+                alias.unlink()
+            for mode in (0o666, 0o620, 0o602):
+                with self.subTest('%s mode %o' % (name, mode)):
+                    os.chmod(lock, mode)
+                    self.stop_without_spawn(first)
+                    os.chmod(lock, 0o600)
+            with self.subTest(name + ' directory'):
+                lock.unlink()
+                lock.mkdir()
+                self.stop_without_spawn(first)
+                lock.rmdir()
+                lock.write_bytes(b'')
+                os.chmod(lock, 0o600)
+            with self.subTest(name + ' fifo'):
+                lock.unlink()
+                os.mkfifo(lock, 0o600)
+                self.stop_without_spawn(first)
+                lock.unlink()
+                lock.write_bytes(b'')
+                os.chmod(lock, 0o600)
+            with self.subTest(name + ' wrong owner'):
+                target_ino = os.stat(lock).st_ino
+                real = os.fstat
+                def foreign(fd, _real=real, _ino=target_ino):
+                    st = _real(fd)
+                    if st.st_ino == _ino:
+                        values = list(st)
+                        values[4] = st.st_uid + 1
+                        return os.stat_result(values)
+                    return st
+                with mock.patch.object(os, 'fstat', foreign):
+                    self.stop_without_spawn(first)
+            with self.subTest(name + ' identity replaced during the probe'):
+                import fcntl
+                real_flock = fcntl.flock
+                ino = os.stat(lock).st_ino
+                def replace_while_probed(fd, op, _real=real_flock, _ino=ino, _lock=lock):
+                    result = _real(fd, op)
+                    if os.fstat(fd).st_ino == _ino:
+                        _lock.unlink()
+                        _lock.write_bytes(b'')
+                        os.chmod(_lock, 0o600)
+                    return result
+                with mock.patch.object(p.fcntl, 'flock', replace_while_probed):
+                    self.stop_without_spawn(first)
+        for name in self.UX_LOCKS:                                   # control: restored safe state admits again
+            (data / name).unlink()
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_present()
+        self.assertEqual(self.relaunch(first.record)[0].status, 'OK')
+
+    def test_unknown_lock_like_files_and_result_records_still_refuse(self):
+        first = self.pending_with_first_launch()
+        self.ux_session()
+        self.ux_startup_recovery()
+        data = self.target.bm_data_dir
+        for name in ('other.lock', 'completion_presentation.lock.bak', 'kodi_session.lock2', 'session.lock',
+                     'completion_presentation.claim2', 'presentation.claim', 'completion_presentation.json',
+                     '.completion_presentation.json.0a1b2c3d.tmp', '.completion_presentation.lock.tmp',
+                     'Completion_Presentation.json', 'Completion_Presentation.claim'):
+            with self.subTest(name):
+                path = data / name
+                path.write_bytes(b'')
+                os.chmod(path, 0o600)
+                self.stop_without_spawn(first)
+                path.unlink()
+        self.assertEqual(self.relaunch(first.record)[0].status, 'OK')      # control
+
+    def test_a_pending_result_record_is_not_the_supported_pending_install_state(self):
+        first = self.pending_with_first_launch()
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_store().add_result('complete')                     # a result awaiting acknowledgement
+        self.stop_without_spawn(first)
+        self.ux_store().discard()
+        self.assertEqual(self.relaunch(first.record)[0].status, 'OK')
+
+    def test_existing_invalid_pending_state_still_refuses_beside_the_ux_footprint(self):
+        first = self.pending_with_first_launch()
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_install_sequence()
+        data = self.target.bm_data_dir
+        for extra in ('restart_transaction.json', 'activation_hold.json', 'create_capture_transaction.json',
+                      '.frozen-install.tmp'):
+            with self.subTest(extra):
+                (data / extra).write_bytes(b'{}')
+                self.stop_without_spawn(first)
+                (data / extra).unlink()
+        self.pending(activation_hold_released=True)
+        self.stop_without_spawn(first)
+
+    def test_the_initial_clean_admission_still_refuses_any_product_runtime_file(self):
+        self.ready()
+        data = self.target.bm_data_dir
+        for make in (self.ux_session, self.ux_startup_recovery, self.ux_present,
+                     lambda: self.ux_store().add_result('complete')):
+            make()
+            self.refused(lambda: bridge.launch_admission(self.helper, OP, UUID_FRESH))
+            for name in self.ux_files():
+                (data / name).unlink()
+        self.assertTrue(bridge.launch_admission(self.helper, OP, UUID_FRESH))
+
+    def test_the_complete_intended_native_sequence_is_compatible_at_every_boundary(self):
+        """Initial admission -> install + exit -> pending admission -> relaunch -> acknowledgement -> exit
+        -> quarantine -> AF3 restoration, driven by the real session, presentation and admission code."""
+        from resources.lib.completion_presentation import present_pending_result
+        first = self.first_launch()                                   # initial admission passed on a clean tree
+        self.assertEqual(self.ux_files(), [])                          # nothing of the UX exists before launch
+        self.pending()                                                # first run: Install, then graceful Exit Kodi
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_install_sequence()
+        second, ops = self.relaunch(first.record)                     # pending-restart admission
+        self.assertEqual((second.status, len(ops.spawned)), ('OK', 1))
+        store = self.ux_store()                                       # second run: continuation, acknowledgement
+        store.begin_continuation()
+        store.settle('complete')
+        shown = []
+        self.assertEqual(present_pending_result(store, text=lambda i: str(i),
+                                                ok_dialog=lambda h, b: shown.append(h) or True), 'acknowledged')
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(self.ux_files(), sorted(self.UX_LOCKS))      # the terminal footprint: three lock carriers
+        original_id = tuple(p.identity(os.lstat(self.parent / self.paths['original'])))
+        self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        self.assertEqual(tuple(p.identity(os.lstat(self.target.portable_data))), original_id)
+
+    def test_the_terminal_ux_footprint_does_not_obstruct_quarantine_and_af3_restoration(self):
+        self.ready()
+        self.pending()
+        self.ux_session()
+        self.ux_startup_recovery()
+        self.ux_present()
+        self.ux_store().add_result('complete')                     # even an unacknowledged record: retained evidence
+        (self.target.bm_data_dir / '.completion_presentation.json.deadbeef.tmp').write_bytes(b'')
+        original_id = tuple(p.identity(os.lstat(self.parent / self.paths['original'])))
+        self.assertEqual(self.run_phase('quarantine')['phase'], 'parked')
+        self.assertEqual(self.run_phase('restore')['phase'], 'restored')
+        self.assertEqual(tuple(p.identity(os.lstat(self.target.portable_data))), original_id)
+        retained = (self.parent / self.helper.paths(OP, quarantine=True)['parked']
+                    / 'userdata/addon_data/script.build.manager')
+        self.assertTrue((retained / 'kodi_session.lock').exists())             # evidence retained, never deleted
+        self.assertTrue((retained / 'completion_presentation.json').exists())
+
     # ---- consumers ---------------------------------------------------------------------------
     def test_launcher_refuses_when_the_provider_fails(self):
         self.ready()

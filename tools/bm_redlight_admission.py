@@ -240,10 +240,15 @@ class DisposableAdmission:
                 for name in found:
                     if name == "frozen_install_transaction.json":
                         continue
-                    if name in _COORDINATOR_LOCKS:
+                    if name in _COORDINATOR_LOCKS or name in p.UX_LOCKS:
+                        # The UX lock carriers get exactly the coordinators' descriptor-bound verification:
+                        # regular file, one link, our uid, no group/other write, stable identity, and a
+                        # non-blocking exclusive lock (so no live writer). Never deleted or modified.
                         h.probe_lock(data, name)
                     elif ("transaction" in name or "hold" in name or name.endswith(".lock")
-                          or name == "applied-publication.json" or name.startswith((".stage-", ".frozen-install."))):
+                          or name == "applied-publication.json" or name.startswith((".stage-", ".frozen-install."))
+                          or p.unexpected_ux_name(name)):
+                        # An unknown lock, or a result record / interrupted write (not the supported state).
                         raise p.Refusal("pending_state_unexpected")
                     elif name == "build-library":
                         child = os.open(name, p.DIR, dir_fd=data)
