@@ -4,24 +4,39 @@ Wraps one Kodi ``DialogProgress`` (modal, so no other operation can be started w
 activity text come only from real operation events; nothing is simulated. Rules:
 
 * A pressed Cancel is remembered (sticky) and survives ``suspend()``/``resume()``, where the native handle is
-  closed and recreated for a consent dialog. It is honoured only until ``lock_cancel()`` (the point of no
+  closed and recreated for a consent dialog. It is honoured only until saving begins (the point of no
   return) and only for cancellable operations.
 * If Kodi dismisses the dialog because Cancel was pressed while the operation continues (non-cancellable
   operations, or a cancellation that waits for a safe stopping point), ``keep_visible()`` recreates it with
   the same text so the screen never goes blank while work is still running. A small keeper thread calls it
   while the dialog is open; offline tests call it directly.
 * Operation ownership is separate from dialog visibility: ``begin()`` takes ownership and only ``end()`` releases
-  it, so a suspended (consent) operation still blocks competing operations. Each ``begin()`` starts a new
-  operation; ``resume()`` and keeper steps carry the operation/keeper they belong to and are ignored, under
-  the lock, if that operation has ended or the dialog they were made for is gone.
-* ``begin_saving()`` makes the decision "no cancel was accepted" and the transition to non-cancellable saving one
-  step under the lock, and reports failure instead of being best-effort.
-* ``end()`` is idempotent and always closes the native handle.
+  it, so a suspended (consent) operation still blocks competing operations. ``suspend()`` returns a single-use
+  token bound to that suspension; stale, replayed, foreign or invalid tokens are ignored. Keeper steps are bound
+  to their keeper under the lock.
+* Cancellation is read fail closed: an unreadable dialog counts as a Cancel while stopping is still allowed, and
+  ``begin_saving()`` (atomic decision plus transition into non-cancellable saving) refuses unless the Cancel
+  state was read successfully.
+* ``begin()``/``resume()`` roll back completely on any failure (native create, keeper thread start); a dialog
+  lost to a native failure is restored by the next keeper step. ``end()`` is idempotent and always releases.
 """
 from threading import Event, RLock, Thread
 
 
+class _Suspension:
+    """Opaque, single-use claim on one specific suspension of one specific operation."""
+    __slots__ = ('owner', 'op', 'title_id', 'cancellable', 'locked', 'percent', 'line')
+
+    def __init__(self, owner, op, title_id, cancellable, locked, percent, line):
+        self.owner, self.op, self.title_id, self.cancellable = owner, op, title_id, cancellable
+        self.locked, self.percent, self.line = locked, percent, line
+
+
 class ModalProgress:
+    """State: idle (not owned) -> visible (owned, dialog open) <-> suspended (owned, dialog closed, one live
+    token) -> idle via ``end()``. A visible dialog may be momentarily lost (native failure); the keeper
+    restores it. Every public method runs under one re-entrant lock and never leaves a half-made state."""
+
     def __init__(self, xbmcgui, localize, keeper=True, interval=0.25):
         self._gui = xbmcgui
         self._text = localize
@@ -30,6 +45,7 @@ class ModalProgress:
         self._lock = RLock()
         self._owned = False
         self._op = 0
+        self._suspension = None       # the one live resume token, while suspended
         self._stop = None
         self._dialog = None
         self._title_id = None
@@ -57,17 +73,24 @@ class ModalProgress:
         return dialog
 
     def begin(self, title_id, line_id, cancellable=True):
-        """Open the dialog. Returns False, changing nothing, if one is already open."""
+        """Open the dialog and take ownership. Returns False, changing nothing, if an operation owns the modal.
+        If anything fails, no dialog, keeper or ownership is left behind."""
         with self._lock:
             if self._owned or self._dialog is not None:
                 return False
             line = self._text(line_id)
-            self._dialog = self._create(title_id, line)
-            self._owned = True
+            dialog = self._create(title_id, line)
+            self._dialog, self._owned = dialog, True
             self._op += 1
+            self._suspension = None
             self._line, self._title_id, self._cancellable = line, title_id, cancellable
             self._locked, self._cancel_requested, self._percent, self.ignored_cancels = False, False, 0, 0
-            self._start_keeper()
+            try:
+                self._start_keeper()
+            except BaseException:
+                self._close_dialog()
+                self._owned = False
+                raise
             return True
 
     def update(self, percent, line):
@@ -84,19 +107,33 @@ class ModalProgress:
         except Exception:
             pass
 
-    def _poll(self):
+    def _read(self):
+        """(pressed, readable). An unreadable dialog is never reported as "not cancelled"."""
         if self._dialog is None:
-            return False
+            return False, True
         try:
-            return bool(self._dialog.iscanceled())
+            return bool(self._dialog.iscanceled()), True
         except Exception:
+            return False, False
+
+    def _observe(self):
+        """Read the native Cancel state and remember what it means. Returns True if Cancel was pressed.
+        A failed read cannot prove nobody pressed Cancel, so while stopping is still allowed it counts as a
+        Cancel (fail closed); where Cancel is ignored anyway it changes nothing."""
+        pressed, readable = self._read()
+        if not readable:
+            if self._cancellable and not self._locked:
+                self._cancel_requested = True
+                self._line = self._text(32924)
             return False
+        if pressed:
+            self._note_cancel()
+        return pressed
 
     def cancelled(self):
         """True only when the user pressed Cancel at a point where stopping is safe (sticky)."""
         with self._lock:
-            if self._dialog is not None and self._poll():
-                self._note_cancel()
+            self._observe()
             return self._cancel_requested and self._cancellable and not self._locked
 
     def _note_cancel(self):
@@ -108,18 +145,29 @@ class ModalProgress:
             self._line = self._text(32925 if self._locked else 32926)
 
     def keep_visible(self, keeper=None):
-        """One keeper step: if Cancel was pressed, remember or ignore it and recreate the dialog so it stays up.
-
-        A keeper thread passes its own token; the step is dropped if that keeper is no longer the current one
-        (its dialog was suspended, resumed or ended, or another operation began)."""
+        """One keeper step. If Cancel was pressed, remember or ignore it and recreate the dialog so it stays up;
+        if the dialog was lost, try to bring it back. A keeper passes its own token; the step is dropped unless
+        that keeper is still the current one (not suspended, ended, replaced or superseded)."""
         with self._lock:
             if keeper is not None and (self._stop is not keeper or keeper.is_set()):
                 return False
-            if self._dialog is None or not self._poll():
+            if not self._owned or self._suspension is not None:
                 return False
-            self._note_cancel()
+            if self._dialog is None:
+                return self._restore()
+            if not self._observe():
+                return False
             self._reopen()
             return True
+
+    def _restore(self):
+        try:
+            self._dialog = self._create(self._title_id, self._line)
+        except Exception:
+            self._dialog = None
+            return False
+        self._push()
+        return True
 
     def _reopen(self):
         old, self._dialog = self._dialog, None
@@ -127,8 +175,7 @@ class ModalProgress:
             old.close()
         except Exception:
             pass
-        self._dialog = self._create(self._title_id, self._line)
-        self._push()
+        self._restore()                 # on failure the dialog stays lost; the next keeper step retries
 
     def announce_cancelling(self):
         self.update(self._percent, self._text(32924))
@@ -136,12 +183,18 @@ class ModalProgress:
     def begin_saving(self, line_id=32925):
         """Atomically decide there is no accepted Cancel and enter the non-cancellable saving phase.
 
-        Returns False (and stays cancellable, cancel sticky) when a Cancel has been accepted; the caller must
-        then save nothing. Raises when this operation has no open dialog (fail closed)."""
+        Returns False (staying cancellable, Cancel sticky) when a Cancel has been accepted; the caller must then
+        save nothing. Raises when saving cannot be proven safe: no open dialog, or the Cancel state cannot be
+        read. Nothing is locked in either case."""
         with self._lock:
-            if not self._owned or self._dialog is None:
+            if not self._owned or self._suspension is not None:
+                raise RuntimeError('no running operation to enter saving')
+            if self._dialog is None and not self._restore():
                 raise RuntimeError('no open progress dialog to enter saving')
-            if self._poll():
+            pressed, readable = self._read()
+            if not readable:
+                raise RuntimeError('cancellation state unreadable; refusing to start saving')
+            if pressed:
                 self._note_cancel()
             if self._cancel_requested and self._cancellable and not self._locked:
                 return False
@@ -156,26 +209,38 @@ class ModalProgress:
             self.update(self._percent, self._text(line_id))
 
     def suspend(self):
-        """Close for a consent dialog; a pending cancel is read first and kept."""
+        """Close for a consent dialog. Returns a single-use token for ``resume()`` (None if there is nothing to
+        suspend). A pending or unreadable Cancel is read first and kept."""
         with self._lock:
-            if self._dialog is None:
+            if not self._owned or self._dialog is None or self._suspension is not None:
                 return None
-            if self._poll():
-                self._note_cancel()
-            saved = (self._op, self._title_id, self._cancellable, self._locked, self._percent, self._line)
+            self._observe()
+            token = _Suspension(self, self._op, self._title_id, self._cancellable, self._locked,
+                                self._percent, self._line)
             self._close_dialog()
-            return saved
+            self._suspension = token
+            return token
 
-    def resume(self, saved):
+    def resume(self, token):
+        """Reopen the dialog for exactly the suspension ``token`` came from, once. Stale, replayed, foreign and
+        invalid tokens change nothing. If reopening fails the token stays valid and the failure is raised."""
         with self._lock:
-            if saved is None or not self._owned or saved[0] != self._op or self._dialog is not None:
-                return          # stale: that operation ended (or already resumed)
-            _, title_id, cancellable, locked, percent, line = saved
-            self._title_id, self._cancellable, self._locked, self._percent = title_id, cancellable, locked, percent
-            self._line = self._text(32924) if self._cancel_requested and cancellable and not locked else line
-            self._dialog = self._create(title_id, self._line)
-            self._push()
-            self._start_keeper()
+            if (type(token) is not _Suspension or token is not self._suspension or token.owner is not self
+                    or not self._owned or token.op != self._op or self._dialog is not None):
+                return False
+            line = self._text(32924) if self._cancel_requested and token.cancellable and not token.locked \
+                else token.line
+            dialog = self._create(token.title_id, line)
+            self._dialog = dialog
+            try:
+                self._line, self._percent = line, token.percent
+                self._push()
+                self._start_keeper()
+            except BaseException:
+                self._close_dialog()
+                raise
+            self._suspension = None
+            return True
 
     def _close_dialog(self):
         self._stop_keeper()
@@ -187,15 +252,19 @@ class ModalProgress:
                 pass
 
     def end(self):
+        """Close everything and release ownership. Idempotent; ownership is released even if closing fails."""
         with self._lock:
-            self._close_dialog()
-            self._cancel_requested = False
-            self._owned = False
+            try:
+                self._close_dialog()
+            finally:
+                self._suspension = None
+                self._cancel_requested = False
+                self._owned = False
 
     def _start_keeper(self):
         if not self._use_keeper or self._stop is not None:
             return
-        stop = self._stop = Event()
+        stop = Event()
         def run():
             while not stop.wait(self._interval):
                 try:
@@ -203,6 +272,7 @@ class ModalProgress:
                 except Exception:
                     pass
         Thread(target=run, daemon=True).start()
+        self._stop = stop               # published only once the thread really started
 
     def _stop_keeper(self):
         if self._stop is not None:
