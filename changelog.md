@@ -22,6 +22,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs a choice, what is blocked, and whether an earlier review is still
   valid. It changes nothing and offers no Apply action.
 
+## [0.1.2] — 2026-12-09
+
+### Changed
+- Create Build looks for each add-on's original package in order: the verified
+  store, Kodi's package cache, the repository Kodi recorded as the add-on's
+  origin, the official repository, then configured File Manager sources
+  (exact file names only). Every package must equal the installed add-on.
+- Repository add-ons (decided from their verified metadata, not their name)
+  whose original cannot be found are packaged from their installed copies
+  without a question; the Create summary reports how many.
+
+### Fixed
+- A failed DNS lookup no longer blocks that automatic packaging.
+- Add-ons other than repository add-ons still ask for approval before a local
+  copy is saved.
+
 ## [0.1.1] — 2026-12-09
 
 ### Changed
