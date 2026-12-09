@@ -20,6 +20,11 @@ import zipfile
 from typing import Dict, Mapping, Tuple
 
 LOCAL_CAPTURE_SOURCE = "installed_local_capture"
+# D-039: a repository add-on whose original archive could not be obtained is packaged automatically from its
+# installed copy. It is the same local capture with the same weaker provenance, recorded under its own name so the
+# Create summary can report how many were packaged without a per-add-on question.
+LOCAL_REPOSITORY_CAPTURE_SOURCE = "installed_repository_capture"
+LOCAL_CAPTURE_SOURCES = frozenset({LOCAL_CAPTURE_SOURCE, LOCAL_REPOSITORY_CAPTURE_SOURCE})
 LOCAL_CAPTURE_MAX_BYTES = 64 * 1024 * 1024
 
 Parts = Tuple[str, ...]

@@ -103,6 +103,21 @@ class RepositoryArtifactUnlisted(RepositoryArtifactRefusal):
     """
 
 
+class RepositoryArtifactUnavailable(RepositoryArtifactRefusal):
+    """A source could not be used, with nothing received that could be wrong.
+
+    Raised for a timeout, a refused or failed connection, a host that does not resolve (or resolves only
+    to addresses this client never contacts) and an HTTP 404/410. It proves nothing about integrity or
+    security: no unverified byte was accepted. It is still a refusal, so the official path keeps treating
+    it as "not proven unavailable"; only the source-aware acquisition (D-039) reads the difference.
+    Every integrity, TLS, checksum, size, validation and ambiguity refusal stays a plain refusal.
+    """
+
+
+class RepositoryArtifactNotFound(RepositoryArtifactUnavailable):
+    """The server answered 404/410 for an exact location."""
+
+
 @dataclass(frozen=True)
 class OfficialRepositoryConfig:
     """The validated single official directory of the bundled repository add-on."""
@@ -201,7 +216,11 @@ def parse_official_repository_config(addon_xml: bytes) -> OfficialRepositoryConf
     directories = [item for extension in extensions for item in extension.findall("dir")]
     if len(extensions) != 1 or len(directories) != 1:
         raise RepositoryArtifactRefusal("bundled repository must declare exactly one directory")
-    directory = directories[0]
+    return _parse_directory(directories[0])
+
+
+def _parse_directory(directory) -> OfficialRepositoryConfig:
+    """Validate one ``<dir>`` of a repository descriptor (the official one or an installed third-party one)."""
     infos = directory.findall("info")
     checksums = directory.findall("checksum")
     datadirs = directory.findall("datadir")
@@ -260,6 +279,54 @@ def parse_official_repository_config(addon_xml: bytes) -> OfficialRepositoryConf
     )
 
 
+_KODI_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){0,3}")
+
+
+def _version_tuple(text: object) -> Optional[Tuple[int, ...]]:
+    if not isinstance(text, str) or not _KODI_VERSION.fullmatch(text.strip()):
+        return None
+    return tuple(int(part) for part in text.strip().split("."))
+
+
+def parse_repository_directories(
+    addon_xml: bytes, expected_id: str, kodi_version: Optional[str] = None,
+) -> Tuple[Tuple[OfficialRepositoryConfig, ...], int]:
+    """Usable directories of an installed (third-party) repository add-on, and how many were not usable.
+
+    The descriptor must be the add-on named ``expected_id`` and declare ``xbmc.addon.repository``. Each ``<dir>``
+    goes through exactly the validation the official descriptor gets (HTTPS only, one host, safe paths, a named
+    and never lowered checksum algorithm). A directory that is not valid, or that targets another Kodi version
+    (``minversion``/``maxversion``), is skipped and counted; it never makes the others unusable. Nothing here
+    contacts the network.
+    """
+    if not isinstance(addon_xml, bytes) or not 0 < len(addon_xml) <= CONFIG_MAX_BYTES:
+        raise RepositoryArtifactRefusal("repository configuration is unavailable")
+    if b"<!DOCTYPE" in addon_xml or b"<!ENTITY" in addon_xml:
+        raise RepositoryArtifactRefusal("repository configuration is invalid")
+    try:
+        root = ET.fromstring(addon_xml)
+    except ET.ParseError as exc:
+        raise RepositoryArtifactRefusal("repository configuration is invalid") from exc
+    if root.tag != "addon" or root.get("id") != expected_id:
+        raise RepositoryArtifactRefusal("repository configuration names another add-on")
+    extensions = [item for item in root.findall("extension") if item.get("point") == "xbmc.addon.repository"]
+    if not extensions:
+        raise RepositoryArtifactRefusal("add-on is not a repository")
+    current = _version_tuple(kodi_version)
+    usable, skipped = [], 0
+    for extension in extensions:
+        for directory in extension.findall("dir"):
+            low, high = _version_tuple(directory.get("minversion")), _version_tuple(directory.get("maxversion"))
+            if current is not None and ((low is not None and current < low) or (high is not None and current > high)):
+                skipped += 1
+                continue
+            try:
+                usable.append(_parse_directory(directory))
+            except RepositoryArtifactRefusal:
+                skipped += 1
+    return tuple(usable), skipped
+
+
 def _redirect_target(current: str, location: object, tail: Tuple[str, ...], queries: Tuple[str, ...]) -> str:
     if not isinstance(location, str) or not location or len(location) > 4096 or location != location.strip():
         raise RepositoryArtifactRefusal("official repository redirect is invalid")
@@ -305,6 +372,15 @@ def _default_resolve(host: str, port: int):
         if address not in ordered:
             ordered.append(address)
     return ordered
+
+
+def _tls_error_types():
+    """TLS failures (certificate, host name, protocol) are security refusals, never "unavailable"."""
+    try:
+        import ssl
+    except ImportError:
+        return ()
+    return (ssl.SSLError,)
 
 
 def _tls_context():
@@ -375,6 +451,8 @@ class BoundedHttpsGetter:
             )
             if status == 200:
                 return body
+            if status in (404, 410):
+                raise RepositoryArtifactNotFound("official repository returned an unexpected status")
             if status not in _REDIRECT_STATUSES:
                 raise RepositoryArtifactRefusal("official repository returned an unexpected status")
             if hop == MAX_REDIRECTS:
@@ -388,12 +466,12 @@ class BoundedHttpsGetter:
         except RepositoryArtifactRefusal:
             raise
         except (OSError, ValueError, TypeError) as exc:
-            raise RepositoryArtifactRefusal("official repository host could not be resolved") from exc
+            raise RepositoryArtifactUnavailable("official repository host could not be resolved") from exc
         if not resolved or len(resolved) > MAX_RESOLVED_ADDRESSES * 4:
-            raise RepositoryArtifactRefusal("official repository host could not be resolved")
+            raise RepositoryArtifactUnavailable("official repository host could not be resolved")
         # One unsuitable answer taints the whole set: a mixed answer is how rebinding is staged.
         if not all(is_public_address(address) for address in resolved):
-            raise RepositoryArtifactRefusal("official repository host resolves to an unsuitable address")
+            raise RepositoryArtifactUnavailable("official repository host resolves to an unsuitable address")
         return resolved[:MAX_RESOLVED_ADDRESSES]
 
     def _open(self, host: str, addresses):
@@ -405,11 +483,13 @@ class BoundedHttpsGetter:
                 raise
             except (TimeoutError, socket.timeout):
                 timed_out = True
+            except _tls_error_types():
+                raise RepositoryArtifactRefusal("official repository TLS verification failed") from None
             except (OSError, http.client.HTTPException, ValueError):
                 continue
         if timed_out:
-            raise RepositoryArtifactRefusal("official repository request timed out")
-        raise RepositoryArtifactRefusal("official repository request failed")
+            raise RepositoryArtifactUnavailable("official repository request timed out")
+        raise RepositoryArtifactUnavailable("official repository request failed")
 
     def _request_once(self, parts: urllib.parse.SplitResult, *, max_bytes: int, deadline: float,
                       queries: Tuple[str, ...] = ("",)):
@@ -456,8 +536,12 @@ class BoundedHttpsGetter:
         except http.client.IncompleteRead as exc:
             raise RepositoryArtifactRefusal("official repository response was truncated") from exc
         except (TimeoutError, socket.timeout) as exc:
-            raise RepositoryArtifactRefusal("official repository request timed out") from exc
-        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise RepositoryArtifactUnavailable("official repository request timed out") from exc
+        except _tls_error_types() as exc:
+            raise RepositoryArtifactRefusal("official repository TLS verification failed") from exc
+        except OSError as exc:
+            raise RepositoryArtifactUnavailable("official repository request failed") from exc
+        except (http.client.HTTPException, ValueError) as exc:
             raise RepositoryArtifactRefusal("official repository request failed") from exc
         finally:
             if connection is not None:
@@ -551,7 +635,9 @@ class OfficialRepositoryProvider:
         index_max_bytes: int = INDEX_MAX_BYTES,
         index_max_decompressed_bytes: int = INDEX_MAX_DECOMPRESSED_BYTES,
         archive_max_bytes: int = ARCHIVE_MAX_BYTES,
+        require_sidecar: bool = True,
     ):
+        self._require_sidecar = require_sidecar
         self._config = config
         self._transport = transport or BoundedHttpsGetter()
         self._index_max_bytes = index_max_bytes
@@ -579,14 +665,21 @@ class OfficialRepositoryProvider:
         archive_url = self._config.datadir_url + relative
         algorithm = self._config.sidecar_algorithm
         suffix = "." + algorithm
-        sidecar = self._transport.get(
-            archive_url + suffix, max_bytes=SIDECAR_MAX_BYTES, tail=(addon_id, filename + suffix),
-        )
-        expected = _parse_digest(sidecar, names=(filename,), algorithm=algorithm)
+        expected = None
+        try:
+            sidecar = self._transport.get(
+                archive_url + suffix, max_bytes=SIDECAR_MAX_BYTES, tail=(addon_id, filename + suffix),
+            )
+            expected = _parse_digest(sidecar, names=(filename,), algorithm=algorithm)
+        except RepositoryArtifactNotFound:
+            # Many third-party repositories publish no per-archive digest. Only an absent sidecar is tolerated, and
+            # only when the caller proves the bytes another way (installed-content equality); a bad one never is.
+            if self._require_sidecar:
+                raise
         archive = self._transport.get(archive_url, max_bytes=self._archive_max_bytes, tail=(addon_id, filename))
         if declared_size is not None and len(archive) != declared_size:
             raise RepositoryArtifactRefusal("archive size does not match the official index")
-        if _digest(algorithm, archive) != expected:
+        if expected is not None and _digest(algorithm, archive) != expected:
             raise RepositoryArtifactRefusal("archive checksum does not match the official sidecar")
         return filename, archive
 
@@ -595,10 +688,12 @@ class OfficialRepositoryProvider:
             try:
                 self._index = ("ok", self._load_index())
             except RepositoryArtifactRefusal as exc:
-                self._index = ("refused", str(exc))
+                # The failure is remembered with its kind, so a later add-on in the same operation neither repeats
+                # the network wait nor turns an "unavailable" into an integrity refusal or the reverse.
+                self._index = ("refused", exc)
         status, value = self._index
         if status == "refused":
-            raise RepositoryArtifactRefusal(str(value))
+            raise type(value)(str(value))
         return value
 
     def _load_index(self):
@@ -622,3 +717,8 @@ class OfficialRepositoryProvider:
         if expected not in accepted:
             raise RepositoryArtifactRefusal("official index does not match its checksum")
         return _parse_index(xml_bytes)
+
+
+def validate_https_directory(value: object) -> str:
+    """Return a validated HTTPS directory URL (trailing slash) or raise RepositoryArtifactRefusal."""
+    return _https_url(value, "source", directory=True).geturl()

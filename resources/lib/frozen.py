@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import unicodedata
+import urllib.parse
 import weakref
 import xml.etree.ElementTree as ET
 import zipfile
@@ -35,19 +36,26 @@ from resources.lib.artifacts import (
 from resources.lib.dependencies import _is_system_dependency, _strict_version_satisfies
 from resources.lib.failure_diagnostics import emit
 from resources.lib.official_repository import (
+    ARCHIVE_MAX_BYTES,
     OFFICIAL_REPOSITORY_ID,
     BoundedHttpsGetter,
     OfficialRepositoryProvider,
+    RepositoryArtifactNotFound,
     RepositoryArtifactRefusal,
+    RepositoryArtifactUnavailable,
     RepositoryArtifactUnlisted,
     parse_official_repository_config,
+    parse_repository_directories,
+    validate_https_directory,
 )
 from resources.lib.local_capture import (
     LOCAL_CAPTURE_MAX_BYTES,
     LOCAL_CAPTURE_SOURCE,
+    LOCAL_REPOSITORY_CAPTURE_SOURCE,
     LocalCaptureRefusal,
     build_local_capture_zip,
 )
+from resources.lib.source_discovery import is_repository_only as _is_repository_only_xml
 from resources.lib.readonly_io import read_regular_file
 
 if TYPE_CHECKING:
@@ -522,6 +530,21 @@ class InventoryBackend:
         """Last-resort controlled package of the installed add-on (D-033). Unsupported by default."""
         return None
 
+    # D-039 source-aware acquisition. A backend without these simply has no third-party sources.
+    def reset_source_cache(self) -> None:
+        """Forget every source lookup remembered for one operation."""
+
+    def has_third_party_origin(self, addon_id: str) -> bool:
+        return False
+
+    def get_third_party_artifact(self, addon_id: str, version: str) -> Optional[Tuple[str, bytes, str]]:
+        """(filename, bytes, source label) from an installed repository or configured source, or None."""
+        return None
+
+    def is_repository_only(self, addon_id: str, version: str) -> bool:
+        """True only for an installed add-on whose verified metadata declares nothing but repository metadata."""
+        return False
+
     def get_provenance(self, addon_id: str) -> Tuple[ProvenanceStatus, Mapping[str, str]]:
         return ProvenanceStatus.UNKNOWN, {}
 
@@ -970,11 +993,16 @@ class KodiInventoryBackend(InventoryBackend):
         application_addons_dir: Optional[Path] = None,
         https_connect: Optional[Callable[[str, str, int, float], object]] = None,
         https_resolve: Optional[Callable[[str, int], Sequence[str]]] = None,
+        installed_origins: Optional[Callable[[], Mapping[str, str]]] = None,
+        file_sources: Optional[Callable[[], Sequence[str]]] = None,
     ):
         self.rpc = rpc
         self._https_connect = https_connect
         self._https_resolve = https_resolve
+        self._installed_origins = installed_origins
+        self._file_sources = file_sources
         self._official_provider: Optional[OfficialRepositoryProvider] = None
+        self.reset_source_cache()
         self.addons_dir = Path(addons_dir).resolve()
         self.package_cache_dir = Path(package_cache_dir).resolve()
         self.origin_reader = origin_reader
@@ -1238,10 +1266,15 @@ class KodiInventoryBackend(InventoryBackend):
         provider = self._official_repository()
         before = _installed_addon_snapshot(root, addon_id)
         filename, archive = provider.fetch_archive(addon_id, version)
+        self._accept_archive(addon_id, version, root, before, archive, "repository", "official archive")
+        return filename, archive
+
+    def _accept_archive(self, addon_id, version, root, before, archive, label, noun) -> None:
+        """Exact validation and installed-content equality: the one gate every acquired archive passes."""
         try:
-            validate_addon_zip(archive, expected_addon_id=addon_id, expected_version=version, source="repository")
+            validate_addon_zip(archive, expected_addon_id=addon_id, expected_version=version, source=label)
         except ArtifactValidationError as exc:
-            raise RepositoryArtifactRefusal("official archive failed exact validation") from exc
+            raise RepositoryArtifactRefusal(f"{noun} failed exact validation") from exc
         archive_digests = _archive_addon_digests(archive, addon_id)
         # Freshness boundary: the installed evidence is read again immediately before acceptance,
         # through the same trusted root. Anything that changed while the network was in use
@@ -1250,8 +1283,171 @@ class KodiInventoryBackend(InventoryBackend):
         if after != before:
             raise RepositoryArtifactRefusal("installed add-on content changed during acquisition")
         if not _installed_matches_archive(after.digests, archive_digests):
-            raise RepositoryArtifactRefusal("installed add-on content differs from the official archive")
-        return filename, archive
+            raise RepositoryArtifactRefusal(f"installed add-on content differs from the {noun}")
+
+    # ---- D-039: source-aware acquisition -------------------------------------------------------------------
+
+    def reset_source_cache(self) -> None:
+        """Start of one operation: forget remembered lookups, failed hosts and origin evidence."""
+        self._tp_providers: Dict[str, object] = {}
+        self._failed_hosts: set = set()
+        self._tp_getter = None
+        self._origins_cache: Optional[Mapping[str, str]] = None
+        self._sources_cache: Optional[Tuple[str, ...]] = None
+        self._kodi_version_cache: Optional[str] = None
+        self._kodi_version_read = False
+        self._official_provider = None
+
+    def _origin_of(self, addon_id: str) -> Optional[str]:
+        """The installed third-party repository Kodi recorded for this add-on, or None. Evidence, not proof."""
+        if self._installed_origins is None:
+            return None
+        if self._origins_cache is None:
+            try:
+                self._origins_cache = dict(self._installed_origins())
+            except Exception:
+                self._origins_cache = {}
+        origin = self._origins_cache.get(addon_id)
+        if not origin or origin in (OFFICIAL_REPOSITORY_ID, addon_id) or not _SAFE_ADDON_COMPONENT.fullmatch(origin):
+            return None
+        return origin
+
+    def has_third_party_origin(self, addon_id: str) -> bool:
+        return self._origin_of(addon_id) is not None
+
+    def _configured_sources(self) -> Tuple[str, ...]:
+        if self._sources_cache is None:
+            try:
+                self._sources_cache = tuple(str(item) for item in (self._file_sources() if self._file_sources else ()))
+            except Exception:
+                self._sources_cache = ()
+        return self._sources_cache
+
+    def _kodi_version(self) -> Optional[str]:
+        if not self._kodi_version_read:
+            self._kodi_version_read = True
+            try:
+                self._kodi_version_cache = self.get_source_metadata().get("kodi_version")
+            except Exception:
+                self._kodi_version_cache = None
+        return self._kodi_version_cache
+
+    def _tp_transport(self):
+        if self._tp_getter is None:
+            self._tp_getter = _OperationTransport(
+                BoundedHttpsGetter(connect=self._https_connect, resolve=self._https_resolve), self._failed_hosts)
+        return self._tp_getter
+
+    def _origin_providers(self, origin: str):
+        """Providers for the usable HTTPS directories of an installed repository, built once per operation."""
+        cached = self._tp_providers.get(origin)
+        if cached is None:
+            try:
+                xml_bytes = self._read_addon_xml_in(self._home, origin)
+                if xml_bytes is None:
+                    raise RepositoryArtifactUnavailable("origin repository is not installed")
+                try:
+                    configs, _skipped = parse_repository_directories(xml_bytes, origin, self._kodi_version())
+                except RepositoryArtifactRefusal as exc:
+                    raise RepositoryArtifactUnavailable("origin repository descriptor is not usable") from exc
+                if not configs:
+                    raise RepositoryArtifactUnavailable("origin repository has no usable HTTPS directory")
+                cached = [OfficialRepositoryProvider(config, transport=self._tp_transport(), require_sidecar=False)
+                          for config in configs]
+            except RepositoryArtifactUnavailable as exc:
+                cached = exc
+            except (CaptureError, OSError):
+                cached = RepositoryArtifactUnavailable("origin repository could not be read")
+            self._tp_providers[origin] = cached
+        if isinstance(cached, Exception):
+            raise type(cached)(str(cached))
+        return cached
+
+    def _fetch_from_origin(self, origin: str, addon_id: str, version: str):
+        providers = self._origin_providers(origin)
+        unavailable = None
+        for provider in providers:
+            try:
+                return provider.fetch_archive(addon_id, version)
+            except RepositoryArtifactUnlisted:
+                continue
+            except RepositoryArtifactUnavailable as exc:
+                unavailable = exc
+        if unavailable is not None:
+            raise unavailable
+        raise RepositoryArtifactUnlisted("exact version is not listed by the origin repository")
+
+    def _fetch_from_source(self, source: str, addon_id: str, version: str):
+        """Exact file names only, in the source directory and one level below it. Never a listing, never a crawl."""
+        filename = f"{addon_id}-{version}.zip"
+        if source.startswith("https://"):
+            try:
+                base = validate_https_directory(source)
+            except RepositoryArtifactRefusal as exc:
+                raise RepositoryArtifactUnavailable("configured source is not a usable HTTPS directory") from exc
+            transport = self._tp_transport()
+            for url, tail in ((base + filename, (filename,)), (base + addon_id + "/" + filename, (addon_id, filename))):
+                try:
+                    return filename, transport.get(url, max_bytes=ARCHIVE_MAX_BYTES, tail=tail)
+                except RepositoryArtifactNotFound:
+                    continue
+            raise RepositoryArtifactNotFound("configured source does not hold the exact archive")
+        return filename, _read_local_source_archive(source, addon_id, filename)
+
+    def _third_party_suppliers(self, addon_id: str, version: str):
+        origin = self._origin_of(addon_id)
+        if origin is not None:
+            yield "origin_repository", (lambda o=origin: self._fetch_from_origin(o, addon_id, version))
+        for source in self._configured_sources():
+            yield "file_source", (lambda src=source: self._fetch_from_source(src, addon_id, version))
+
+    def get_third_party_artifact(self, addon_id: str, version: str):
+        """Exact original from the installed origin repository, then from configured File Manager sources.
+
+        Every candidate, wherever it came from, must pass exact validation and equal the installed content; a source
+        is a place to look, never proof of origin. Returns (filename, bytes, label). Raises
+        ``RepositoryArtifactUnavailable`` when no source could supply it without anything wrong having been seen,
+        and a plain ``RepositoryArtifactRefusal`` when an integrity or security problem was seen (never a fallback).
+        """
+        if (not isinstance(addon_id, str) or not _SAFE_ADDON_COMPONENT.fullmatch(addon_id)
+                or not isinstance(version, str) or not _SAFE_ADDON_VERSION.fullmatch(version)):
+            raise RepositoryArtifactRefusal("exact add-on identity is invalid")
+        details = next((item for item in self.get_installed_addons() if item.get("addonid") == addon_id), None)
+        root = self._trusted_root(addon_id, details.get("path") if details else None)
+        if root is None:
+            raise RepositoryArtifactRefusal("installed add-on location is not trusted")
+        if root is self._application:
+            raise RepositoryArtifactRefusal("platform-provided add-ons are never acquired")
+        before = None
+        blocked: Optional[RepositoryArtifactRefusal] = None
+        for label, supply in self._third_party_suppliers(addon_id, version):
+            if before is None:
+                before = _installed_addon_snapshot(root, addon_id)
+            try:
+                filename, archive = supply()
+            except (RepositoryArtifactUnlisted, RepositoryArtifactUnavailable):
+                continue
+            except RepositoryArtifactRefusal as exc:
+                blocked = blocked or exc
+                continue
+            try:
+                self._accept_archive(addon_id, version, root, before, archive, label, "archive")
+            except RepositoryArtifactRefusal as exc:
+                blocked = blocked or exc
+                continue
+            return filename, archive, label
+        if blocked is not None:
+            raise RepositoryArtifactRefusal(str(blocked))
+        raise RepositoryArtifactUnavailable("no third-party source supplied the exact original")
+
+    def is_repository_only(self, addon_id: str, version: str) -> bool:
+        try:
+            metadata = self.read_installed_metadata(addon_id)
+        except (CaptureError, OSError):
+            return False
+        if metadata is None or metadata.origin is not InstalledOrigin.HOME:
+            return False
+        return _is_repository_only_xml(metadata.xml_bytes, addon_id, version)
 
     def capture_installed_artifact(self, addon_id: str, version: str) -> Optional[Tuple[str, bytes]]:
         """Package the installed add-on's own files, only for its exact installed ID and version.
@@ -1336,6 +1532,62 @@ def _exact_local_approvals(approvals: Iterable[Tuple[str, str]]) -> frozenset:
     return frozenset(pairs)
 
 
+class _OperationTransport:
+    """Shares one failed-host memory across third-party lookups: a host that timed out, refused the connection or
+    did not resolve is not contacted again in the same operation, so one dead repository costs one wait, not one
+    wait per add-on. A 404 is a normal answer and never marks a host."""
+
+    def __init__(self, base: BoundedHttpsGetter, failed_hosts: set):
+        self._base = base
+        self._failed = failed_hosts
+
+    def get(self, url: str, **kwargs) -> bytes:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if host in self._failed:
+            raise RepositoryArtifactUnavailable("source host was unavailable earlier in this operation")
+        try:
+            return self._base.get(url, **kwargs)
+        except RepositoryArtifactNotFound:
+            raise
+        except RepositoryArtifactUnavailable:
+            self._failed.add(host)
+            raise
+
+
+def _read_local_source_archive(directory: str, addon_id: str, filename: str) -> bytes:
+    """Read one exact file from a configured local directory: absolute, no symbolic links, regular file, bounded."""
+    if not isinstance(directory, str) or not os.path.isabs(directory) or "\x00" in directory:
+        raise RepositoryArtifactUnavailable("configured source is not a usable local directory")
+    try:
+        info = os.lstat(directory)
+    except OSError as exc:
+        raise RepositoryArtifactUnavailable("configured source is not readable") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise RepositoryArtifactUnavailable("configured source is not a directory")
+    for relative in (filename, os.path.join(addon_id, filename)):
+        path = os.path.join(directory, relative)
+        try:
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise RepositoryArtifactUnavailable("configured source file is not readable") from exc
+        try:
+            details = os.fstat(descriptor)
+            if not stat.S_ISREG(details.st_mode):
+                raise RepositoryArtifactRefusal("configured source file is not a regular file")
+            if details.st_size > ARCHIVE_MAX_BYTES:
+                raise RepositoryArtifactRefusal("configured source file exceeds its size limit")
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                data = handle.read(ARCHIVE_MAX_BYTES + 1)
+        finally:
+            os.close(descriptor)
+        if len(data) > ARCHIVE_MAX_BYTES:
+            raise RepositoryArtifactRefusal("configured source file exceeds its size limit")
+        return data
+    raise RepositoryArtifactNotFound("configured source does not hold the exact archive")
+
+
 class ArtifactAcquirer:
     """Acquire exact artifacts in the BM-021A priority order."""
 
@@ -1371,47 +1623,91 @@ class ArtifactAcquirer:
             except Exception as exc:
                 return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
 
-        try:
-            repository_candidate = self.backend.get_repository_artifact(addon_id, version)
-        except RepositoryArtifactUnlisted as exc:
-            # The only proof of unavailability. Fallback needs an approval for this exact pair.
+        # Source-aware acquisition (D-039). The origin repository Kodi recorded for a third-party add-on is looked at
+        # first, then the official repository, then configured File Manager sources; the first archive that passes exact
+        # validation and equals the installed content wins. Only an unproven absence may lead to local packaging.
+        blocked: Optional[Exception] = None
+        unavailable_note: Optional[Exception] = None
+        official_unlisted = False
+        steps = ("third_party", "official")
+        if not self.backend.has_third_party_origin(addon_id):
+            steps = ("official", "third_party")
+        for step in steps:
+            if step == "official":
+                try:
+                    candidate = self.backend.get_repository_artifact(addon_id, version)
+                except RepositoryArtifactUnlisted:
+                    # The only proof of unavailability from the official repository.
+                    official_unlisted = True
+                    continue
+                except RepositoryArtifactUnavailable as exc:
+                    unavailable_note = unavailable_note or exc    # proves nothing, and nothing wrong was seen
+                    continue
+                except RepositoryArtifactRefusal as exc:
+                    # Integrity, security, transport and ambiguity refusals never fall back.
+                    blocked = blocked or exc
+                    continue
+                if candidate is not None:
+                    done = self._accept_original(addon_id, version, candidate, "repository")
+                    if done.status == CaptureStatus.COMPLETE or blocked is None:
+                        return done
+            else:
+                try:
+                    found = self.backend.get_third_party_artifact(addon_id, version)
+                except RepositoryArtifactUnavailable:
+                    continue
+                except RepositoryArtifactRefusal as exc:
+                    blocked = blocked or exc
+                    continue
+                if found is not None:
+                    filename, data, label = found
+                    done = self._accept_original(addon_id, version, (filename, data), label)
+                    if done.status == CaptureStatus.COMPLETE:
+                        return done
+                    blocked = blocked or ValueError(done.error)
+        if blocked is not None:
+            return ArtifactAcquisition(
+                CaptureStatus.INCOMPLETE_ARTIFACT,
+                error=f"exact artifact unavailable for {addon_id} {version}: {blocked}",
+            )
+        # Nothing wrong was seen and no source supplied the original. A repository add-on is packaged from its own
+        # installed copy without a question: it carries only repository metadata, and the same exact, bounded,
+        # twice-scanned local capture rules apply. Any other add-on still needs the user's per-add-on approval,
+        # and only once the official index proved the exact original absent (D-033).
+        if self.backend.is_repository_only(addon_id, version):
+            return self._acquire_local_capture(addon_id, version, automatic=True)
+        if official_unlisted:
             if (addon_id, version) not in self.local_capture_approvals:
                 return ArtifactAcquisition(
                     CaptureStatus.INCOMPLETE_ARTIFACT,
-                    error=f"exact artifact unavailable for {addon_id} {version}: {exc}",
+                    error=f"exact artifact unavailable for {addon_id} {version}: exact version is not listed in the official index",
                     local_capture_eligible=True,
                 )
             return self._acquire_local_capture(addon_id, version)
-        except RepositoryArtifactRefusal as exc:
-            # Integrity, security, transport and ambiguity refusals never fall back.
-            return ArtifactAcquisition(
-                CaptureStatus.INCOMPLETE_ARTIFACT,
-                error=f"exact artifact unavailable for {addon_id} {version}: {exc}",
-            )
-        if repository_candidate is not None:
-            filename, data = repository_candidate
-            try:
-                validate_addon_zip(
-                    data, expected_addon_id=addon_id, expected_version=version, source="repository"
-                )
-                metadata = self.store.import_zip(
-                    data, expected_addon_id=addon_id, expected_version=version, source="repository"
-                )
-                return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, "repository")
-            except ArtifactValidationError as exc:
-                return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
-            except Exception as exc:
-                return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
-
+        suffix = f": {unavailable_note}" if unavailable_note is not None else ""
         return ArtifactAcquisition(
             CaptureStatus.INCOMPLETE_ARTIFACT,
-            error=f"exact artifact unavailable for {addon_id} {version}",
+            error=f"exact artifact unavailable for {addon_id} {version}{suffix}",
         )
 
-    def _acquire_local_capture(self, addon_id: str, version: str) -> ArtifactAcquisition:
-        """D-033: store a controlled package of the installed files, recorded as local capture."""
+    def _accept_original(self, addon_id: str, version: str, candidate, label: str) -> ArtifactAcquisition:
+        filename, data = candidate
+        try:
+            validate_addon_zip(data, expected_addon_id=addon_id, expected_version=version, source=label)
+            metadata = self.store.import_zip(data, expected_addon_id=addon_id, expected_version=version, source=label)
+            return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, label)
+        except ArtifactValidationError as exc:
+            return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
+        except Exception as exc:
+            return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
+
+    def _acquire_local_capture(self, addon_id: str, version: str, *, automatic: bool = False) -> ArtifactAcquisition:
+        """D-033: store a controlled package of the installed files, recorded as local capture.
+
+        ``automatic`` is only for a repository-only add-on (D-039): no approval is asked, and the artifact is
+        recorded under its own source name so the summary can say how many were packaged this way."""
         # The gate comes before any package is created or imported, and checks the exact pair only.
-        if (addon_id, version) not in self.local_capture_approvals:
+        if not automatic and (addon_id, version) not in self.local_capture_approvals:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
                 error=f"local capture is not approved for {addon_id} {version}",
@@ -1430,12 +1726,13 @@ class ArtifactAcquirer:
             )
         filename, data = candidate
         try:
+            source = LOCAL_REPOSITORY_CAPTURE_SOURCE if automatic else LOCAL_CAPTURE_SOURCE
             metadata = self.store.import_zip(
-                data, expected_addon_id=addon_id, expected_version=version, source=LOCAL_CAPTURE_SOURCE,
+                data, expected_addon_id=addon_id, expected_version=version, source=source,
             )
         except Exception as exc:
             return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
-        return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, LOCAL_CAPTURE_SOURCE)
+        return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, source)
 
 
 _IMPORT_RE = re.compile(r"^import$")

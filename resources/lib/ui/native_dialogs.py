@@ -259,6 +259,9 @@ class NativeDialogs:
                                 local_copies = getattr(terminal, 'local_copy_count', 0)
                                 if local_copies:
                                     message += '\n' + self.text(32751) % local_copies
+                                    repository_copies = getattr(terminal, 'repository_copy_count', 0)
+                                    if repository_copies:
+                                        message += '\n' + self.text(32941) % repository_copies
                                 left_out = getattr(terminal, 'excluded_ids', ())
                                 if left_out:
                                     message += '\n' + self.text(32933) % ', '.join(left_out)

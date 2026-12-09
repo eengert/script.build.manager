@@ -1,5 +1,10 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-09)
 
+## December 9 checkpoint — 0.1.2 SOURCE-AWARE ACQUISITION (D-039; local commit, not released)
+
+- Reported problem reproduced on `a14160e`: two installed third-party repository add-ons with no cached ZIP each came back `incomplete_artifact` with consent required. Now: repository-only add-ons (decided from verified `addon.xml`, not the name) are packaged automatically (source `installed_repository_capture`, counted in the Create summary); ordinary third-party add-ons are fetched from their recorded origin repository or a configured File Manager source and accepted only when equal to the installed content; consent remains for everything else. Version stays 0.1.1; nothing published or pushed.
+- Not native-tested: a real third-party repository and `Addons33.db`/`sources.xml` reading on Kodi are verified only offline.
+
 ## December 9 checkpoint — D-038: 0.1.1 PUBLISHED (authoritative)
 
 - Build Manager 0.1.1 is live in the Eengert Repository: distribution `main` `96ae3f70cbfe7c2312d8e72050519b3192d8dfab` (from `fd7981b`), ZIP SHA-256 `deac0054bde8e3756f168873b5681fb8b0e96401d2b8003b0faaee12c51dc1db` verified from GitHub Pages, index and MD5 (`0afe5828…`) verified, other add-ons unchanged, 0.1.0 ZIP removed (history kept at `b80dd28`). Source commits (local only, unpushed): `c8760fb`, then documentation.

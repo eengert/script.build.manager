@@ -106,6 +106,7 @@ class CreateTerminal:
     skin_included: bool = False
     private_included: bool = False
     local_copy_count: int = 0
+    repository_copy_count: int = 0    # D-039: of those, repository add-ons packaged automatically
     excluded_ids: tuple = ()          # packages left out at the user's request (never uninstalled)
     def safe_dict(self):
         return dict(vars(self))
@@ -248,6 +249,9 @@ class CreateBuildWorkflow:
         def checkpoint():
             if should_cancel is not None and should_cancel():
                 raise CaptureCancelled()
+        reset = getattr(self.inventory, 'reset_source_cache', None)
+        if callable(reset):
+            reset()               # one Create operation: source lookups are remembered within it, never across
         try:
             engine = self.engine_factory()
             result = engine.capture(request, created_at=self.clock(), **extra)
@@ -377,9 +381,11 @@ class CreateBuildWorkflow:
             self.library.select(entry.entry_id, request.device_profile_id)
         except Exception:
             return CreateTerminal(32735, result.addon_count, result.skin_included, bool(result.private_overlay),
-                                  len(getattr(result, 'local_capture_artifacts', ())), excluded_display)
+                                  len(getattr(result, 'local_capture_artifacts', ())),
+                                  len(getattr(result, 'repository_local_artifacts', ())), excluded_display)
         return CreateTerminal(32736, result.addon_count, result.skin_included, bool(result.private_overlay),
-                              len(getattr(result, 'local_capture_artifacts', ())), excluded_display)
+                              len(getattr(result, 'local_capture_artifacts', ())),
+                              len(getattr(result, 'repository_local_artifacts', ())), excluded_display)
 
 
 def _approved_local_pairs(answer, offered):
@@ -500,9 +506,12 @@ def runtime_create_workflow():
     application_addons = xbmcvfs.translatePath('special://xbmc/addons')
     if not isinstance(application_addons, str) or not os.path.isabs(application_addons):
         raise CreateValidationError()
+    from resources.lib.source_discovery import read_file_sources, read_installed_origins
     inventory = KodiInventoryBackend(rpc, addons_dir=Path(xbmcvfs.translatePath('special://home/addons')),
         package_cache_dir=Path(xbmcvfs.translatePath('special://home/addons/packages')),
-        application_addons_dir=Path(application_addons))
+        application_addons_dir=Path(application_addons),
+        installed_origins=lambda: read_installed_origins(xbmcvfs.translatePath('special://profile/Database/Addons33.db')),
+        file_sources=lambda: read_file_sources(xbmcvfs.translatePath('special://profile/sources.xml')))
     inspector = KodiStateInspector()
     def engine():
         resources = StructuredPrivateResourceManager()

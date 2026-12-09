@@ -18,7 +18,7 @@ from resources.lib.build_library import _validate_bundle, _validate_bundle_struc
 from resources.lib.config import ConfigSettingType, ConfigTargetKind, ConfigAddonUnavailableError, validate_package_id
 from resources.lib.failure_diagnostics import emit
 from resources.lib.frozen import capture_frozen_build, CaptureCancelled, FrozenBuildManifest, CaptureStatus
-from resources.lib.local_capture import LOCAL_CAPTURE_SOURCE
+from resources.lib.local_capture import LOCAL_CAPTURE_SOURCE, LOCAL_CAPTURE_SOURCES, LOCAL_REPOSITORY_CAPTURE_SOURCE
 from resources.lib.manifest import PrivateSettingDeclaration, SettingTargetKind, validate_manifest
 from resources.lib.private_overlay import PrivateOverlay, PrivateOverlayEntry, validate_private_overlay
 from resources.lib.private_resource import StructuredPrivateResourceDeclaration, PrivateResourceNotInitializedError
@@ -160,13 +160,15 @@ class CreateBuildResult:
     # (add-on id, required dependency ids, optional dependency ids): lets the workflow work out what excluding a
     # package affects without any extra Kodi access.
     dependency_parents: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = ()
+    # D-039: the subset of local copies that were repository add-ons packaged automatically, without a question.
+    repository_local_artifacts: tuple[tuple[str, str], ...] = ()
     public_bundle: PreparedPublicBundle | None = field(default=None, repr=False)
     private_overlay: PrivateOverlay | None = field(default=None, repr=False)
 
     def safe_dict(self):
         return {key: (value.value if isinstance(value, Enum) else value)
                 for key, value in vars(self).items()
-                if key not in {"public_bundle", "private_overlay", "dependency_parents"}}
+                if key not in {"public_bundle", "private_overlay", "dependency_parents", "repository_local_artifacts"}}
 
 
 def _canonical(value):
@@ -344,13 +346,16 @@ class CreateBuildCaptureEngine:
                 validate_manifest({"schema_version": 1, "build": {"id": request.build_id, "version": request.build_version},
                                    "addons": [{"addon_id": node.addon_id, "state": "enabled"}]})
             local_copies = tuple(sorted((n.addon_id, n.version) for n in raw.addons
-                                        if n.artifact is not None and n.artifact.source == LOCAL_CAPTURE_SOURCE))
+                                        if n.artifact is not None and n.artifact.source in LOCAL_CAPTURE_SOURCES))
+            repository_copies = tuple(sorted((n.addon_id, n.version) for n in raw.addons
+                                             if n.artifact is not None
+                                             and n.artifact.source == LOCAL_REPOSITORY_CAPTURE_SOURCE))
             parents = tuple(sorted((n.addon_id,
                                     tuple(sorted({e.addon_id for e in n.dependency_edges if not e.optional})),
                                     tuple(sorted({e.addon_id for e in n.dependency_edges if e.optional})))
                                    for n in raw.addons if not n.system))
             result = replace(result, addon_count=len(raw.addons), exact_artifact_count=exact,
-                             dependency_parents=parents,
+                             dependency_parents=parents, repository_local_artifacts=repository_copies,
                              missing_artifact_count=len(gaps), local_capture_artifacts=local_copies,
                              local_capture_candidates=captured.local_capture_candidates)
             if not captured.complete or captured.errors:

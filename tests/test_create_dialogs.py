@@ -294,6 +294,15 @@ class WorkflowDialogTests(unittest.TestCase):
         # Only identity counts and fixed text; no add-on identifiers are shown.
         self.assertNotIn('script.keymap', body)
 
+    def test_completion_reports_repository_add_ons_packaged_automatically(self):
+        self.workflow.execute.return_value = SimpleNamespace(string_id=32736, addon_count=4,
+            skin_included=False, private_included=False, local_copy_count=2, repository_copy_count=2)
+        self.run_ui([(201, 0)], [(201, 0)], [('confirm', 0)], [('ok', 0)])
+        body = self.show.pages[3].body
+        self.assertIn(Addon.strings[32751] % 2, body)
+        self.assertIn(Addon.strings[32941] % 2, body)
+        self.assertNotIn('repository.', body)
+
     def test_completion_without_local_copies_omits_the_disclosure(self):
         self.run_ui([(201, 0)], [(201, 0)], [('confirm', 0)], [('ok', 0)])
         self.assertNotIn(Addon.strings[32751] % 0, self.show.pages[3].body)

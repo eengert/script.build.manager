@@ -1404,3 +1404,7 @@ msgstr ""
 msgctxt "#32940"
 msgid "Saving the packages you approved"
 msgstr ""
+
+msgctxt "#32941"
+msgid "Repository add-ons packaged automatically from their installed copies: %d"
+msgstr ""
