@@ -23,6 +23,10 @@ Initial macOS beta territory is reached only when all eight evidence items are s
 
 Eric accepted the eight beta criteria for the **initial personal macOS beta** and approved publication of Build Manager 0.1.0 (frozen product `73cf24d8`, package SHA-256 `259c4c92d6d8020e58935018d4bd9969f9dc91d4d066ab8b84e97f744a34e5b9`) to the Eengert Repository. Deferred and **not passed**: formal A15 / D-032 preservation qualification; final-package native artifact-decision and blocked-missing-package coverage; final-package native Needs Attention coverage. D-029 and D-030 deferrals and every runtime safety requirement are unchanged. The published-repository native install check is still outstanding. The sections below keep their historical wording.
 
+### Beta qualification closed (D-036, 2026-12-08)
+
+Initial personal macOS beta qualification is **ACCEPTED**. Published version 0.1.0 at Eengert Repository commit `b80dd28bed7b3a0c4db1854b4090f3c991ec3655`. Direct HTTPS installation in Kodi remains untested and moves to Eric's personal beta testing. All D-035 limitations (deferred, not passed) and every safety requirement are preserved.
+
 ### Red Light restoration is a mandatory native beta result (D-034, 2026-11-24)
 
 Eric requires Red Light 2.6.8 structured private-resource restoration (`redlight.settings`) to be tested and demonstrated natively before the initial macOS beta is accepted. This is a narrow exception to D-030 for this scenario only; D-030 still defers every other restart-producing Install/Update/Repair demonstration. It adds to checklist item 4 and does not weaken any other item. A successful offline fixture transfer, a synthetic restart or an isolated dummy-setting check does not by itself establish complete Red Light restoration.

@@ -279,3 +279,14 @@ Eric explicitly approved, on December 8, 2026, (1) acceptance of the eight beta 
 **Deferred, not passed.** (a) Formal A15 / D-032 practical preservation qualification: strict inventories and phase differences were recorded, no reviewed comparator ran and no A15 or practical-preservation PASS is claimed. (b) Native artifact-decision and blocked-missing-package coverage on the final package. (c) Native Needs Attention coverage on the final package. These rest on earlier native evidence (older candidates) and offline coverage only. D-029 and D-030 are unchanged: advanced interrupted-Create recovery and live restart/resume demonstrations other than the D-034 Red Light scenario remain post-beta.
 
 **Unchanged.** All runtime safety requirements (admission, sandbox, no-network, P5 / D2 Option A, activation holds, `competing_operation()`, `verify_restart()`) remain. This decision authorizes the Eengert Repository distribution push only: no Build Manager source-repository push, Agent Handoff, `matrix` integration, normal Kodi or household-device access, or other publication. A native install check from the published repository remains outstanding.
+
+## D-036 — Initial personal macOS beta qualification closed (2026-12-08)
+
+Eric approved acceptance of the combined distribution evidence in place of a separate native HTTPS install test. **Initial personal macOS beta qualification: ACCEPTED.**
+
+**Published.** Build Manager 0.1.0 (frozen product `73cf24d8074715660f9485ab749b0dd3e1f289bd`, package SHA-256 `259c4c92d6d8020e58935018d4bd9969f9dc91d4d066ab8b84e97f744a34e5b9`) is live in the Eengert Repository at distribution commit `b80dd28bed7b3a0c4db1854b4090f3c991ec3655`. GitHub Pages built that commit and the downloaded ZIP matched the approved SHA-256.
+
+**Not tested.** Direct HTTPS installation of Build Manager in Kodi from the published repository was never run; it moves to Eric's personal beta testing.
+
+**Preserved.** Every D-035 limitation stays: formal A15 / D-032 preservation qualification, and final-package native artifact-decision, blocked-missing-package and Needs Attention coverage, are deferred and not passed. D-029 and D-030 deferrals and all runtime safety requirements are unchanged. No other publication, `matrix` integration, Build Manager source-repository push or Agent Handoff is authorized by this decision.
+

@@ -1,5 +1,11 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-08)
 
+## December 8 checkpoint — D-036: BETA QUALIFICATION CLOSED (authoritative; documentation only)
+
+- Initial personal macOS beta qualification is ACCEPTED (D-036). Published: Build Manager 0.1.0, Eengert Repository commit `b80dd28bed7b3a0c4db1854b4090f3c991ec3655`, package SHA-256 `259c4c92…c1566`.
+- Direct HTTPS installation in Kodi was never tested; it is now part of Eric's personal beta testing. All D-035 limitations remain deferred and not passed (A15 / D-032 formal preservation; final-package artifact-decision, blocked-missing-package and Needs Attention native coverage). D-029, D-030 and all runtime safety requirements unchanged.
+- Nothing further is authorized: no pushes, `matrix` integration, Agent Handoff, device access or product change without a new decision.
+
 ## December 8 checkpoint — D-035: INITIAL PERSONAL BETA ACCEPTED; PUBLICATION APPROVED (authoritative; documentation only)
 
 - Eric accepted the eight criteria within the initial personal macOS beta scope and approved publishing Build Manager 0.1.0 (frozen `73cf24d8`, package SHA-256 `259c4c92…c1566`) to the Eengert Repository; see D-035. Deferred and not passed: formal A15 / D-032 preservation qualification; final-package native artifact-decision, blocked-missing-package and Needs Attention coverage. D-029, D-030 and all runtime safety requirements unchanged.
