@@ -456,6 +456,81 @@ class CorrectionFindingTests(Fixture):
         self.assertEqual([ALPHA], self.first_hosts())
 
 
+class DefaultResolverDnsTests(Fixture):
+    """The real default resolver, with only socket.getaddrinfo failing (as in the network-isolated Test.app)."""
+
+    def default_backend(self, sources=()):
+        backend = self.backend(sources=sources)
+        backend._https_resolve = None                    # use the product's own resolver and connector
+        backend._https_connect = None
+        return backend
+
+    def dns_failure(self, error=None):
+        return mock.patch("socket.getaddrinfo", side_effect=error or __import__("socket").gaierror(8, "nodename nor servname"))
+
+    def test_both_repository_only_add_ons_are_packaged_automatically_through_the_acquisition_path(self):
+        self.install_repository("repository.three", ALPHA)
+        self.install_repository("repository.four", BETA)
+        with self.dns_failure() as lookup:
+            backend = self.default_backend()
+            results = [self.acquire(i, "1.0.0", backend) for i in ("repository.three", "repository.four")]
+            captured = capture_frozen_build(backend=backend, store=ArtifactStore(self.base / "capture-store"),
+                build_id="b1", name="b", created_at="2026-12-09T00:00:00Z",
+                root_addon_ids=("repository.three", "repository.four"))
+        self.assertTrue(lookup.called)
+        for result in results:
+            self.assertEqual((CaptureStatus.COMPLETE, LOCAL_REPOSITORY_CAPTURE_SOURCE, False),
+                             (result.status, result.source, result.local_capture_eligible))
+        self.assertTrue(captured.complete)
+        self.assertEqual((), captured.local_capture_candidates)
+        self.assertEqual([], self.mirror.requests)           # nothing was ever sent
+
+    def test_an_ordinary_add_on_cannot_bypass_consent_when_dns_fails(self):
+        self.install("plugin.plain", "1.0.0")
+        with self.dns_failure():
+            backend = self.default_backend()
+            asked = self.acquire("plugin.plain", "1.0.0", backend)
+            approved = self.acquire("plugin.plain", "1.0.0", backend, approvals=(("plugin.plain", "1.0.0"),), fresh=True)
+        for result in (asked, approved):
+            self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
+            self.assertNotEqual(LOCAL_CAPTURE_SOURCE, result.source)
+            self.assertFalse(result.local_capture_eligible)      # absence was never proven, so it is never offered
+
+    def test_the_failed_lookup_is_classified_unavailable_but_other_resolver_outcomes_keep_their_class(self):
+        from resources.lib.official_repository import (
+            BoundedHttpsGetter, RepositoryArtifactRefusal, RepositoryArtifactUnavailable)
+        getter = BoundedHttpsGetter()
+        url = "https://mirrors.kodi.tv/addons/omega/addons.xml.md5"
+        with self.dns_failure(PermissionError(1, "operation not permitted")):
+            with self.assertRaises(RepositoryArtifactUnavailable):
+                getter.get(url, max_bytes=100, tail=("addons.xml.md5",))
+        with self.dns_failure(UnicodeError("label empty")):
+            with self.assertRaises(RepositoryArtifactRefusal) as caught:
+                getter.get(url, max_bytes=100, tail=("addons.xml.md5",))
+            self.assertNotIsInstance(caught.exception, RepositoryArtifactUnavailable)
+
+    def test_a_dns_answer_that_is_not_public_is_still_refused_and_nothing_connects(self):
+        from resources.lib.official_repository import BoundedHttpsGetter, RepositoryArtifactRefusal
+        answer = [(2, 1, 6, "", ("10.0.0.5", 443))]
+        connected = []
+        getter = BoundedHttpsGetter(connect=lambda *a: connected.append(a))
+        with mock.patch("socket.getaddrinfo", return_value=answer):
+            with self.assertRaises(RepositoryArtifactRefusal):
+                getter.get("https://mirrors.kodi.tv/x.zip", max_bytes=100, tail=("x.zip",))
+        self.assertEqual([], connected)
+
+    def test_a_repository_add_on_whose_installed_content_was_altered_is_not_auto_packaged_for_other_failures(self):
+        # An integrity refusal (here: a wrong official digest) still blocks automatic packaging.
+        self.install_repository("repository.alpha", ALPHA)
+        official = _addon_zip("repository.alpha", "1.0.0", files={"addon.xml": repo_xml("repository.alpha", ALPHA), "lib.py": b"VALUE = 9\n"})
+        index = _index([("repository.alpha", "1.0.0", "repository.alpha/repository.alpha-1.0.0.zip", len(official))])
+        self.mirror.publish(archive=official, index_xml=index)
+        self.mirror.route(HOST, "/addons/omega/repository.alpha/repository.alpha-1.0.0.zip", body=official)
+        self.mirror.route(HOST, "/addons/omega/repository.alpha/repository.alpha-1.0.0.zip.md5", body=b"0" * 32 + b"  x.zip\n")
+        result = self.acquire("repository.alpha", "1.0.0")
+        self.assertNotEqual(LOCAL_REPOSITORY_CAPTURE_SOURCE, result.source)
+
+
 class NoSourceTests(Fixture):
     def test_nothing_to_look_at_costs_no_kodi_call_and_no_network(self):
         from resources.lib.official_repository import RepositoryArtifactUnavailable

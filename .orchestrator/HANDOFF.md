@@ -1,5 +1,9 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-09)
 
+## December 9 checkpoint — 0.1.2 NATIVE SMOKE: NOT PASS, DNS CORRECTION APPLIED LOCALLY (D-039)
+
+- Native smoke on `37eb785` (op `343edcfd…`): File Manager source acquisition PASS; automatic repository packaging FAIL (default DNS resolver failure was a plain refusal, blocking the fallback). Eric's own 0.1.1 beta tests of Cancel Build and Exclude package succeeded. Correction committed locally on top of `37eb785`; automatic packaging is proven offline through the acquisition path with the real default resolver failing, and not yet natively. Retained disposable operation `343edcfd…` blocks a new isolation operation until archived. Nothing released, published or pushed.
+
 ## December 9 checkpoint — 0.1.2 SOURCE-AWARE ACQUISITION (D-039; local commit, not released)
 
 - Reported problem reproduced on `a14160e`: two installed third-party repository add-ons with no cached ZIP each came back `incomplete_artifact` with consent required. Now: repository-only add-ons (decided from verified `addon.xml`, not the name) are packaged automatically (source `installed_repository_capture`, counted in the Create summary); ordinary third-party add-ons are fetched from their recorded origin repository or a configured File Manager source and accepted only when equal to the installed content; consent remains for everything else. Version stays 0.1.1; nothing published or pushed.

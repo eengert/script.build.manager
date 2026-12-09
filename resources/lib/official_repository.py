@@ -364,7 +364,11 @@ def is_public_address(text: object) -> bool:
 def _default_resolve(host: str, port: int):
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except (OSError, UnicodeError) as exc:
+    except OSError as exc:
+        # A genuine lookup failure (no DNS, a blocked resolver, an unknown host) proves nothing about integrity or
+        # security: nothing was received. It is "unavailable", so a repository add-on can still be packaged locally.
+        raise RepositoryArtifactUnavailable("official repository host could not be resolved") from exc
+    except UnicodeError as exc:
         raise RepositoryArtifactRefusal("official repository host could not be resolved") from exc
     ordered = []
     for info in infos:
