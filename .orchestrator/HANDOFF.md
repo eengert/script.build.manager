@@ -1,5 +1,10 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-09)
 
+## December 9 checkpoint — D-041: 0.1.2 PUBLISHED (authoritative)
+
+- Build Manager 0.1.2 is live: distribution `main` `a40a717224d8e25abf3e6155edf2b70670a02f63` (from `96ae3f7`), ZIP SHA-256 `4eb6e083acd9d7d58a10af8d7dda865ec2a503332274d12082f2b74f72592076` verified from GitHub Pages, index and MD5 (`bd4b0fd4…`) verified, other add-ons unchanged, 0.1.1 ZIP removed (history kept). Source commits (local, unpushed): `50501d3` and the documentation commits.
+- Outstanding: native HTTPS install/update check; real third-party HTTPS acquisition untested natively; retained operation `c0444651…` needs archival.
+
 ## December 9 checkpoint — D-040: 0.1.2 RELEASE PREPARED, NOT PUBLISHED (authoritative; local commits only)
 
 - Product `8cb0759` accepted; native fallback retry PASS (D-040). Release commit `50501d3358d99e39ce7453521e44607daacc11d0`; package SHA-256 `4eb6e083acd9d7d58a10af8d7dda865ec2a503332274d12082f2b74f72592076` (799031 bytes, 93 members, deterministic rebuild); prepared distribution commit `a40a717224d8e25abf3e6155edf2b70670a02f63` in `/Users/eengert/Documents/Kodi/qualification-inputs/bm-0.1.2-release-prep-20261209/dist-scratch` (parent `96ae3f7`). The real `repository.eengert` is untouched at `96ae3f7`.
