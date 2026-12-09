@@ -22,6 +22,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs a choice, what is blocked, and whether an earlier review is still
   valid. It changes nothing and offers no Apply action.
 
+## [0.1.1] — 2026-12-09
+
+### Changed
+- Create Build runs in a modal progress dialog titled Create Build, with real
+  activity lines and progress, and Cancel works until saving begins. Cancelling
+  before that point saves nothing.
+- When an add-on's original package can't be obtained, the choice is Package
+  local copy, Exclude package or Cancel Build. Excluding leaves the package
+  out of the saved build, recalculates dependencies and asks before dropping
+  add-ons that need it; nothing is uninstalled.
+- Install Build and Update / Repair show their own titled progress dialog.
+
+### Fixed
+- Cancel, consent and progress handling hardened against races, native
+  dialog failures and competing operations.
+
 ## [0.1.0] — 2026-09-17
 
 ### Added

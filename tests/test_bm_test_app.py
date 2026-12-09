@@ -40,6 +40,8 @@ from tools import bm_test_app as bm
 from tools import build_bm023a_adapter
 
 PROJECT = Path(__file__).resolve().parents[1]
+# The product version the host-helper fixtures bind to is the tracked add-on version, not a literal.
+BM_VERSION = re.search(r'<addon[^>]*\sversion="([0-9.]+)"', (PROJECT / "addon.xml").read_text(encoding="utf-8")).group(1)
 REAL_CANDIDATE = "8789329054b77815c6f9548fd4ce9beacbe1d348"
 SENTINEL_PASSWORD = "S3ntinel-Kodi-Password-DoNotLeak"
 SENTINEL_PRIVATE = "SENTINEL-PRIVATE-REDLIGHT-VALUE-7731"
@@ -259,7 +261,7 @@ class FakeTransport:
         self.execute_hook = None
         self.details = {
             bm.DRIVER_ID: {"enabled": True, "version": "0.0.17"},
-            bm.BUILD_MANAGER_ID: {"enabled": True, "version": "0.1.0"},
+            bm.BUILD_MANAGER_ID: {"enabled": True, "version": BM_VERSION},
         }
         self.execute_result = "OK"
 
@@ -2293,7 +2295,7 @@ class TestGitSource(TripwireTestCase):
             "other-id": original.replace(b'id="script.build.manager"', b'id="script.other"'),
             "doctype": original.replace(b"<addon", b"<!DOCTYPE addon [<!ENTITY x 'y'>]><addon", 1),
             "malformed": b"<addon id=",
-            "no-version": original.replace(b'version="0.1.0"', b""),
+            "no-version": original.replace(('version="%s"' % BM_VERSION).encode(), b""),
             "wrong-root": b"<notaddon id='script.build.manager' version='1'/>",
         }
         for label, content in cases.items():
@@ -2399,7 +2401,7 @@ class TestGitSource(TripwireTestCase):
         try:
             victim.write_bytes(original + b"\n# DIRTY-WORKING-TREE-BYTES\n")
             evil.write_bytes(b"print('evil')\n")
-            addon_xml.write_bytes(addon_original.replace(b"0.1.0", b"9.9.9"))
+            addon_xml.write_bytes(addon_original.replace(BM_VERSION.encode(), b"9.9.9"))
             candidate = bm.load_candidate(candidate_source(), FIXTURE.good)
         finally:
             victim.write_bytes(original)
@@ -2407,7 +2409,7 @@ class TestGitSource(TripwireTestCase):
             evil.unlink(missing_ok=True)
         self.assertNotIn(b"DIRTY-WORKING-TREE-BYTES", candidate.product_file("resources/lib/utils.py").data)
         self.assertNotIn("resources/lib/untracked_evil.py", [i.path for i in candidate.product])
-        self.assertEqual(candidate.addon_version, "0.1.0")
+        self.assertEqual(candidate.addon_version, BM_VERSION)
 
     def test_checked_out_head_is_not_assumed_to_be_the_candidate(self):
         other = variant("other-head", [("100644", "resources/lib/utils.py", b"# a different commit\n")])
@@ -2840,7 +2842,7 @@ class TestManifest(TripwireTestCase):
         self.assertEqual(manifest["candidate"]["resources_tree"], candidate.resources_tree)
         paths = [entry["path"] for entry in manifest["build_manager"]["files"]]
         self.assertEqual(paths, sorted(item.path for item in candidate.product))
-        self.assertEqual(manifest["build_manager"]["addon_version"], "0.1.0")
+        self.assertEqual(manifest["build_manager"]["addon_version"], BM_VERSION)
         self.assertEqual(manifest["driver"]["adapter_version"], "0.0.17")
         self.assertEqual(manifest["driver"]["default_py_sha256"], hashlib.sha256(driver.data("default.py")).hexdigest())
         self.assertEqual(manifest["driver"]["frozen_install_sha256"], driver.frozen_install_sha256)
@@ -4694,7 +4696,7 @@ class TestRun(TripwireTestCase):
                 self.assertEqual(world.executed, [{"addonid": bm.DRIVER_ID, "params": mode, "wait": False}])
                 self.assertEqual(payload["kodi_addon_view"], {
                     bm.DRIVER_ID: {"enabled": True, "version": "0.0.17"},
-                    bm.BUILD_MANAGER_ID: {"enabled": True, "version": "0.1.0"},
+                    bm.BUILD_MANAGER_ID: {"enabled": True, "version": BM_VERSION},
                 })
                 self.assertTrue(payload["stage_verification"]["installed_equals_manifest"])
                 self.assertEqual(payload["process_after"]["state"], "running_portable")
@@ -5165,7 +5167,7 @@ class TestRun(TripwireTestCase):
         cases = {
             "driver disabled": ({bm.DRIVER_ID: {"enabled": False, "version": "0.0.17"}}, "addon_view_mismatch"),
             "driver version": ({bm.DRIVER_ID: {"enabled": True, "version": "0.0.14"}}, "addon_view_mismatch"),
-            "bm disabled": ({bm.BUILD_MANAGER_ID: {"enabled": False, "version": "0.1.0"}}, "addon_view_mismatch"),
+            "bm disabled": ({bm.BUILD_MANAGER_ID: {"enabled": False, "version": BM_VERSION}}, "addon_view_mismatch"),
             "bm version": ({bm.BUILD_MANAGER_ID: {"enabled": True, "version": "9.9.9"}}, "addon_view_mismatch"),
             "enabled type": ({bm.DRIVER_ID: {"enabled": "yes", "version": "0.0.17"}}, "addon_view_mismatch"),
             "version type": ({bm.DRIVER_ID: {"enabled": True, "version": "bad version!"}}, "addon_view_mismatch"),
@@ -5341,7 +5343,7 @@ class KodiHttpFake:
                 if method == "JSONRPC.Ping":
                     result = "pong"
                 elif method == "Addons.GetAddonDetails":
-                    version = {bm.DRIVER_ID: "0.0.17", bm.BUILD_MANAGER_ID: "0.1.0"}[params["addonid"]]
+                    version = {bm.DRIVER_ID: "0.0.17", bm.BUILD_MANAGER_ID: BM_VERSION}[params["addonid"]]
                     result = {"addon": {"addonid": params["addonid"], "enabled": True, "version": version}}
                 elif method == "Addons.ExecuteAddon":
                     result = "OK"
@@ -5921,7 +5923,7 @@ class TestSnapshot(SnapshotTestCase):
         self.assertIs(addons["plugin.video.redlight"]["enabled"], False)
         self.assertIs(addons["skin.arctic.fuse.3"]["enabled"], True)
         self.assertEqual(addons["plugin.video.redlight"]["version"], "2.6.8")
-        self.assertEqual(payload["build_manager"], {"installed": True, "version": "0.1.0"})
+        self.assertEqual(payload["build_manager"], {"installed": True, "version": BM_VERSION})
         self.assertEqual(payload["driver"], {"installed": True, "version": "0.0.17"})
         self.assertEqual(payload["settings"], {
             "active_skin": "skin.arctic.fuse.3", "present": True, "readable": True,
@@ -6191,7 +6193,7 @@ class TestSnapshot(SnapshotTestCase):
         identity = payload["stage_manifest"]
         self.assertEqual(identity["candidate_commit"], FIXTURE.good)
         self.assertEqual(identity["manifest_sha256"], "e" * 64)
-        self.assertEqual(identity["build_manager_version"], "0.1.0")
+        self.assertEqual(identity["build_manager_version"], BM_VERSION)
         self.assertEqual(identity["driver_adapter_version"], "0.0.17")
         self.assertEqual(identity["configuration_fingerprint"], bm.config_fingerprint(ADAPTER_VALUES))
         self.assertTrue(payload["stage_verification"]["installed_equals_manifest"])
