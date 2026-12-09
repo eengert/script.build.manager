@@ -574,7 +574,8 @@ class CreateIntegrationTests(unittest.TestCase):
         terminal = self.base.workflow.execute(self.base.workflow.preview(self.base.session))
         self.assertEqual(32730, terminal.string_id)
 
-    def test_ui_asks_once_per_add_on_and_returns_only_approved_pairs(self):
+    def test_ui_asks_per_add_on_and_a_cancel_stops_create_without_further_prompts(self):
+        from resources.lib.create_workflow import CreateCancelled
         from resources.lib.ui.native_dialogs import NativeDialogs
         from tests.test_create_workflow import CreateAddon
 
@@ -582,14 +583,25 @@ class CreateIntegrationTests(unittest.TestCase):
             def getLocalizedString(self, identifier):
                 return "ask %s %s" if identifier == 32749 else super().getLocalizedString(identifier)
 
-        answers = iter([True, False])
-        dialogs = SimpleNamespace(confirmation=mock.Mock(side_effect=lambda *a, **k: next(answers)))
+        answers = iter(['package', 'cancel', 'package'])
+        dialogs = SimpleNamespace(consent=mock.Mock(side_effect=lambda *a, **k: next(answers)))
         ui = NativeDialogs(Strings(), mock.Mock(), lambda ms: None, create_dialogs=dialogs)
-        approved = ui.confirm_local_capture((("a.one", "1.0"), ("b.two", "2.0")))
-        self.assertEqual((("a.one", "1.0"),), approved)
-        self.assertEqual(2, dialogs.confirmation.call_count)
-        self.assertEqual(32750, dialogs.confirmation.call_args.kwargs["affirmative_id"])
+        with self.assertRaises(CreateCancelled):
+            ui.confirm_local_capture((("a.one", "1.0"), ("b.two", "2.0"), ("c.three", "3.0")))
+        self.assertEqual(2, dialogs.consent.call_count)            # the third is never asked
 
+    def test_ui_returns_every_pair_when_all_are_approved(self):
+        from resources.lib.ui.native_dialogs import NativeDialogs
+        from tests.test_create_workflow import CreateAddon
+
+        class Strings(CreateAddon):
+            def getLocalizedString(self, identifier):
+                return "ask %s %s" if identifier == 32749 else super().getLocalizedString(identifier)
+
+        dialogs = SimpleNamespace(consent=mock.Mock(return_value='package'))
+        ui = NativeDialogs(Strings(), mock.Mock(), lambda ms: None, create_dialogs=dialogs)
+        pairs = (("a.one", "1.0"), ("b.two", "2.0"))
+        self.assertEqual(pairs, ui.confirm_local_capture(pairs))
 
 if __name__ == "__main__":
     unittest.main()

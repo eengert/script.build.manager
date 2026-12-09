@@ -109,7 +109,7 @@ class NativeFoundationTests(unittest.TestCase):
                    'resources.lib.plan_model', 'resources.lib.create_workflow'}
         if filename in ('plan_view.py', 'create_dialogs.py'): allowed.add('typing')
         if filename == 'create_dialogs.py': allowed.add('xbmcgui')
-        if filename == 'native_dialogs.py': allowed.add('resources.lib.failure_diagnostics')
+        if filename == 'native_dialogs.py': allowed.update({'resources.lib.failure_diagnostics', 'resources.lib.ui.progress'})
         for n in ast.walk(ast.parse(source)):
             if isinstance(n, (ast.Import, ast.ImportFrom)):
                 self.assertIsInstance(n, ast.ImportFrom, filename)
@@ -127,7 +127,7 @@ class NativeFoundationTests(unittest.TestCase):
                 if n.module == 'resources.lib.create_workflow':
                     self.assertEqual(filename, 'native_dialogs.py')
                     self.assertLessEqual({a.name for a in n.names},
-                                         {'CreateValidationError', 'version_tuple', 'identity'})
+                                         {'CreateValidationError', 'CreateCancelled', 'LocalCaptureDecision', 'version_tuple', 'identity'})
 
     def test_no_engine_imports(self):
         for p in (ROOT/'resources/lib/ui').glob('*.py'):

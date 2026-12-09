@@ -118,12 +118,24 @@ class CreateDialogs:
         result = self.show(page)
         return result, page.focus
 
-    def confirmation(self, body, title_id=32805, affirmative_id=32807):
+    def confirmation(self, body, title_id=32805, affirmative_id=32807, negative_id=32113):
         # A new modal page and distinct result: review's 'apply' is never approval.
         page = CreatePage(self.text(title_id), body=body,
-            actions=(('confirm', self.text(affirmative_id)), ('cancel', self.text(32113))),
+            actions=(('confirm', self.text(affirmative_id)), ('cancel', self.text(negative_id))),
             focus=202)
         return self.show(page) == 'confirm'
+
+    def consent(self, body, title_id=32100):
+        """D-033 local-copy consent: package a local copy, exclude the package, or cancel the build.
+
+        Cancel Build is the default focus, and Escape and remote Back also answer ``cancel``.
+        Returns 'package', 'exclude' or 'cancel'.
+        """
+        page = CreatePage(self.text(title_id), body=body,
+            actions=(('package', self.text(32750)), ('exclude', self.text(32929)), ('cancel', self.text(32928))),
+            focus=203)
+        result = self.show(page)
+        return result if result in ('package', 'exclude') else 'cancel'
 
     def _show(self, page):
         # Lazy import keeps both the page model and other UI routes Kodi-free.

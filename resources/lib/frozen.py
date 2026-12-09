@@ -1600,6 +1600,10 @@ def _platform_node(
     )
 
 
+class CaptureCancelled(Exception):
+    """Capture stopped at a safe point between add-ons; nothing was registered."""
+
+
 def capture_frozen_build(
     *,
     backend: InventoryBackend,
@@ -1613,6 +1617,8 @@ def capture_frozen_build(
     configuration_packages: Sequence[str] = (),
     install_policies: Sequence["FrozenInstallPolicy"] = (),
     local_capture_approvals: Iterable[Tuple[str, str]] = (),
+    progress: Optional[Callable[[str, int, int], None]] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> FrozenBuildCaptureResult:
     """Capture exact installed software for selected roots and dependencies.
 
@@ -1620,6 +1626,10 @@ def capture_frozen_build(
     exact (addon_id, version) pairs only. It is empty by default, so no add-on is ever captured
     locally silently. Consent is a snapshot: if any approved add-on is no longer installed at the
     approved version, local capture is refused for the whole pass and nothing is packaged.
+    ``progress(addon_id, index, total)`` is called before each non-system add-on is examined and
+    ``should_cancel()`` is polled at the top of every iteration, the only safe cancellation points:
+    nothing is registered until the caller commits. Both are optional and never alter results; a
+    failing callback is ignored. A true ``should_cancel()`` raises :class:`CaptureCancelled`.
     """
     listing = tuple(backend.get_installed_addons())
     installed = {}
@@ -1746,7 +1756,20 @@ def capture_frozen_build(
             diagnostic_categories.add("builtin_requirement_incompatible")
 
     nodes: List[AddonCaptureNode] = []
+    reportable = [item for item in sorted(visited) if not _is_system_dependency(item)]
     for addon_id in sorted(visited):
+        if should_cancel is not None:
+            try:
+                cancelled = bool(should_cancel())
+            except Exception:
+                cancelled = False
+            if cancelled:
+                raise CaptureCancelled()
+        if progress is not None and addon_id in reportable:
+            try:
+                progress(addon_id, reportable.index(addon_id) + 1, len(reportable))
+            except Exception:
+                pass
         if _is_system_dependency(addon_id):
             raw = installed.get(addon_id, {})
             nodes.append(

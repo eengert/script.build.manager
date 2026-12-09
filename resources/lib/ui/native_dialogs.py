@@ -1,5 +1,7 @@
 """Skin-owned dialogs. Create uses an injected confirmed workflow; Status and
 Review Changes retain their read-only providers."""
+from resources.lib.create_workflow import CreateCancelled, LocalCaptureDecision
+from resources.lib.ui.progress import create_progress_handler
 from resources.lib.ui.controller import ROUTES, TITLE_IDS, CONTEXT_HELP, Route
 from resources.lib.ui.help_content import SECTIONS
 from resources.lib.ui.models import PageModel, Semantic, SEMANTIC_LABELS
@@ -13,15 +15,21 @@ from resources.lib.failure_diagnostics import call, emit
 from resources.lib.plan_model import PlanState
 S_RESTART_PENDING = 32810    # "Kodi must be fully closed and reopened to continue this operation."
 
+class _AlreadyRunning:
+    string_id = 32927
+
+
 class NativeDialogs:
     def __init__(self, addon, dialog, settle, status_provider=None, create_provider=None, busy=None, install_provider=None, repair_provider=None, create_dialogs=None, main_select=None,
-                 restart_service=None, result_recorder=None):
+                 restart_service=None, result_recorder=None, progress=None):
         self.addon = addon
         self.dialog = dialog
         self.settle = settle
         self.status_provider = status_provider
         self.create_provider = create_provider
         self.busy = busy
+        self.progress = progress      # native modal progress (ui.progress.ModalProgress); preferred over ``busy``
+        self._operation_title = 32101
         self.install_provider = install_provider
         self.repair_provider = repair_provider
         self.main_select = main_select
@@ -241,14 +249,7 @@ class NativeDialogs:
                             self.settle(200)
                             if not confirmed:
                                 break
-                            try:
-                                if self.busy:
-                                    self.busy(True)
-                                workflow.confirm_local_capture = self.confirm_local_capture
-                                terminal = workflow.execute(preview)
-                            finally:
-                                if self.busy:
-                                    self.busy(False)
+                            terminal = self.run_create(workflow, preview)
                             message = self.text(terminal.string_id)
                             if terminal.string_id in (32735, 32736):
                                 message += '\n' + request.build_name + ' ' + request.build_version
@@ -258,6 +259,9 @@ class NativeDialogs:
                                 local_copies = getattr(terminal, 'local_copy_count', 0)
                                 if local_copies:
                                     message += '\n' + self.text(32751) % local_copies
+                                left_out = getattr(terminal, 'excluded_ids', ())
+                                if left_out:
+                                    message += '\n' + self.text(32933) % ', '.join(left_out)
                                 self.present_completion(message)
                             else:
                                 self.dialog.ok(self.text(32100), message)
@@ -287,15 +291,80 @@ class NativeDialogs:
         except Exception:
             pass
 
+    def run_create(self, workflow, preview):
+        """Run Create inside the modal progress dialog; always closes it before returning."""
+        if self.progress is None:
+            try:
+                self.busy_start(32100)
+                workflow.confirm_local_capture = self.confirm_local_capture
+                workflow.confirm_exclusions = self.confirm_exclusions
+                return workflow.execute(preview)
+            finally:
+                if self.busy:
+                    self.busy(False)
+        if not self.progress.begin(32100, 32920, cancellable=True):
+            return _AlreadyRunning()       # another operation owns the modal; nothing ran
+        try:
+            workflow.confirm_local_capture = self.confirm_local_capture_visible
+            workflow.confirm_exclusions = self.confirm_exclusions_visible
+            return workflow.execute(preview, progress=create_progress_handler(self.progress, self.text),
+                                    should_cancel=self.create_cancel_requested)
+        finally:
+            self.progress.end()
+
+    def create_cancel_requested(self):
+        if self.progress.cancelled():
+            self.progress.announce_cancelling()
+            return True
+        return False
+
+    def confirm_local_capture_visible(self, candidates):
+        """The D-033 consent must be answerable: close the progress dialog for it, then restore it."""
+        saved = self.progress.suspend()
+        cancelled = False
+        try:
+            return self.confirm_local_capture(candidates)
+        except CreateCancelled:
+            cancelled = True          # never reopen the progress dialog just to close it again
+            raise
+        finally:
+            if not cancelled:
+                self.progress.resume(saved)
+
+    def confirm_exclusions_visible(self, excluded_ids, dependent_ids):
+        saved = self.progress.suspend()
+        cancelled = False
+        try:
+            return self.confirm_exclusions(excluded_ids, dependent_ids)
+        finally:
+            if not cancelled:
+                self.progress.resume(saved)
+
     def confirm_local_capture(self, candidates):
         """D-033: explicit per-add-on consent. Returns only the (id, version) pairs approved."""
-        approved = []
+        approved, excluded = [], []
         for addon_id, version in candidates:
-            if self.create_dialogs.confirmation(self.text(32749) % (addon_id, version),
-                                                title_id=32100, affirmative_id=32750):
-                approved.append((addon_id, version))
+            # Cancel Build, Escape and remote Back all answer "cancel": the whole Create stops here and
+            # no further consent is asked. Excluding leaves the package out; nothing is uninstalled.
+            answer = self.create_dialogs.consent(self.text(32749) % (addon_id, version))
             self.settle(200)
+            if answer == 'package':
+                approved.append((addon_id, version))
+            elif answer == 'exclude':
+                excluded.append((addon_id, version))
+            else:
+                raise CreateCancelled()
+        if excluded:
+            return LocalCaptureDecision(tuple(approved), tuple(excluded))
         return tuple(approved)
+
+    def confirm_exclusions(self, excluded_ids, dependent_ids):
+        """Explain what excluding a package also leaves out; True only on an explicit Exclude."""
+        confirmed = self.create_dialogs.confirmation(
+            self.text(32930) % (', '.join(excluded_ids), ', '.join(dependent_ids)),
+            title_id=32100, affirmative_id=32931, negative_id=32928)
+        self.settle(200)
+        return bool(confirmed)
 
     # Install presentation keeps all target/review/lifecycle state in the workflow.
     def install_message(self, string_id):
@@ -424,10 +493,25 @@ class NativeDialogs:
         self.viewer(self.text(32101), self.text(32803))
         return self.execute_install(prepare)
 
+    def busy_start(self, title_id):
+        """Open the progress handle, titled for the running operation when the callback supports it."""
+        if self.busy:
+            set_title = getattr(self.busy, 'set_title', None)
+            if callable(set_title):
+                set_title(self.text(title_id))
+            self.busy(True)
+
     def execute_install(self, execute):
+        if self.progress is not None:
+            # Install and Update / Repair have no safe cancellation point, so the modal is not cancellable.
+            if not self.progress.begin(self._operation_title, 32926, cancellable=False):
+                raise RuntimeError('another operation owns the progress dialog')
+            try:
+                return execute()
+            finally:
+                self.progress.end()
         try:
-            if self.busy:
-                self.busy(True)
+            self.busy_start(self._operation_title)
             return execute()
         finally:
             if self.busy:
@@ -489,10 +573,13 @@ class NativeDialogs:
     # Update / Repair presentation. The workflow owns every decision and transition.
 
     def repair(self):
+        self._operation_title = 32102
         try:
             self.repair_provider().run(self)
         except Exception:
             self.repair_message(repair.S_NOT_APPLIED)
+        finally:
+            self._operation_title = 32101
 
     def repair_message(self, string_id):
         if string_id == S_RESTART_PENDING:
@@ -584,6 +671,7 @@ class NativeDialogs:
                           change_line, self.text(repair.S_CONFIRM_RESTART)))
 
     def install(self):
+        self._operation_title = 32101
         try:
             self.install_provider().run(self)
         except Exception as exc:

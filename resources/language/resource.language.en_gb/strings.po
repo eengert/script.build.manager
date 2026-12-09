@@ -1328,3 +1328,59 @@ msgstr ""
 msgctxt "#33043"
 msgid "Build Manager can no longer confirm that this restart is pending, so nothing was closed. If you were asked to restart Kodi, close it completely and open it again, then open Build Status to check the current state."
 msgstr ""
+
+msgctxt "#32920"
+msgid "Preparing to capture your setup"
+msgstr ""
+
+msgctxt "#32921"
+msgid "Add-on %s of %s: %s"
+msgstr ""
+
+msgctxt "#32922"
+msgid "Checking the captured build"
+msgstr ""
+
+msgctxt "#32923"
+msgid "Create Build was cancelled. No build was saved."
+msgstr ""
+
+msgctxt "#32924"
+msgid "Cancelling. Waiting for a safe stopping point."
+msgstr ""
+
+msgctxt "#32925"
+msgid "Saving the build. This step can't be cancelled."
+msgstr ""
+
+msgctxt "#32926"
+msgid "Working. Please wait. This step can't be cancelled safely."
+msgstr ""
+
+msgctxt "#32927"
+msgid "Another Build Manager operation is already running. Nothing was changed."
+msgstr ""
+
+msgctxt "#32928"
+msgid "Cancel Build"
+msgstr ""
+
+msgctxt "#32929"
+msgid "Exclude package"
+msgstr ""
+
+msgctxt "#32930"
+msgid "Excluding %s also leaves out add-ons that require it: %s. They will not be in this build. Nothing is uninstalled from this device. Continue without them?"
+msgstr ""
+
+msgctxt "#32931"
+msgid "Exclude"
+msgstr ""
+
+msgctxt "#32932"
+msgid "This package can't be excluded because the current skin needs it, or nothing would be left to save. No build was saved."
+msgstr ""
+
+msgctxt "#32933"
+msgid "Left out of this build (not uninstalled): %s"
+msgstr ""

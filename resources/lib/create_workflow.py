@@ -1,5 +1,5 @@
 """Trusted Create composition. Only execute() crosses the confirmed write boundary."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import re
@@ -9,14 +9,25 @@ from pathlib import Path
 from resources.lib.a15_observation import observe_create_roots
 from resources.lib.build_library import LibraryConflict
 from resources.lib.config import ConfigPackageLoader
-from resources.lib.create_capture import (CreateBuildRequest, CreateCaptureStatus,
+from resources.lib.create_capture import (CreateBuildRequest, CreateCaptureStatus, PublicCaptureSpecification,
     PublicCaptureSpecification, PublicSettingTarget, PreparedPublicBundle)
 from resources.lib.dependencies import _is_system_dependency
 from resources.lib.manifest import SettingTargetKind, validate_manifest
 from resources.lib.resolver import resolve_manifest
 from resources.lib.private_overlay import PrivateOverlayConflict, PrivateOverlay, validate_private_overlay
-from resources.lib.frozen import FrozenBuildManifest, InstalledOrigin
+from resources.lib.frozen import CaptureCancelled, FrozenBuildManifest, InstalledOrigin
 from resources.lib.redlight_resource import redlight_declaration
+
+
+class CreateCancelled(Exception):
+    """The user chose to stop Create (for example at the local-copy consent). Nothing is registered."""
+
+
+@dataclass(frozen=True)
+class LocalCaptureDecision:
+    """The user's per-package answers at the D-033 consent: package a local copy, or exclude the package."""
+    approved: tuple = ()
+    excluded: tuple = ()
 
 
 class CreateValidationError(ValueError):
@@ -95,6 +106,7 @@ class CreateTerminal:
     skin_included: bool = False
     private_included: bool = False
     local_copy_count: int = 0
+    excluded_ids: tuple = ()          # packages left out at the user's request (never uninstalled)
     def safe_dict(self):
         return dict(vars(self))
 
@@ -130,6 +142,7 @@ class CreateBuildWorkflow:
         self.clock = clock or (lambda: datetime.now(timezone.utc).isoformat())
         # D-033: presentation-layer consent callback. None means no local capture is ever offered.
         self.confirm_local_capture = None
+        self.confirm_exclusions = None     # (excluded ids, dependent ids) -> bool; required before dependents are dropped
 
     def _is_application_addon(self, addon_id, inventory):
         metadata = self.inventory.read_installed_metadata(addon_id, installed=inventory)
@@ -200,8 +213,13 @@ class CreateBuildWorkflow:
             private_overlay_id=overlay_id)
         return CreatePreview(request, tuple(c.label for c in session.components if c.addon_id not in session.selected), session.include_private)
 
-    def execute(self, preview):
+    def execute(self, preview, progress=None, should_cancel=None):
         """Called only after native confirmation; preserve the one previewed request.
+
+        Optional ``progress(event)`` receives real milestones only: ``('addon', id, index, total)``
+        per add-on examined, then ``('checking',)`` and ``('saving',)``. ``should_cancel()`` is polled
+        between add-ons and once before checking; after ``('saving',)`` the commit can no longer be
+        cancelled. Cancellation returns ``CreateTerminal(32923)`` with nothing registered.
 
         ``self.confirm_local_capture`` (D-033, set by the presentation layer) receives the (addon_id, version) pairs whose exact
         original is demonstrably unavailable and returns the pairs the user approved, one by one.
@@ -214,17 +232,57 @@ class CreateBuildWorkflow:
         leave an unregistered private orphan; it never publishes the wrong data.
         """
         request = preview.request
+        excluded_display = ()
+        extra = {}
+        if progress is not None or should_cancel is not None:
+            extra = {'progress': (lambda addon_id, index, total: progress(('addon', addon_id, index, total)))
+                     if progress is not None else None, 'should_cancel': should_cancel}
+        def note(*event):
+            if progress is not None:
+                try:
+                    progress(event)
+                except Exception:
+                    pass
         try:
             engine = self.engine_factory()
-            result = engine.capture(request, created_at=self.clock())
+            result = engine.capture(request, created_at=self.clock(), **extra)
             candidates = tuple(getattr(result, 'local_capture_candidates', ()))
             if (result.status is not CreateCaptureStatus.COMPLETE and candidates
                     and self.confirm_local_capture is not None):
-                approved = _approved_local_pairs(self.confirm_local_capture(candidates), candidates)
-                if approved:
-                    result = engine.capture(request, created_at=self.clock(), local_capture_approvals=approved)
+                answer = self.confirm_local_capture(candidates)
+                if isinstance(answer, LocalCaptureDecision):
+                    approved_raw, excluded_raw = answer.approved, answer.excluded
+                else:
+                    approved_raw, excluded_raw = answer, ()
+                approved = _approved_local_pairs(approved_raw, candidates)
+                excluded_pairs = _approved_local_pairs(excluded_raw, candidates)
+                if set(approved) & set(excluded_pairs):
+                    approved = excluded_pairs = ()          # a contradictory answer authorises nothing
+                excluded_ids = tuple(sorted(addon_id for addon_id, _ in excluded_pairs))
+                if excluded_ids:
+                    plan = _exclusion_plan(request, result, excluded_ids)
+                    if plan is None:
+                        return CreateTerminal(32932)        # excluding it would drop the skin or everything
+                    request, removed, dependents = plan
+                    if dependents:
+                        # Dependent add-ons are only dropped after an explicit, informed confirmation.
+                        if self.confirm_exclusions is None:
+                            return CreateTerminal(32730)
+                        if not self.confirm_exclusions(excluded_ids, dependents):
+                            raise CreateCancelled()
+                    excluded_display = tuple(sorted(set(removed) | set(excluded_ids)))
+                    result = engine.capture(request, created_at=self.clock(), local_capture_approvals=approved,
+                                            **extra)
+                elif approved:
+                    result = engine.capture(request, created_at=self.clock(), local_capture_approvals=approved,
+                                            **extra)
+            if should_cancel is not None and should_cancel():
+                raise CaptureCancelled()
+        except (CaptureCancelled, CreateCancelled):
+            return CreateTerminal(32923)
         except Exception:
             return CreateTerminal(32732)
+        note('checking')
         if result.status is not CreateCaptureStatus.COMPLETE:
             gaps = set(result.gaps)
             category = 32723 if 'ACTIVE_SKIN_UNAVAILABLE' in gaps else 32730 if 'SOFTWARE_INCOMPLETE' in gaps else 32731 if gaps & {
@@ -264,6 +322,7 @@ class CreateBuildWorkflow:
                     resource_declarations=request.private_resources)
         except Exception:
             return CreateTerminal(32732)
+        note('saving')
         def register():
             with public.registration_inputs() as inputs:
                 return self.library.register(*inputs)
@@ -298,9 +357,9 @@ class CreateBuildWorkflow:
             self.library.select(entry.entry_id, request.device_profile_id)
         except Exception:
             return CreateTerminal(32735, result.addon_count, result.skin_included, bool(result.private_overlay),
-                                  len(getattr(result, 'local_capture_artifacts', ())))
+                                  len(getattr(result, 'local_capture_artifacts', ())), excluded_display)
         return CreateTerminal(32736, result.addon_count, result.skin_included, bool(result.private_overlay),
-                              len(getattr(result, 'local_capture_artifacts', ())))
+                              len(getattr(result, 'local_capture_artifacts', ())), excluded_display)
 
 
 def _approved_local_pairs(answer, offered):
@@ -314,6 +373,48 @@ def _approved_local_pairs(answer, offered):
             return ()
         approved.add(item)
     return tuple(sorted(approved))
+
+
+def _exclusion_plan(request, result, excluded_ids):
+    """Recalculate the dependency closure after excluding packages.
+
+    Returns ``(new_request, removed_roots, dependents)`` or ``None`` when the exclusion would remove the
+    current skin or leave nothing to save. ``removed_roots`` are the selected add-ons dropped from the
+    build (the excluded ones and any whose required dependencies include an excluded package);
+    ``dependents`` are those dropped only because they need an excluded package. Optional dependencies
+    never force a removal. Settings captured for dropped add-ons are dropped with them. Nothing is ever
+    uninstalled from the device: only the saved request changes.
+    """
+    required = {addon_id: set(deps) for addon_id, deps in getattr(result, 'dependency_parents', ())}
+    excluded = set(excluded_ids)
+
+    def needs(root):
+        seen, stack = set(), [root]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            stack.extend(required.get(current, ()))
+        return seen
+
+    roots = tuple(request.root_addon_ids)
+    removed = tuple(root for root in roots if needs(root) & excluded)
+    dependents = tuple(sorted(root for root in removed if root not in excluded))
+    if any(root.startswith('skin.') and root == request.expected_active_skin for root in removed):
+        return None
+    remaining = tuple(root for root in roots if root not in removed)
+    if not remaining and not request.include_active_skin:
+        return None
+    gone = set(removed) | excluded
+    settings = tuple(t for t in request.public_capture.settings if t.addon_id not in gone)
+    private = tuple(t for t in request.private_settings if t.addon_id not in gone)
+    resources = tuple(r for r in request.private_resources if r.owner_addon_id not in gone)
+    overlay = request.private_overlay_id if (private or resources) else ''
+    return (replace(request, root_addon_ids=remaining,
+                    public_capture=PublicCaptureSpecification(settings=settings, files=request.public_capture.files),
+                    private_settings=private, private_resources=resources, private_overlay_id=overlay),
+            removed, dependents)
 
 
 def runtime_create_workflow():

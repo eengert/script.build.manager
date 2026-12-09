@@ -281,19 +281,23 @@ class TestBackgroundProgress(unittest.TestCase):
         progress.create.assert_called_once_with('Build Manager')
         progress.close.assert_called_once_with()
 
-    def test_entrypoint_wires_background_handle_without_modal_builtins(self):
+    def test_entrypoint_wires_native_modal_progress_without_builtins_or_background_handle(self):
+        # Create Build, Install and Update / Repair now use the native modal DialogProgress (see
+        # tests/test_create_consent_modal.py); the background handle remains only as a fallback.
         xbmc, addon, gui = Mock(), Mock(), Mock()
         addon.Addon.return_value.getLocalizedString.return_value = 'Build Manager'
         with patch.dict('sys.modules', {'xbmc': xbmc, 'xbmcaddon': addon, 'xbmcgui': gui}):
             with patch('resources.lib.ui.native_dialogs.NativeDialogs') as dialogs:
                 def run():
-                    busy = dialogs.call_args.kwargs['busy']
-                    busy(True)
-                    busy(False)
+                    progress = dialogs.call_args.kwargs['progress']
+                    self.assertNotIn('busy', dialogs.call_args.kwargs)
+                    self.assertTrue(progress.begin(32100, 32920))
+                    progress.end()
                 dialogs.return_value.run.side_effect = run
                 entry.main()
-        gui.DialogProgressBG.assert_called_once_with()
-        gui.DialogProgressBG.return_value.close.assert_called_once_with()
+        gui.DialogProgress.assert_called_once_with()
+        gui.DialogProgress.return_value.close.assert_called_once_with()
+        gui.DialogProgressBG.assert_not_called()
         xbmc.executebuiltin.assert_not_called()
 
     def test_next_operation_gets_its_own_new_handle(self):

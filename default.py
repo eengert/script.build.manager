@@ -17,6 +17,7 @@ def background_busy(xbmcgui, heading):
     on the native destructor (which can close the shared progress window).
     """
     progress = None
+    title = [heading]
 
     def busy(active):
         nonlocal progress
@@ -24,7 +25,7 @@ def background_busy(xbmcgui, heading):
             if progress is None:
                 created = xbmcgui.DialogProgressBG()
                 try:
-                    created.create(heading)
+                    created.create(title[0])
                 except Exception:
                     # close() refuses a null handle if create failed early.
                     # Preserve the primary failure; do not retain this object.
@@ -39,6 +40,12 @@ def background_busy(xbmcgui, heading):
                 progress.close()
             finally:
                 progress = None
+                title[0] = heading
+
+    def set_title(text):
+        """Name the operation for the next progress handle; reset to the default on close."""
+        title[0] = text if isinstance(text, str) and text else heading
+    busy.set_title = set_title
     return busy
 
 
@@ -58,9 +65,10 @@ def main():
             return runtime_update_repair_workflow()
         from resources.lib.restart_action import RestartService
         from resources.lib.completion_presentation import ResultRecorder
-        busy = background_busy(xbmcgui, addon.getLocalizedString(32101))
+        from resources.lib.ui.progress import ModalProgress
+        progress = ModalProgress(xbmcgui, addon.getLocalizedString)
         NativeDialogs(addon, xbmcgui.Dialog(), xbmc.sleep, status_provider(xbmc),
-                      create_provider=runtime_create_workflow, busy=busy, install_provider=install_provider,
+                      create_provider=runtime_create_workflow, progress=progress, install_provider=install_provider,
                       repair_provider=repair_provider, restart_service=RestartService(),
                       result_recorder=ResultRecorder()).run()
     except Exception:
