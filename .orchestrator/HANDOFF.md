@@ -1,5 +1,10 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-09)
 
+## December 9 checkpoint — D-038: 0.1.1 PUBLISHED (authoritative)
+
+- Build Manager 0.1.1 is live in the Eengert Repository: distribution `main` `96ae3f70cbfe7c2312d8e72050519b3192d8dfab` (from `fd7981b`), ZIP SHA-256 `deac0054bde8e3756f168873b5681fb8b0e96401d2b8003b0faaee12c51dc1db` verified from GitHub Pages, index and MD5 (`0afe5828…`) verified, other add-ons unchanged, 0.1.0 ZIP removed (history kept at `b80dd28`). Source commits (local only, unpushed): `c8760fb`, then documentation.
+- Outstanding: native HTTPS install/update check; native cancellation-before-saving and artifact-consent coverage (D-037); smoke-test operation `d0356730…` still blocks a new isolation operation until archived.
+
 ## December 9 checkpoint — D-037: 0.1.1 RELEASE PREPARED, NOT PUBLISHED (authoritative; local commits only)
 
 - Product `07bdeab` accepted (independent review PASS per Supervisor). Native smoke test: NOT PASS for full scope, no defect found; Create (success and failure), Install and Update / Repair modals and terminal restore verified; **cancellation before saving and all artifact-consent choices were not exercised natively** (offline-tested only). Evidence `d034-011-native-smoke-evidence-20261209/`.
