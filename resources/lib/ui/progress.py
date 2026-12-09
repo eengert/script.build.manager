@@ -271,8 +271,12 @@ class ModalProgress:
                     self.keep_visible(stop)
                 except Exception:
                     pass
-        Thread(target=run, daemon=True).start()
-        self._stop = stop               # published only once the thread really started
+        self._stop = stop               # published BEFORE the thread exists, so any rollback can signal it
+        try:
+            Thread(target=run, daemon=True).start()
+        except BaseException:
+            self._stop_keeper()         # sets the event: a worker that did start exits, none is leaked
+            raise
 
     def _stop_keeper(self):
         if self._stop is not None:

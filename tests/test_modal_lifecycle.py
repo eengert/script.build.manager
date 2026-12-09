@@ -354,5 +354,71 @@ class StateTransitionTests(Base):
         self.assertTrue(progress.begin(32100, 32920))
 
 
+class InterruptedKeeperStartupTests(unittest.TestCase):
+    """KeyboardInterrupt immediately after a REAL worker thread started: the worker must actually terminate."""
+
+    def setUp(self):
+        self.gui = FaultGui()
+        self.started, self.events = [], []
+        outer = self
+        class InterruptedThread(threading.Thread):
+            def start(self):
+                super().start()
+                outer.started.append(self)
+                raise KeyboardInterrupt()
+        class RecordingEvent(threading.Event):
+            def __init__(self):
+                super().__init__()
+                outer.events.append(self)
+        self.InterruptedThread, self.RecordingEvent = InterruptedThread, RecordingEvent
+        self.addCleanup(lambda: [e.set() for e in self.events])     # never leak a worker out of the test
+        self.progress = ModalProgress(self.gui, strings(), keeper=True, interval=0.001)
+
+    def patched(self, thread=True):
+        stack = [patch.object(progress_module, 'Event', self.RecordingEvent)]
+        if thread:
+            stack.append(patch.object(progress_module, 'Thread', self.InterruptedThread))
+        for p in stack:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def assert_workers_terminated(self):
+        self.assertEqual(len(self.started), 1)
+        for worker in self.started:
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+
+    def test_interrupt_after_thread_start_in_begin_terminates_the_worker_and_releases_everything(self):
+        self.patched()
+        with self.assertRaises(KeyboardInterrupt):
+            self.progress.begin(32100, 32920)
+        self.assert_workers_terminated()
+        self.assertIsNone(self.progress._stop)
+        self.assertEqual(self.gui.open_handles(), [])
+        self.assertFalse(self.progress.active)
+        patch.stopall()
+        self.assertTrue(self.progress.begin(32100, 32920))        # not blocked
+        self.progress.end()
+
+    def test_interrupt_after_thread_start_in_resume_terminates_the_worker_and_keeps_the_token(self):
+        self.patched(thread=False)
+        self.progress.begin(32100, 32920)
+        token = self.progress.suspend()
+        patcher = patch.object(progress_module, 'Thread', self.InterruptedThread)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with self.assertRaises(KeyboardInterrupt):
+            self.progress.resume(token)
+        self.assert_workers_terminated()
+        self.assertIsNone(self.progress._stop)
+        self.assertEqual(self.gui.open_handles(), [])
+        self.assertFalse(self.progress.begin(32101, 32926))      # ownership preserved
+        patcher.stop()
+        self.assertTrue(self.progress.resume(token))              # token still valid; real worker now runs
+        self.assertEqual(len(self.gui.open_handles()), 1)
+        self.progress.end()
+        self.assertEqual(self.gui.open_handles(), [])
+
+
 if __name__ == '__main__':
     unittest.main()
