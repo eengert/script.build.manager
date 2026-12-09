@@ -1,5 +1,12 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-08)
 
+## December 8 checkpoint — FINAL PACKAGE NATIVE QUALIFICATION: PREPARED, STOPPED AT A SCOPE DECISION (no launch, no profile created)
+
+- Done: Dec 8 operation `f313fe37…` retired by verified same-volume archival (`/Users/eengert/Documents/Kodi/backups/d034-ux-native-redlight-retirement-f313fe37-20261208/`: three directories, journal last, inventories match, no deletion, historical and evidence directories unchanged). AF3 `(16777220, 442000438)` verified identical to its independent backup; Kodi stopped; no `.bm-*` isolation entries remain.
+- Done: local rehearsal repository assembled at `/Users/eengert/Documents/Kodi/qualification-inputs/bm-0.1.0-final-package-local-repo-20261208/served/` from the November 23 `bmlocal` repository add-on (byte-identical zip) and the final package (SHA-256 `259c4c92…c1566`, served bytes identical); `range_server.py` (SHA-256 `b602748d…a25b`, binds `127.0.0.1:8099` only) briefly run, HTTP 206 and full-body identity confirmed, then stopped (no listener left). This is local rehearsal, not published-repository qualification.
+- Stopped before any profile bootstrap or launch because the accepted launch route cannot carry the requested S3/S5 scope. Initial admission (`bm_redlight_admission.launch_admission`) accepts one clean first launch; a second launch is admitted only for the Red Light pending-restart state, so S1 to S5 must fit one Kodi session. `clear_transactions` and `coordinator_guard` refuse any pre-seeded transaction or hold file, so Needs Attention cannot be staged. The October artifact-decision and blocked-missing-package fixtures were hand-built `BuildLibrary.register` records derived from an already-applied build; no repository tool builds them for a fresh profile, so they need new reviewed fixture construction.
+- Eric chose to return to the Supervisor rather than run a reduced set. Decision needed: (a) accept a reduced single-session run (S1, S2, ordinary S3 via GUI drift, S4, S5 Status/Settings/Help) with the three paths resting on October live evidence and offline tests; or (b) authorize fixture construction and any admission change first.
+
 ## December 8 checkpoint — FINAL BETA PACKAGE (supersedes the "frozen beta package" section below; documentation only, no publication)
 
 - The earlier 90-member scratch package (SHA-256 `c2f5dbdc…c1566`, `bm-0.1.0-frozen-package-20261208/`) is retained unchanged and is superseded. It lacked `LICENSE.txt`, and its rehearsal bypassed the release-manifest and zip pins.
