@@ -27,6 +27,10 @@ Eric accepted the eight beta criteria for the **initial personal macOS beta** an
 
 Initial personal macOS beta qualification is **ACCEPTED**. Published version 0.1.0 at Eengert Repository commit `b80dd28bed7b3a0c4db1854b4090f3c991ec3655`. Direct HTTPS installation in Kodi remains untested and moves to Eric's personal beta testing. All D-035 limitations (deferred, not passed) and every safety requirement are preserved.
 
+### Build Manager 0.1.2 release prepared (D-040, 2026-12-09)
+
+Product `8cb0759` accepted; native fallback retry PASS; release commit `50501d33`, package SHA-256 `4eb6e083acd9d7d58a10af8d7dda865ec2a503332274d12082f2b74f72592076`, prepared (unpublished) distribution commit `a40a7172`. Real third-party HTTPS acquisition is untested natively. Publication awaits Eric's approval.
+
 ### Build Manager 0.1.1 published (D-038, 2026-12-09)
 
 Live at distribution commit `96ae3f70`, ZIP SHA-256 `deac0054bde8e3756f168873b5681fb8b0e96401d2b8003b0faaee12c51dc1db`. Native HTTPS install, cancellation-before-saving and artifact-consent coverage remain untested.

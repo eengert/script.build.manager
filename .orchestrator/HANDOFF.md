@@ -1,5 +1,10 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-09)
 
+## December 9 checkpoint — D-040: 0.1.2 RELEASE PREPARED, NOT PUBLISHED (authoritative; local commits only)
+
+- Product `8cb0759` accepted; native fallback retry PASS (D-040). Release commit `50501d3358d99e39ce7453521e44607daacc11d0`; package SHA-256 `4eb6e083acd9d7d58a10af8d7dda865ec2a503332274d12082f2b74f72592076` (799031 bytes, 93 members, deterministic rebuild); prepared distribution commit `a40a717224d8e25abf3e6155edf2b70670a02f63` in `/Users/eengert/Documents/Kodi/qualification-inputs/bm-0.1.2-release-prep-20261209/dist-scratch` (parent `96ae3f7`). The real `repository.eengert` is untouched at `96ae3f7`.
+- Awaiting Eric's publication approval. Outstanding: real third-party HTTPS acquisition untested natively; retained operation `c0444651…` needs archival before another isolation operation.
+
 ## December 9 checkpoint — 0.1.2 NATIVE SMOKE: NOT PASS, DNS CORRECTION APPLIED LOCALLY (D-039)
 
 - Native smoke on `37eb785` (op `343edcfd…`): File Manager source acquisition PASS; automatic repository packaging FAIL (default DNS resolver failure was a plain refusal, blocking the fallback). Eric's own 0.1.1 beta tests of Cancel Build and Exclude package succeeded. Correction committed locally on top of `37eb785`; automatic packaging is proven offline through the acquisition path with the real default resolver failing, and not yet natively. Retained disposable operation `343edcfd…` blocks a new isolation operation until archived. Nothing released, published or pushed.

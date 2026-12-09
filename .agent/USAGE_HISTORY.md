@@ -618,3 +618,5 @@ Task result addendum (WF-ITEM8-CONSOLIDATED-20261017): full host 3799/3801, only
 | claude | Sonnet 5.5 (effort low) | unavailable | BM-012-SOURCE-AWARE-ACQUISITION | implementation | hard | unavailable | unavailable | unavailable | ready for independent review | 1403 focused tests passed, 32 new |
 
 | claude | Sonnet 5.5 (effort low) | unavailable | BM-012-DNS-CORRECTION | correction | easy | unavailable | unavailable | unavailable | ready for review | focused regression passed |
+
+| claude | Sonnet 5.5 (effort low) | unavailable | BM-012-RELEASE-PREP | release preparation | medium | unavailable | unavailable | unavailable | ready for publication approval | scratch package built and verified; related version tests passed |
