@@ -1,4 +1,10 @@
-# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-08)
+# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-09)
+
+## December 9 checkpoint — D-037: 0.1.1 RELEASE PREPARED, NOT PUBLISHED (authoritative; local commits only)
+
+- Product `07bdeab` accepted (independent review PASS per Supervisor). Native smoke test: NOT PASS for full scope, no defect found; Create (success and failure), Install and Update / Repair modals and terminal restore verified; **cancellation before saving and all artifact-consent choices were not exercised natively** (offline-tested only). Evidence `d034-011-native-smoke-evidence-20261209/`.
+- Release commit `c8760fb175edc80d9ac88803f475a6670e085071` (version 0.1.1, release notes, changelog, host-test version binding). Package SHA-256 `deac0054bde8e3756f168873b5681fb8b0e96401d2b8003b0faaee12c51dc1db` (790177 bytes, 92 members, deterministic rebuild). Prepared distribution commit `96ae3f70cbfe7c2312d8e72050519b3192d8dfab` in scratch `/Users/eengert/Documents/Kodi/qualification-inputs/bm-0.1.1-release-prep-20261209/dist-scratch` (parent `fd7981b`); the real `repository.eengert` is untouched at `fd7981b`.
+- Awaiting Eric's publication approval. Retired operation `1974e12d…` was archived under `/Users/eengert/Documents/Kodi/backups/d034-final-package-native-retirement-1974e12d-20261209/`; the smoke-test operation `d0356730…` is retained and blocks a new isolation operation until archived.
 
 ## December 8 checkpoint — D-036: BETA QUALIFICATION CLOSED (authoritative; documentation only)
 

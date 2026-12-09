@@ -612,3 +612,5 @@ Task result addendum (WF-ITEM8-CONSOLIDATED-20261017): full host 3799/3801, only
 | codex | GPT-6 variant unavailable | unavailable | BM-ITEM4-AF3-OBSERVER-KEYCHAIN | qualification tooling | easy | unavailable | unavailable | unavailable | ready for narrow review | 47 affected tests passed |
 
 | codex | GPT-6 variant unavailable | unavailable | BM-ITEM4-AF3-NATIVE-BETA | native qualification | hard | unavailable | unavailable | unavailable | partial, Install failed | native Create passed, failed transaction preserved |
+
+| claude | Sonnet 5.5 (effort low) | start unknown; end 5-hour 35%, weekly 18% | BM-011-RELEASE-PREP | release preparation | medium | unavailable | unavailable | end only | ready for publication approval | scratch package built and verified; related host tests only |
