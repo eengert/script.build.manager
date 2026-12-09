@@ -34,6 +34,10 @@ class LocalCaptureRefusal(Exception):
     """Fail-closed refusal with a fixed reason. No path, value or file name is carried."""
 
 
+class NotRepositoryOnly(LocalCaptureRefusal):
+    """The packaged add-on.xml is not repository-only metadata, so no automatic packaging is authorised (D-039)."""
+
+
 # Generated, reproducible or OS noise that is dropped and counted, never refused.
 _DROPPED_NAMES = frozenset({".ds_store", "thumbs.db"})
 _DROPPED_SUFFIXES = (".log",)

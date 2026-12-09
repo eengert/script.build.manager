@@ -10,6 +10,7 @@ zipping is otherwise intentionally absent.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -53,6 +54,7 @@ from resources.lib.local_capture import (
     LOCAL_CAPTURE_SOURCE,
     LOCAL_REPOSITORY_CAPTURE_SOURCE,
     LocalCaptureRefusal,
+    NotRepositoryOnly,
     build_local_capture_zip,
 )
 from resources.lib.source_discovery import is_repository_only as _is_repository_only_xml
@@ -534,12 +536,18 @@ class InventoryBackend:
     def reset_source_cache(self) -> None:
         """Forget every source lookup remembered for one operation."""
 
-    def has_third_party_origin(self, addon_id: str) -> bool:
-        return False
-
-    def get_third_party_artifact(self, addon_id: str, version: str) -> Optional[Tuple[str, bytes, str]]:
-        """(filename, bytes, source label) from an installed repository or configured source, or None."""
+    def get_origin_artifact(self, addon_id: str, version: str) -> Optional[Tuple[str, bytes, str]]:
+        """(filename, bytes, label) from the installed repository Kodi recorded as the add-on's origin, or None."""
         return None
+
+    def get_file_source_artifact(self, addon_id: str, version: str) -> Optional[Tuple[str, bytes, str]]:
+        """(filename, bytes, label) from a configured File Manager source (exact file name only), or None."""
+        return None
+
+    def capture_repository_only_artifact(self, addon_id: str, version: str) -> Optional[Tuple[str, bytes]]:
+        """Automatic package of a repository-only add-on (D-039). The Kodi backend classifies the very bytes it
+        packages; a backend without a snapshot simply packages what ``capture_installed_artifact`` returns."""
+        return self.capture_installed_artifact(addon_id, version)
 
     def is_repository_only(self, addon_id: str, version: str) -> bool:
         """True only for an installed add-on whose verified metadata declares nothing but repository metadata."""
@@ -1312,9 +1320,6 @@ class KodiInventoryBackend(InventoryBackend):
             return None
         return origin
 
-    def has_third_party_origin(self, addon_id: str) -> bool:
-        return self._origin_of(addon_id) is not None
-
     def _configured_sources(self) -> Tuple[str, ...]:
         if self._sources_cache is None:
             try:
@@ -1394,24 +1399,18 @@ class KodiInventoryBackend(InventoryBackend):
             raise RepositoryArtifactNotFound("configured source does not hold the exact archive")
         return filename, _read_local_source_archive(source, addon_id, filename)
 
-    def _third_party_suppliers(self, addon_id: str, version: str):
-        origin = self._origin_of(addon_id)
-        if origin is not None:
-            yield "origin_repository", (lambda o=origin: self._fetch_from_origin(o, addon_id, version))
-        for source in self._configured_sources():
-            yield "file_source", (lambda src=source: self._fetch_from_source(src, addon_id, version))
+    def _acquire_from(self, addon_id: str, version: str, suppliers):
+        """Try the suppliers in order; the first archive that passes the exact-content gate wins.
 
-    def get_third_party_artifact(self, addon_id: str, version: str):
-        """Exact original from the installed origin repository, then from configured File Manager sources.
-
-        Every candidate, wherever it came from, must pass exact validation and equal the installed content; a source
-        is a place to look, never proof of origin. Returns (filename, bytes, label). Raises
-        ``RepositoryArtifactUnavailable`` when no source could supply it without anything wrong having been seen,
-        and a plain ``RepositoryArtifactRefusal`` when an integrity or security problem was seen (never a fallback).
+        Raises ``RepositoryArtifactUnavailable`` when nothing could be supplied and nothing wrong was seen, and a
+        plain ``RepositoryArtifactRefusal`` when an integrity or security problem was seen (never a fallback).
         """
         if (not isinstance(addon_id, str) or not _SAFE_ADDON_COMPONENT.fullmatch(addon_id)
                 or not isinstance(version, str) or not _SAFE_ADDON_VERSION.fullmatch(version)):
             raise RepositoryArtifactRefusal("exact add-on identity is invalid")
+        suppliers = tuple(suppliers)
+        if not suppliers:
+            raise RepositoryArtifactUnavailable("there is no source to look at")     # no Kodi call, no network
         details = next((item for item in self.get_installed_addons() if item.get("addonid") == addon_id), None)
         root = self._trusted_root(addon_id, details.get("path") if details else None)
         if root is None:
@@ -1420,7 +1419,7 @@ class KodiInventoryBackend(InventoryBackend):
             raise RepositoryArtifactRefusal("platform-provided add-ons are never acquired")
         before = None
         blocked: Optional[RepositoryArtifactRefusal] = None
-        for label, supply in self._third_party_suppliers(addon_id, version):
+        for label, supply in suppliers:
             if before is None:
                 before = _installed_addon_snapshot(root, addon_id)
             try:
@@ -1438,7 +1437,20 @@ class KodiInventoryBackend(InventoryBackend):
             return filename, archive, label
         if blocked is not None:
             raise RepositoryArtifactRefusal(str(blocked))
-        raise RepositoryArtifactUnavailable("no third-party source supplied the exact original")
+        raise RepositoryArtifactUnavailable("no source supplied the exact original")
+
+    def get_origin_artifact(self, addon_id: str, version: str):
+        """Exact original from the installed repository Kodi recorded as this add-on's origin (evidence, not proof)."""
+        origin = self._origin_of(addon_id) if isinstance(addon_id, str) else None
+        suppliers = () if origin is None else (
+            ("origin_repository", lambda: self._fetch_from_origin(origin, addon_id, version)),)
+        return self._acquire_from(addon_id, version, suppliers)
+
+    def get_file_source_artifact(self, addon_id: str, version: str):
+        """Exact original from a configured File Manager source: exact file names only, never a listing."""
+        suppliers = tuple(("file_source", (lambda src=source: self._fetch_from_source(src, addon_id, version)))
+                          for source in self._configured_sources())
+        return self._acquire_from(addon_id, version, suppliers)
 
     def is_repository_only(self, addon_id: str, version: str) -> bool:
         try:
@@ -1449,7 +1461,14 @@ class KodiInventoryBackend(InventoryBackend):
             return False
         return _is_repository_only_xml(metadata.xml_bytes, addon_id, version)
 
+    def capture_repository_only_artifact(self, addon_id: str, version: str) -> Optional[Tuple[str, bytes]]:
+        """D-039: the same controlled package, authorised only if the packaged addon.xml is repository-only."""
+        return self._capture_installed(addon_id, version, require_repository_only=True)
+
     def capture_installed_artifact(self, addon_id: str, version: str) -> Optional[Tuple[str, bytes]]:
+        return self._capture_installed(addon_id, version, require_repository_only=False)
+
+    def _capture_installed(self, addon_id: str, version: str, *, require_repository_only: bool):
         """Package the installed add-on's own files, only for its exact installed ID and version.
 
         Reached solely through an explicit per-add-on authorisation after the official index
@@ -1479,6 +1498,9 @@ class KodiInventoryBackend(InventoryBackend):
             _check_addon_xml_identity(xml_bytes, addon_id, version)
         except CaptureError as exc:
             raise LocalCaptureRefusal("installed add-on metadata does not match its identity") from exc
+        if require_repository_only and not _is_repository_only_xml(xml_bytes, addon_id, version):
+            # Classified on the exact bytes that go into the package: replaced metadata cannot bypass consent.
+            raise NotRepositoryOnly("installed add-on metadata is not repository-only")
         archive, _dropped = build_local_capture_zip(addon_id, files)
         second = _installed_addon_snapshot(root, addon_id)
         if second != first:
@@ -1554,38 +1576,91 @@ class _OperationTransport:
             raise
 
 
-def _read_local_source_archive(directory: str, addon_id: str, filename: str) -> bytes:
-    """Read one exact file from a configured local directory: absolute, no symbolic links, regular file, bounded."""
-    if not isinstance(directory, str) or not os.path.isabs(directory) or "\x00" in directory:
-        raise RepositoryArtifactUnavailable("configured source is not a usable local directory")
+_DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+_FILE_FLAGS = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+
+
+def _step_open(name: str, flags: int, parent: int, *, directory: bool) -> int:
+    """One descriptor-relative, no-follow open. A link or a special file is a refusal, never "missing"."""
     try:
-        info = os.lstat(directory)
+        return os.open(name, flags, dir_fd=parent)
+    except FileNotFoundError:
+        raise
     except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENXIO, errno.EOPNOTSUPP, errno.EISDIR):
+            raise RepositoryArtifactRefusal("configured source holds a link or special file") from exc
         raise RepositoryArtifactUnavailable("configured source is not readable") from exc
-    if not stat.S_ISDIR(info.st_mode):
-        raise RepositoryArtifactUnavailable("configured source is not a directory")
-    for relative in (filename, os.path.join(addon_id, filename)):
-        path = os.path.join(directory, relative)
+
+
+def _read_local_source_archive(directory: str, addon_id: str, filename: str) -> bytes:
+    """Read one exact file from a configured local directory.
+
+    Every component of the directory path, and of the candidate's own path, is opened relative to the previous
+    descriptor with no-follow semantics, so a link anywhere on the path (or the file itself) is refused instead of
+    followed. The candidate is opened non-blocking and must be a regular file before anything is read, so a FIFO or
+    another special file can neither block nor be read. Reads are bounded; every descriptor is closed.
+    """
+    if (not isinstance(directory, str) or not os.path.isabs(directory) or "\x00" in directory
+            or os.open not in os.supports_dir_fd):
+        raise RepositoryArtifactUnavailable("configured source is not a usable local directory")
+    parts = [part for part in directory.split(os.sep) if part]
+    if any(part in (".", "..") for part in parts):
+        raise RepositoryArtifactUnavailable("configured source is not a usable local directory")
+    opened = []
+
+    def descend(start: int, names, *, last_is_file: bool) -> int:
+        current = start
+        for index, name in enumerate(names):
+            is_file = last_is_file and index == len(names) - 1
+            fd = _step_open(name, _FILE_FLAGS if is_file else _DIR_FLAGS, current, directory=not is_file)
+            opened.append(fd)
+            current = fd
+        return current
+
+    try:
+        root = os.open(os.sep, _DIR_FLAGS)
+        opened.append(root)
         try:
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise RepositoryArtifactUnavailable("configured source file is not readable") from exc
-        try:
+            base = descend(root, parts, last_is_file=False)
+        except (FileNotFoundError, RepositoryArtifactRefusal) as exc:
+            # A link (or missing piece) in the configured directory's own path makes the whole source unusable: it
+            # is skipped, nothing is read through it, and it does not count as a security failure of any archive.
+            raise RepositoryArtifactUnavailable("configured source is not a usable local directory") from exc
+        for relative in ((filename,), (addon_id, filename)):
+            before = len(opened)
+            try:
+                descriptor = descend(base, relative, last_is_file=True)
+            except FileNotFoundError:
+                for fd in opened[before:]:
+                    os.close(fd)
+                del opened[before:]
+                continue
             details = os.fstat(descriptor)
             if not stat.S_ISREG(details.st_mode):
-                raise RepositoryArtifactRefusal("configured source file is not a regular file")
+                raise RepositoryArtifactRefusal("configured source holds a link or special file")
             if details.st_size > ARCHIVE_MAX_BYTES:
                 raise RepositoryArtifactRefusal("configured source file exceeds its size limit")
-            with os.fdopen(descriptor, "rb", closefd=False) as handle:
-                data = handle.read(ARCHIVE_MAX_BYTES + 1)
-        finally:
-            os.close(descriptor)
-        if len(data) > ARCHIVE_MAX_BYTES:
-            raise RepositoryArtifactRefusal("configured source file exceeds its size limit")
-        return data
-    raise RepositoryArtifactNotFound("configured source does not hold the exact archive")
+            chunks, total = [], 0
+            while True:
+                chunk = os.read(descriptor, min(65536, ARCHIVE_MAX_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > ARCHIVE_MAX_BYTES:
+                    raise RepositoryArtifactRefusal("configured source file exceeds its size limit")
+            return b"".join(chunks)
+        raise RepositoryArtifactNotFound("configured source does not hold the exact archive")
+    except OSError as exc:
+        if isinstance(exc, RepositoryArtifactUnavailable):
+            raise
+        raise RepositoryArtifactUnavailable("configured source is not readable") from exc
+    finally:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class ArtifactAcquirer:
@@ -1629,10 +1704,9 @@ class ArtifactAcquirer:
         blocked: Optional[Exception] = None
         unavailable_note: Optional[Exception] = None
         official_unlisted = False
-        steps = ("third_party", "official")
-        if not self.backend.has_third_party_origin(addon_id):
-            steps = ("official", "third_party")
-        for step in steps:
+        # Order: recorded origin repository -> official repository -> configured File Manager sources. A step
+        # that has nothing to look at (no recorded origin, no configured source) is skipped without network use.
+        for step in ("origin", "official", "file_source"):
             if step == "official":
                 try:
                     candidate = self.backend.get_repository_artifact(addon_id, version)
@@ -1651,20 +1725,21 @@ class ArtifactAcquirer:
                     done = self._accept_original(addon_id, version, candidate, "repository")
                     if done.status == CaptureStatus.COMPLETE or blocked is None:
                         return done
-            else:
-                try:
-                    found = self.backend.get_third_party_artifact(addon_id, version)
-                except RepositoryArtifactUnavailable:
-                    continue
-                except RepositoryArtifactRefusal as exc:
-                    blocked = blocked or exc
-                    continue
-                if found is not None:
-                    filename, data, label = found
-                    done = self._accept_original(addon_id, version, (filename, data), label)
-                    if done.status == CaptureStatus.COMPLETE:
-                        return done
-                    blocked = blocked or ValueError(done.error)
+                continue
+            lookup = self.backend.get_origin_artifact if step == "origin" else self.backend.get_file_source_artifact
+            try:
+                found = lookup(addon_id, version)
+            except RepositoryArtifactUnavailable:
+                continue
+            except RepositoryArtifactRefusal as exc:
+                blocked = blocked or exc
+                continue
+            if found is not None:
+                filename, data, label = found
+                done = self._accept_original(addon_id, version, (filename, data), label)
+                if done.status == CaptureStatus.COMPLETE:
+                    return done
+                blocked = blocked or ValueError(done.error)
         if blocked is not None:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
@@ -1675,7 +1750,12 @@ class ArtifactAcquirer:
         # twice-scanned local capture rules apply. Any other add-on still needs the user's per-add-on approval,
         # and only once the official index proved the exact original absent (D-033).
         if self.backend.is_repository_only(addon_id, version):
-            return self._acquire_local_capture(addon_id, version, automatic=True)
+            # The classification above is only a hint. The authority is the addon.xml in the very snapshot that is
+            # packaged: if that is not repository-only metadata, nothing is packaged automatically and the add-on
+            # stays on the per-add-on consent path below.
+            automatic = self._acquire_local_capture(addon_id, version, automatic=True)
+            if automatic is not None:
+                return automatic
         if official_unlisted:
             if (addon_id, version) not in self.local_capture_approvals:
                 return ArtifactAcquisition(
@@ -1701,7 +1781,7 @@ class ArtifactAcquirer:
         except Exception as exc:
             return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
 
-    def _acquire_local_capture(self, addon_id: str, version: str, *, automatic: bool = False) -> ArtifactAcquisition:
+    def _acquire_local_capture(self, addon_id: str, version: str, *, automatic: bool = False):
         """D-033: store a controlled package of the installed files, recorded as local capture.
 
         ``automatic`` is only for a repository-only add-on (D-039): no approval is asked, and the artifact is
@@ -1713,7 +1793,12 @@ class ArtifactAcquirer:
                 error=f"local capture is not approved for {addon_id} {version}",
             )
         try:
-            candidate = self.backend.capture_installed_artifact(addon_id, version)
+            if automatic:
+                candidate = self.backend.capture_repository_only_artifact(addon_id, version)
+            else:
+                candidate = self.backend.capture_installed_artifact(addon_id, version)
+        except NotRepositoryOnly:
+            return None
         except (LocalCaptureRefusal, RepositoryArtifactRefusal) as exc:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,

@@ -276,6 +276,201 @@ class OriginRepositoryTests(Fixture):
         self.assertTrue(result.local_capture_eligible)
 
 
+class CorrectionFindingTests(Fixture):
+    """The four independent review findings, through the real acquisition paths."""
+
+    def source_backend(self, xml_path):
+        backend = self.backend()
+        backend._file_sources = lambda: read_file_sources(str(xml_path))
+        return backend
+
+    # 1. automatic capture authorization -------------------------------------------------------------------
+    def test_metadata_replaced_after_classification_cannot_bypass_consent(self):
+        self.install("repository.swap", "1.0.0", repo_xml("repository.swap", ALPHA))
+        backend = self.backend()
+        real = backend.is_repository_only
+
+        def hint(addon_id, version):
+            answer = real(addon_id, version)
+            (self.home / addon_id / "addon.xml").write_bytes(plain_xml(addon_id, version))   # now it ships a script
+            return answer
+        backend.is_repository_only = hint
+        result = self.acquire("repository.swap", "1.0.0", backend)
+        self.assertNotEqual(LOCAL_REPOSITORY_CAPTURE_SOURCE, result.source)
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
+        self.assertTrue(result.local_capture_eligible)           # the ordinary per-add-on consent path
+
+    def test_the_packaged_addon_xml_is_the_classified_one(self):
+        self.install("repository.keep", "1.0.0", repo_xml("repository.keep", ALPHA))
+        result = self.acquire("repository.keep", "1.0.0")
+        import zipfile, io
+        data = self.store.read_bytes(result.metadata.sha256)
+        packaged = zipfile.ZipFile(io.BytesIO(data)).read("repository.keep/addon.xml")
+        self.assertEqual(repo_xml("repository.keep", ALPHA), packaged)
+        self.assertTrue(is_repository_only(packaged, "repository.keep", "1.0.0"))
+
+    # 2. local source safety ---------------------------------------------------------------------------------
+    def local_source(self, name="drop"):
+        folder = self.base / name
+        folder.mkdir()
+        return folder
+
+    def test_a_fifo_candidate_is_rejected_without_blocking(self):
+        import threading
+        self.install("plugin.loose", "1.0.0")
+        folder = self.local_source()
+        fifo = folder / "plugin.loose-1.0.0.zip"
+        os.mkfifo(fifo)
+        outcome = {}
+        worker = threading.Thread(target=lambda: outcome.update(result=self.acquire(
+            "plugin.loose", "1.0.0", self.backend(sources=(str(folder),)), approvals=(("plugin.loose", "1.0.0"),))), daemon=True)
+        worker.start()
+        worker.join(3)
+        if worker.is_alive():                                     # release a blocked reader so the test can finish
+            writer = os.open(fifo, os.O_WRONLY)
+            os.close(writer)
+            worker.join(3)
+            self.fail("a FIFO in a configured source blocked acquisition")
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, outcome["result"].status)
+        self.assertFalse(outcome["result"].local_capture_eligible)
+
+    def test_a_symlinked_directory_component_is_rejected(self):
+        archive = self.install("plugin.loose", "1.0.0")
+        real = self.local_source("realdir")
+        (real / "zips").mkdir()
+        (real / "zips" / "plugin.loose-1.0.0.zip").write_bytes(archive)
+        os.symlink(real, self.base / "linkdir")
+        result = self.acquire("plugin.loose", "1.0.0", self.backend(sources=(str(self.base / "linkdir" / "zips"),)))
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)      # nothing was read through the link
+        self.assertTrue(result.local_capture_eligible)    # the source is skipped as unusable: the consent path remains
+        self.assertEqual([], os.listdir(self.store_root / "artifacts") if (self.store_root / "artifacts").exists() else [])
+
+    def test_a_symlinked_candidate_file_is_rejected_not_treated_as_missing(self):
+        archive = self.install("plugin.loose", "1.0.0")
+        folder = self.local_source()
+        (self.base / "elsewhere.zip").write_bytes(archive)
+        os.symlink(self.base / "elsewhere.zip", folder / "plugin.loose-1.0.0.zip")
+        result = self.acquire("plugin.loose", "1.0.0", self.backend(sources=(str(folder),)))
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
+        self.assertFalse(result.local_capture_eligible)
+
+    def test_a_symlinked_add_on_subdirectory_is_rejected(self):
+        archive = self.install("plugin.loose", "1.0.0")
+        folder = self.local_source()
+        outside = self.local_source("outside")
+        (outside / "plugin.loose-1.0.0.zip").write_bytes(archive)
+        os.symlink(outside, folder / "plugin.loose")
+        result = self.acquire("plugin.loose", "1.0.0", self.backend(sources=(str(folder),)))
+        self.assertFalse(result.local_capture_eligible)
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
+
+    def test_a_regular_file_one_level_below_the_source_is_still_read(self):
+        archive = self.install("plugin.loose", "1.0.0")
+        folder = self.local_source()
+        (folder / "plugin.loose").mkdir()
+        (folder / "plugin.loose" / "plugin.loose-1.0.0.zip").write_bytes(archive)
+        self.assertEqual("file_source", self.acquire("plugin.loose", "1.0.0", self.backend(sources=(str(folder),))).source)
+
+    def test_oversized_local_candidates_are_refused_without_reading_them_whole(self):
+        from resources.lib import frozen
+        self.install("plugin.loose", "1.0.0")
+        folder = self.local_source()
+        (folder / "plugin.loose-1.0.0.zip").write_bytes(b"x" * 64)
+        with mock.patch.object(frozen, "ARCHIVE_MAX_BYTES", 16):
+            result = self.acquire("plugin.loose", "1.0.0", self.backend(sources=(str(folder),)))
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
+        self.assertFalse(result.local_capture_eligible)
+
+    def test_descriptors_are_not_leaked_by_any_local_source_outcome(self):
+        archive = self.install("plugin.loose", "1.0.0")
+        folder = self.local_source()
+        (folder / "plugin.loose-1.0.0.zip").write_bytes(archive)
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(5):
+            self.acquire("plugin.loose", "1.0.0", self.backend(sources=(str(folder), str(self.base / "missing"))), fresh=True)
+        self.assertLessEqual(len(os.listdir("/dev/fd")), before + 1)
+
+    # 3. File Manager source scope -----------------------------------------------------------------------------
+    def test_only_files_sources_are_contacted_never_media_sources(self):
+        self.install("plugin.loose", "1.0.0")
+        xml = self.base / "sources.xml"
+        xml.write_text(
+            "<sources><programs><default pathversion='1'></default></programs>"
+            "<video><source><name>v</name><path pathversion='1'>https://video.example.org/v/</path></source></video>"
+            "<music><source><name>m</name><path pathversion='1'>https://music.example.org/m/</path></source></music>"
+            "<pictures><source><name>p</name><path pathversion='1'>https://pictures.example.org/p/</path></source></pictures>"
+            "<programs><source><name>x</name><path pathversion='1'>https://programs.example.org/x/</path></source></programs>"
+            "<files><default pathversion='1'></default>"
+            "<source><name>f</name><path pathversion='1'>https://files.example.org/pub/</path></source></files></sources>")
+        self.assertEqual(("https://files.example.org/pub/",), read_file_sources(str(xml)))
+        for path in ("/pub/plugin.loose-1.0.0.zip", "/pub/plugin.loose/plugin.loose-1.0.0.zip"):
+            self.mirror.route("files.example.org", path, status=404)
+        self.acquire("plugin.loose", "1.0.0", self.source_backend(xml))
+        self.assertEqual({HOST, "files.example.org"} - {HOST}, {h for h in self.hosts_contacted() if h != HOST})
+
+    # 4. acquisition order ---------------------------------------------------------------------------------------
+    def first_hosts(self):
+        order = []
+        for host, _ in self.mirror.requests:
+            if host not in order:
+                order.append(host)
+        return order
+
+    def test_order_is_origin_then_official_then_file_sources(self):
+        self.install_repository("repository.alpha", ALPHA)
+        archive = self.install("plugin.alpha", "1.0.0", origin="repository.alpha")
+        self.publish(ALPHA, [])                                   # the origin does not list it
+        self.mirror.route("files.example.org", "/pub/plugin.alpha-1.0.0.zip", body=archive)
+        result = self.acquire("plugin.alpha", "1.0.0", self.backend(sources=("https://files.example.org/pub/",)))
+        self.assertEqual("file_source", result.source)
+        self.assertEqual([ALPHA, HOST, "files.example.org"], self.first_hosts())
+
+    def test_the_official_repository_wins_over_a_file_source(self):
+        self.install_repository("repository.alpha", ALPHA)
+        archive = self.install("plugin.alpha", "1.0.0", origin="repository.alpha")
+        self.publish(ALPHA, [])
+        official = self.mirror
+        index = _index([("plugin.alpha", "1.0.0", "plugin.alpha/plugin.alpha-1.0.0.zip", len(archive))])
+        official.route(HOST, "/addons/omega/addons.xml", body=index)
+        official.route(HOST, "/addons/omega/addons.xml.md5", body=f"{_md5(index)}  addons.xml\n".encode())
+        official.route(HOST, "/addons/omega/plugin.alpha/plugin.alpha-1.0.0.zip", body=archive)
+        official.route(HOST, "/addons/omega/plugin.alpha/plugin.alpha-1.0.0.zip.md5",
+                       body=f"{_md5(archive)}  plugin.alpha-1.0.0.zip\n".encode())
+        result = self.acquire("plugin.alpha", "1.0.0", self.backend(sources=("https://files.example.org/pub/",)))
+        self.assertEqual("repository", result.source)
+        self.assertNotIn("files.example.org", self.hosts_contacted())
+
+    def test_without_a_recorded_origin_the_official_repository_is_still_before_file_sources(self):
+        archive = self.install("plugin.alpha", "1.0.0")
+        self.mirror.route("files.example.org", "/pub/plugin.alpha-1.0.0.zip", body=archive)
+        result = self.acquire("plugin.alpha", "1.0.0", self.backend(sources=("https://files.example.org/pub/",)))
+        self.assertEqual("file_source", result.source)
+        self.assertEqual([HOST, "files.example.org"], self.first_hosts())
+
+    def test_the_origin_repository_wins_over_everything_after_it(self):
+        self.install_repository("repository.alpha", ALPHA)
+        archive = self.install("plugin.alpha", "1.0.0", origin="repository.alpha")
+        self.publish(ALPHA, [("plugin.alpha", "1.0.0", archive)], sidecar=False)
+        result = self.acquire("plugin.alpha", "1.0.0", self.backend(sources=("https://files.example.org/pub/",)))
+        self.assertEqual("origin_repository", result.source)
+        self.assertEqual([ALPHA], self.first_hosts())
+
+
+class NoSourceTests(Fixture):
+    def test_nothing_to_look_at_costs_no_kodi_call_and_no_network(self):
+        from resources.lib.official_repository import RepositoryArtifactUnavailable
+        self.install("plugin.plain", "1.0.0")
+        calls = []
+        backend = self.backend()
+        real = backend.get_installed_addons
+        backend.get_installed_addons = lambda: calls.append(1) or real()
+        for method in (backend.get_origin_artifact, backend.get_file_source_artifact):
+            with self.assertRaises(RepositoryArtifactUnavailable):
+                method("plugin.plain", "1.0.0")
+        self.assertEqual([], calls)
+        self.assertEqual([], self.mirror.requests)
+
+
 class UnavailableSourceTests(Fixture):
     def test_a_dead_origin_host_costs_one_wait_and_leaves_ordinary_add_ons_on_the_consent_path(self):
         self.install_repository("repository.alpha", ALPHA)
@@ -371,10 +566,13 @@ class SafetyTests(Fixture):
         self.listing.append({"addonid": "skin.bundled", "version": "1.0.0", "enabled": True, "installed": True,
                              "broken": False, "path": "special://xbmc/addons/skin.bundled/", "type": "xbmc.gui.skin",
                              "dependencies": []})
-        backend = self.backend()
+        self.origins["skin.bundled"] = "repository.alpha"
+        backend = self.backend(sources=("https://files.example.org/pub/",))
         from resources.lib.official_repository import RepositoryArtifactRefusal
         with self.assertRaises(RepositoryArtifactRefusal):
-            backend.get_third_party_artifact("skin.bundled", "1.0.0")
+            backend.get_origin_artifact("skin.bundled", "1.0.0")
+        with self.assertRaises(RepositoryArtifactRefusal):
+            backend.get_file_source_artifact("skin.bundled", "1.0.0")
         self.assertFalse(backend.is_repository_only("skin.bundled", "1.0.0"))
 
     def test_store_and_package_cache_still_come_first(self):
@@ -479,7 +677,7 @@ class DiscoveryTests(unittest.TestCase):
             path = os.path.join(tmp, "sources.xml")
             body = "".join(f"<source><name>n</name><path pathversion='1'>{p}</path></source>" for p in (
                 "https://a.example.org/x/", "http://b.example.org/", "smb://nas/s", "special://home/", "/Users/me/zips",
-                "https://a.example.org/x/")) 
+                "https://a.example.org/x/"))
             open(path, "w").write(f"<sources><files>{body}</files></sources>")
             self.assertEqual(("https://a.example.org/x/", "/Users/me/zips"), read_file_sources(path))
             open(path, "w").write("<!DOCTYPE x><sources/>")

@@ -60,7 +60,7 @@ def read_installed_origins(database_path: str) -> Dict[str, str]:
 
 
 def read_file_sources(sources_xml_path: str) -> Tuple[str, ...]:
-    """Distinct ``<path>`` values of the user's configured File Manager sources, bounded and unvalidated.
+    """Distinct ``sources/files/source/path`` values of the configured File Manager sources, bounded and unvalidated.
 
     Only strings that could be an HTTPS directory or an absolute local directory are returned; the caller validates
     each one again before using it. ``special://``, network-share and other schemes are ignored.
@@ -76,15 +76,21 @@ def read_file_sources(sources_xml_path: str) -> Tuple[str, ...]:
         root = ET.fromstring(data)
     except (OSError, ET.ParseError, ValueError):
         return ()
+    # Only File Manager sources are candidates: sources/files/source/path. Video, music, picture and program
+    # sources are media locations, never places to look for add-on archives, and are never contacted.
     found = []
-    for path in root.iter("path"):
-        text = (path.text or "").strip()
-        if not text or text in found:
-            continue
-        if text.startswith("https://") or (text.startswith("/") and "://" not in text):
-            found.append(text)
-        if len(found) >= SOURCES_MAX_COUNT:
-            break
+    if root.tag != "sources":
+        return ()
+    for files in root.findall("files"):
+        for source in files.findall("source"):
+            path = source.find("path")
+            text = (path.text or "").strip() if path is not None else ""
+            if not text or text in found:
+                continue
+            if text.startswith("https://") or (text.startswith("/") and "://" not in text):
+                found.append(text)
+            if len(found) >= SOURCES_MAX_COUNT:
+                return tuple(found)
     return tuple(found)
 
 
