@@ -1,5 +1,10 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-08)
 
+## December 8 checkpoint — D-035: INITIAL PERSONAL BETA ACCEPTED; PUBLICATION APPROVED (authoritative; documentation only)
+
+- Eric accepted the eight criteria within the initial personal macOS beta scope and approved publishing Build Manager 0.1.0 (frozen `73cf24d8`, package SHA-256 `259c4c92…c1566`) to the Eengert Repository; see D-035. Deferred and not passed: formal A15 / D-032 preservation qualification; final-package native artifact-decision, blocked-missing-package and Needs Attention coverage. D-029, D-030 and all runtime safety requirements unchanged.
+- Remaining after publication: a native install check from the published HTTPS repository in portable Test.app (separately authorized), and the deferred items above. No Build Manager source push, `matrix` integration or Agent Handoff is authorized.
+
 ## December 8 checkpoint — FINAL PACKAGE NATIVE SESSION 2: S2 to S4 PASSED (documentation only; local loopback rehearsal, not published-repository qualification)
 
 Operation `1974e12d…`, evidence `/Users/eengert/Documents/Kodi/qualification-inputs/d034-final-package-native-evidence-2-20261208/` (shots, actions.log, kodi-session.log, snapshots, results). Package `259c4c92…c1566`; local repository v2 `bm-0.1.0-final-package-local-repo-v2-20261208/`. Claude drove the GUI (WORKFLOW.md PID-targeted mechanism, per the Supervisor's instruction); Eric performed no action. One sandboxed launch, one graceful Exit, no relaunch, no normal Kodi.

@@ -269,3 +269,13 @@ Eric explicitly decided on November 24, 2026 that Red Light 2.6.8 settings resto
 **Preserved safety requirements.** Exact-candidate and source admission, the no-network and sandbox requirements, the router and LAN exposure controls, fake or non-functional values only (no real Red Light credentials or account data), no normal Kodi or household-device access, and the protected-state rules (P5, D2 Option A, activation holds, `competing_operation()`, `verify_restart()`) all remain. Offline staging, the sandbox launcher and any profile tooling are preparation, not qualification.
 
 **Status.** Nothing is qualified by this decision. The offline transfer utility passed independent review at `9d8c552`; the sandbox launcher at `9f11d46` is PARTIAL, production-blocked and not independently accepted. This decision authorizes no Test.app launch, profile change, fixture staging, network change, real-device access, push, merge, release or Agent Handoff; each native step needs its own explicit authorization.
+
+## D-035 — Initial personal macOS beta accepted; publication to the Eengert Repository approved (2026-12-08)
+
+Eric explicitly approved, on December 8, 2026, (1) acceptance of the eight beta exit criteria within the **initial personal macOS beta scope**, with the named limitations below, and (2) publication of Build Manager 0.1.0 to the public Eengert Repository (distribution push only).
+
+**Accepted candidate.** Frozen product `73cf24d8074715660f9485ab749b0dd3e1f289bd` (tree `0137c57eda57fd6b5a889fa7ae03fb13e0c62ac1`), version 0.1.0, package SHA-256 `259c4c92d6d8020e58935018d4bd9969f9dc91d4d066ab8b84e97f744a34e5b9` (91 members, with `LICENSE.txt`).
+
+**Deferred, not passed.** (a) Formal A15 / D-032 practical preservation qualification: strict inventories and phase differences were recorded, no reviewed comparator ran and no A15 or practical-preservation PASS is claimed. (b) Native artifact-decision and blocked-missing-package coverage on the final package. (c) Native Needs Attention coverage on the final package. These rest on earlier native evidence (older candidates) and offline coverage only. D-029 and D-030 are unchanged: advanced interrupted-Create recovery and live restart/resume demonstrations other than the D-034 Red Light scenario remain post-beta.
+
+**Unchanged.** All runtime safety requirements (admission, sandbox, no-network, P5 / D2 Option A, activation holds, `competing_operation()`, `verify_restart()`) remain. This decision authorizes the Eengert Repository distribution push only: no Build Manager source-repository push, Agent Handoff, `matrix` integration, normal Kodi or household-device access, or other publication. A native install check from the published repository remains outstanding.
