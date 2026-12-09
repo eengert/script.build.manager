@@ -1,5 +1,15 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-08)
 
+## December 8 checkpoint — FINAL BETA PACKAGE (supersedes the "frozen beta package" section below; documentation only, no publication)
+
+- The earlier 90-member scratch package (SHA-256 `c2f5dbdc…c1566`, `bm-0.1.0-frozen-package-20261208/`) is retained unchanged and is superseded. It lacked `LICENSE.txt`, and its rehearsal bypassed the release-manifest and zip pins.
+- Final package: `/Users/eengert/Documents/Kodi/qualification-inputs/bm-0.1.0-final-package-20261208/scratch-repository/omega/zips/script.build.manager/script.build.manager-0.1.0.zip`, 780592 bytes, SHA-256 `259c4c92d6d8020e58935018d4bd9969f9dc91d4d066ab8b84e97f744a34e5b9`, 91 members. Frozen product `73cf24d8`, version 0.1.0, unchanged builder blob `d91ce24d…`, stage manifest `23e91782…`.
+- Difference from the earlier package: exactly one added member, `LICENSE.txt` (MIT, "Copyright (c) 2026 Eric Engert", 1072 bytes, SHA-256 `ca0350107113d44094ac39ec1dfe17353a209b5a9ffde1a45cec59e6a68550d4`, git blob `ea2fd6c6…`, byte-identical to the frozen commit). The other 90 members are byte-identical to the earlier package and, except `addon.xml` (canonically equal, re-serialized by the builder), to `git show 73cf24d:<path>`. Icon SHA-256 `207c44a0…628d23`, 512x512. The synthetic `bm022-fixture` file stays excluded.
+- Process: (1) an explicitly unqualified generation run (`UNQUALIFIED_CANDIDATE_GENERATION`) observed the three candidate-specific values and produced the artifact, independently verified as above; (2) pins set from that run: release manifest `312169abd7e44fbc5d4b5978336848b5fae396a94474d07ad66e47ee74b4aa6c`, zip size 780592, zip SHA-256 as above, plus license blob, SHA-256 and size pins checked from Git; (3) a pinned rehearsal with the committed check expressions verbatim (`release_pin` twice, `product_zip_digest`) passed and rebuilt the zip bit-for-bit identical to the generated one; the only differences from the committed workflow are constants, paths, counts and the output copy placed after the pin checks (`diff-committed-vs-pinned-*.txt`).
+- Negative checks (all refused with `rehearsal_refused`, no output tree created): wrong release-manifest pin (phase admission); wrong zip SHA-256 and wrong zip size (phase verification); wrong license SHA-256 and wrong license blob (phase admission). Two failed verification-phase workspaces remain under `/private/tmp/bm-release-workflow-*` by design (the tool never recursively deletes ambiguous failed workspaces).
+- Metadata: `addons.xml` SHA-256 `3b89cd3e…94ae1` and `repository.eengert-1.0.0.zip` SHA-256 `5a0ee9bf…569ea86` are identical to the earlier build; MD5 file consistent (integrity marker, not a signature). Real distribution repository untouched (`281c2e7c…`).
+- Native prerequisites are unchanged from the previous section; use this package, not the earlier one.
+
 ## December 8 checkpoint — FROZEN BETA PACKAGE BUILT (documentation only; no publication)
 
 ### Evidence attribution correction (Supervisor, 2026-12-08)
