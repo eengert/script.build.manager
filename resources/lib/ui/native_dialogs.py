@@ -320,6 +320,7 @@ class NativeDialogs:
 
     def confirm_local_capture_visible(self, candidates):
         """The D-033 consent must be answerable: close the progress dialog for it, then restore it."""
+        self._refuse_if_cancel_pending()
         saved = self.progress.suspend()
         cancelled = False
         try:
@@ -332,13 +333,22 @@ class NativeDialogs:
                 self.progress.resume(saved)
 
     def confirm_exclusions_visible(self, excluded_ids, dependent_ids):
+        """Ask about dependent exclusions with progress hidden. A pending Cancel wins before the question is
+        shown; a decline never reopens the progress dialog (the workflow then cancels Create)."""
+        self._refuse_if_cancel_pending()
         saved = self.progress.suspend()
-        cancelled = False
+        confirmed = False
         try:
-            return self.confirm_exclusions(excluded_ids, dependent_ids)
+            confirmed = self.confirm_exclusions(excluded_ids, dependent_ids)
+            return confirmed
         finally:
-            if not cancelled:
+            if confirmed:
                 self.progress.resume(saved)
+
+    def _refuse_if_cancel_pending(self):
+        if self.progress.cancelled():
+            self.progress.announce_cancelling()
+            raise CreateCancelled()
 
     def confirm_local_capture(self, candidates):
         """D-033: explicit per-add-on consent. Returns only the (id, version) pairs approved."""

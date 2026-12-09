@@ -157,8 +157,9 @@ class CreateBuildResult:
     # for explicit local capture, and add-ons that were saved as local copies (weaker provenance).
     local_capture_candidates: tuple[tuple[str, str], ...] = ()
     local_capture_artifacts: tuple[tuple[str, str], ...] = ()
-    # (add-on id, required dependency ids): lets the presentation layer explain what excluding a package affects.
-    dependency_parents: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # (add-on id, required dependency ids, optional dependency ids): lets the workflow work out what excluding a
+    # package affects without any extra Kodi access.
+    dependency_parents: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = ()
     public_bundle: PreparedPublicBundle | None = field(default=None, repr=False)
     private_overlay: PrivateOverlay | None = field(default=None, repr=False)
 
@@ -297,7 +298,8 @@ class CreateBuildCaptureEngine:
 
     def capture(self, request: CreateBuildRequest, *, created_at: str,
                 local_capture_approvals: tuple[tuple[str, str], ...] = (),
-                progress: Callable | None = None, should_cancel: Callable | None = None) -> CreateBuildResult:
+                progress: Callable | None = None, should_cancel: Callable | None = None,
+                excluded_addon_ids: tuple[str, ...] = ()) -> CreateBuildResult:
         if not isinstance(request, CreateBuildRequest):
             return CreateBuildResult(CreateCaptureStatus.FAILED, "", "", 0, 0, False, 0, 0, 0, 0,
                                      gaps=("INVALID_CREATE_REQUEST",))
@@ -329,7 +331,8 @@ class CreateBuildCaptureEngine:
                                            created_at=created_at, kodi_version=state.kodi_version, platform=state.platform,
                                            configuration_packages=(request.config_package_id,),
                                            local_capture_approvals=local_capture_approvals,
-                                           progress=progress, should_cancel=should_cancel)
+                                           progress=progress, should_cancel=should_cancel,
+                                           excluded_addon_ids=excluded_addon_ids)
             raw = captured.manifest
             exact = sum(n.artifact is not None for n in raw.addons)
             # A platform-provided requirement is verified on the target, so it is never a missing artifact.
@@ -342,7 +345,9 @@ class CreateBuildCaptureEngine:
                                    "addons": [{"addon_id": node.addon_id, "state": "enabled"}]})
             local_copies = tuple(sorted((n.addon_id, n.version) for n in raw.addons
                                         if n.artifact is not None and n.artifact.source == LOCAL_CAPTURE_SOURCE))
-            parents = tuple(sorted((n.addon_id, tuple(sorted({e.addon_id for e in n.dependency_edges if not e.optional})))
+            parents = tuple(sorted((n.addon_id,
+                                    tuple(sorted({e.addon_id for e in n.dependency_edges if not e.optional})),
+                                    tuple(sorted({e.addon_id for e in n.dependency_edges if e.optional})))
                                    for n in raw.addons if not n.system))
             result = replace(result, addon_count=len(raw.addons), exact_artifact_count=exact,
                              dependency_parents=parents,

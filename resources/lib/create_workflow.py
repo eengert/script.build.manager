@@ -217,7 +217,8 @@ class CreateBuildWorkflow:
         """Called only after native confirmation; preserve the one previewed request.
 
         Optional ``progress(event)`` receives real milestones only: ``('addon', id, index, total)``
-        per add-on examined, then ``('checking',)`` and ``('saving',)``. ``should_cancel()`` is polled
+        ``('discover',)``, ``('analyze', id)`` and ``('addon', id, index, total)`` from the capture, ``('second_pass',)``
+        before capture is repeated for approved local copies, then ``('checking',)`` and ``('saving',)``. ``should_cancel()`` is polled
         between add-ons and once before checking; after ``('saving',)`` the commit can no longer be
         cancelled. Cancellation returns ``CreateTerminal(32923)`` with nothing registered.
 
@@ -235,21 +236,25 @@ class CreateBuildWorkflow:
         excluded_display = ()
         extra = {}
         if progress is not None or should_cancel is not None:
-            extra = {'progress': (lambda addon_id, index, total: progress(('addon', addon_id, index, total)))
-                     if progress is not None else None, 'should_cancel': should_cancel}
+            extra = {'progress': progress, 'should_cancel': should_cancel}
         def note(*event):
             if progress is not None:
                 try:
                     progress(event)
                 except Exception:
                     pass
+        def checkpoint():
+            if should_cancel is not None and should_cancel():
+                raise CaptureCancelled()
         try:
             engine = self.engine_factory()
             result = engine.capture(request, created_at=self.clock(), **extra)
             candidates = tuple(getattr(result, 'local_capture_candidates', ()))
             if (result.status is not CreateCaptureStatus.COMPLETE and candidates
                     and self.confirm_local_capture is not None):
+                checkpoint()                                    # a pending Cancel wins before any consent is shown
                 answer = self.confirm_local_capture(candidates)
+                checkpoint()                                    # ...and after it, before any more work
                 if isinstance(answer, LocalCaptureDecision):
                     approved_raw, excluded_raw = answer.approved, answer.excluded
                 else:
@@ -263,17 +268,22 @@ class CreateBuildWorkflow:
                     plan = _exclusion_plan(request, result, excluded_ids)
                     if plan is None:
                         return CreateTerminal(32932)        # excluding it would drop the skin or everything
-                    request, removed, dependents = plan
+                    request, removed, dependents, left_out = plan
+                    extra['excluded_addon_ids'] = left_out    # the request itself is a persisted format; never extend it
                     if dependents:
                         # Dependent add-ons are only dropped after an explicit, informed confirmation.
                         if self.confirm_exclusions is None:
                             return CreateTerminal(32730)
                         if not self.confirm_exclusions(excluded_ids, dependents):
                             raise CreateCancelled()
-                    excluded_display = tuple(sorted(set(removed) | set(excluded_ids)))
+                    excluded_display = tuple(sorted(set(removed) | set(excluded_ids) | set(left_out)))
+                    checkpoint()
+                    note('second_pass')
                     result = engine.capture(request, created_at=self.clock(), local_capture_approvals=approved,
                                             **extra)
                 elif approved:
+                    checkpoint()
+                    note('second_pass')
                     result = engine.capture(request, created_at=self.clock(), local_capture_approvals=approved,
                                             **extra)
             if should_cancel is not None and should_cancel():
@@ -322,6 +332,8 @@ class CreateBuildWorkflow:
                     resource_declarations=request.private_resources)
         except Exception:
             return CreateTerminal(32732)
+        if should_cancel is not None and should_cancel():
+            return CreateTerminal(32923)     # last safe point: nothing has been registered yet
         note('saving')
         def register():
             with public.registration_inputs() as inputs:
@@ -376,37 +388,70 @@ def _approved_local_pairs(answer, offered):
 
 
 def _exclusion_plan(request, result, excluded_ids):
-    """Recalculate the dependency closure after excluding packages.
+    """Recalculate the dependency closure after excluding packages (mirrors ``capture_frozen_build``).
 
-    Returns ``(new_request, removed_roots, dependents)`` or ``None`` when the exclusion would remove the
-    current skin or leave nothing to save. ``removed_roots`` are the selected add-ons dropped from the
-    build (the excluded ones and any whose required dependencies include an excluded package);
-    ``dependents`` are those dropped only because they need an excluded package. Optional dependencies
-    never force a removal. Settings captured for dropped add-ons are dropped with them. Nothing is ever
-    uninstalled from the device: only the saved request changes.
+    Returns ``(new_request, removed_roots, dependents, left_out_ids)`` or ``None`` when the exclusion would remove the
+    current skin or leave nothing to save. ``removed_roots`` are selected add-ons dropped from the build
+    (the excluded ones and any whose *required* closure includes an excluded package); ``dependents`` are
+    those dropped only because they need an excluded package. Optional dependencies never force a root out,
+    but an optional add-on that requires an excluded package is pruned together with the dependencies only it
+    needed. Settings and private resources owned by anything no longer in the build are dropped with it.
+    Nothing is ever uninstalled from the device: only the saved request changes.
     """
-    required = {addon_id: set(deps) for addon_id, deps in getattr(result, 'dependency_parents', ())}
+    required, optional = {}, {}
+    for entry in getattr(result, 'dependency_parents', ()):
+        addon_id, req = entry[0], entry[1]
+        required[addon_id] = set(req)
+        optional[addon_id] = set(entry[2]) if len(entry) > 2 else set()
     excluded = set(excluded_ids)
 
-    def needs(root):
+    def required_closure(root):
         seen, stack = set(), [root]
         while stack:
             current = stack.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            stack.extend(required.get(current, ()))
+            if current not in seen:
+                seen.add(current)
+                stack.extend(required.get(current, ()))
         return seen
 
     roots = tuple(request.root_addon_ids)
-    removed = tuple(root for root in roots if needs(root) & excluded)
+    removed = tuple(root for root in roots if required_closure(root) & excluded)
     dependents = tuple(sorted(root for root in removed if root not in excluded))
     if any(root.startswith('skin.') and root == request.expected_active_skin for root in removed):
         return None
     remaining = tuple(root for root in roots if root not in removed)
     if not remaining and not request.include_active_skin:
         return None
-    gone = set(removed) | excluded
+    # Which add-ons survive: walk from the remaining roots, skipping excluded packages, then prune optional
+    # add-ons that require an excluded or pruned package and drop whatever only they reached.
+    optional_only, seen, stack = {}, set(), [(root, False) for root in remaining]
+    while stack:
+        current, via_optional = stack.pop()
+        if current in excluded:
+            continue
+        optional_only[current] = optional_only.get(current, True) and via_optional
+        if current in seen:
+            continue
+        seen.add(current)
+        stack.extend((child, via_optional) for child in required.get(current, ()))
+        stack.extend((child, True) for child in optional.get(current, ()))
+    pruned, changed = set(), True
+    while changed:
+        changed = False
+        for current in sorted(seen - pruned):
+            if required.get(current, set()) & (excluded | pruned) and optional_only.get(current, False):
+                pruned.add(current)
+                changed = True
+    kept, stack = set(), list(remaining)
+    while stack:
+        current = stack.pop()
+        if current in kept or current in pruned or current in excluded:
+            continue
+        kept.add(current)
+        stack.extend(child for child in (required.get(current, set()) | optional.get(current, set()))
+                     if child in seen)
+    known = set(required) | set(optional)
+    gone = (known - kept) | excluded | set(removed)
     settings = tuple(t for t in request.public_capture.settings if t.addon_id not in gone)
     private = tuple(t for t in request.private_settings if t.addon_id not in gone)
     resources = tuple(r for r in request.private_resources if r.owner_addon_id not in gone)
@@ -414,7 +459,7 @@ def _exclusion_plan(request, result, excluded_ids):
     return (replace(request, root_addon_ids=remaining,
                     public_capture=PublicCaptureSpecification(settings=settings, files=request.public_capture.files),
                     private_settings=private, private_resources=resources, private_overlay_id=overlay),
-            removed, dependents)
+            removed, dependents, tuple(sorted(excluded | set(removed) | pruned)))
 
 
 def runtime_create_workflow():

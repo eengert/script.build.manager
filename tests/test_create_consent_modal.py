@@ -48,7 +48,7 @@ class FakeGui:
 class ModalProgressTests(unittest.TestCase):
     def setUp(self):
         self.gui = FakeGui()
-        self.progress = ModalProgress(self.gui, strings())
+        self.progress = ModalProgress(self.gui, strings(), keeper=False)
 
     def test_title_and_first_activity_are_localized(self):
         self.assertTrue(self.progress.begin(32100, 32920))
@@ -95,7 +95,7 @@ class ModalProgressTests(unittest.TestCase):
             def create(self, heading, line=''):
                 raise RuntimeError('native')
         gui.DialogProgress = Broken
-        progress = ModalProgress(gui, strings())
+        progress = ModalProgress(gui, strings(), keeper=False)
         with self.assertRaises(RuntimeError):
             progress.begin(32100, 32920)
         self.assertEqual(gui.dialogs[0].closed, 1)
@@ -119,8 +119,8 @@ class ModalProgressTests(unittest.TestCase):
         handle(('checking',))
         handle(('saving',))
         lines = [(p, l) for p, l in self.gui.dialogs[0].updates]
-        self.assertEqual(lines[0][0], 5)
-        self.assertEqual(lines[1][0], 5 + 80 * 2 // 4)
+        self.assertEqual(lines[0][0], 10)
+        self.assertEqual(lines[1][0], 10 + 50 * 2 // 4)
         self.assertIn('3', lines[1][1]); self.assertIn('script.module.demo', lines[1][1])
         self.assertEqual(lines[2][0], 90)
         self.assertEqual(lines[-1][0], 95)
@@ -188,7 +188,7 @@ class ExclusionPlanTests(unittest.TestCase):
         with mock.patch('resources.lib.create_workflow.replace', side_effect=lambda r, **k: SimpleNamespace(**{**vars(r), **k})), \
                 mock.patch('resources.lib.create_workflow.PublicCaptureSpecification', side_effect=lambda **k: SimpleNamespace(**k)):
             plan = _exclusion_plan(request, self.result(parents), ('lib.x',))
-        new_request, removed, dependents = plan
+        new_request, removed, dependents, left_out = plan
         self.assertEqual(new_request.root_addon_ids, ('b.plugin', 'skin.demo'))
         self.assertEqual((removed, dependents), (('a.plugin',), ('a.plugin',)))
 
@@ -198,7 +198,7 @@ class ExclusionPlanTests(unittest.TestCase):
         parents = [('a.plugin', ('mid',)), ('mid', ('lib.x',)), ('lib.x', ()), ('skin.demo', ())]
         with mock.patch('resources.lib.create_workflow.replace', side_effect=lambda r, **k: SimpleNamespace(**{**vars(r), **k})), \
                 mock.patch('resources.lib.create_workflow.PublicCaptureSpecification', side_effect=lambda **k: SimpleNamespace(**k)):
-            _, removed, dependents = _exclusion_plan(request, self.result(parents), ('lib.x',))
+            _, removed, dependents, _ = _exclusion_plan(request, self.result(parents), ('lib.x',))
         self.assertEqual(dependents, ('a.plugin',))
 
     def test_an_excluded_skin_dependency_cannot_be_excluded(self):
@@ -316,8 +316,9 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(terminal.string_id, 32736)
         kinds = [e[0] for e in events]
         self.assertEqual(kinds[-2:], ['checking', 'saving'])
-        self.assertTrue(all(e[0] == 'addon' and 1 <= e[2] <= e[3] for e in events[:-2]))
-        self.assertTrue(events[0][0] == 'addon')
+        self.assertEqual(events[0], ('discover',))
+        self.assertTrue(all(e[0] in ('discover', 'analyze', 'addon', 'second_pass') for e in events[:-2]))
+        self.assertTrue(all(1 <= e[2] <= e[3] for e in events if e[0] == 'addon'))
 
     def test_cancel_before_any_work_registers_nothing(self):
         terminal = self.workflow.execute(self.preview(), should_cancel=lambda: True)
@@ -356,7 +357,7 @@ class ModalLifecycleTests(unittest.TestCase):
 
     def setUp(self):
         self.gui = FakeGui()
-        self.progress = ModalProgress(self.gui, strings())
+        self.progress = ModalProgress(self.gui, strings(), keeper=False)
         self.consent = Mock(return_value='package')
         self.dialogs = SimpleNamespace(consent=self.consent, confirmation=Mock(return_value=True))
         self.ui = NativeDialogs(Addon(), Mock(), lambda ms: None, progress=self.progress,

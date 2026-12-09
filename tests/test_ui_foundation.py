@@ -109,6 +109,7 @@ class NativeFoundationTests(unittest.TestCase):
                    'resources.lib.plan_model', 'resources.lib.create_workflow'}
         if filename in ('plan_view.py', 'create_dialogs.py'): allowed.add('typing')
         if filename == 'create_dialogs.py': allowed.add('xbmcgui')
+        if filename == 'progress.py': allowed.add('threading')
         if filename == 'native_dialogs.py': allowed.update({'resources.lib.failure_diagnostics', 'resources.lib.ui.progress'})
         for n in ast.walk(ast.parse(source)):
             if isinstance(n, (ast.Import, ast.ImportFrom)):

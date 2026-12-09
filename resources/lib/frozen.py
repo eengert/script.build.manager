@@ -1617,8 +1617,9 @@ def capture_frozen_build(
     configuration_packages: Sequence[str] = (),
     install_policies: Sequence["FrozenInstallPolicy"] = (),
     local_capture_approvals: Iterable[Tuple[str, str]] = (),
-    progress: Optional[Callable[[str, int, int], None]] = None,
+    progress: Optional[Callable[[tuple], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    excluded_addon_ids: Iterable[str] = (),
 ) -> FrozenBuildCaptureResult:
     """Capture exact installed software for selected roots and dependencies.
 
@@ -1626,11 +1627,26 @@ def capture_frozen_build(
     exact (addon_id, version) pairs only. It is empty by default, so no add-on is ever captured
     locally silently. Consent is a snapshot: if any approved add-on is no longer installed at the
     approved version, local capture is refused for the whole pass and nothing is packaged.
-    ``progress(addon_id, index, total)`` is called before each non-system add-on is examined and
+    ``excluded_addon_ids`` names packages the user chose to leave out. They are never visited, so they cannot
+    re-enter through any dependency path: an optional dependency is simply not captured (the parent's declared
+    dependency metadata is unchanged), an optional add-on that *requires* an excluded package is pruned with
+    the dependencies only it needed, and a required path to an excluded package is an incomplete capture
+    (``excluded_required``), never a silent build. Nothing on the device is touched.
+
+    ``progress(event)`` receives ``('discover',)``, ``('analyze', addon_id)`` while the dependency graph is
+    walked, and ``('addon', addon_id, index, total)`` before each non-system add-on is examined; and
     ``should_cancel()`` is polled at the top of every iteration, the only safe cancellation points:
     nothing is registered until the caller commits. Both are optional and never alter results; a
     failing callback is ignored. A true ``should_cancel()`` raises :class:`CaptureCancelled`.
     """
+    def report(event):
+        if progress is not None:
+            try:
+                progress(event)
+            except Exception:
+                pass
+
+    report(('discover',))
     listing = tuple(backend.get_installed_addons())
     installed = {}
     for raw in listing:
@@ -1652,6 +1668,7 @@ def capture_frozen_build(
     local_candidates: List[Tuple[str, str]] = []
     acquisition_seen = False
     store_only = True
+    excluded = frozenset(excluded_addon_ids)
     approvals = _exact_local_approvals(local_capture_approvals)
     if any((installed.get(addon_id) or {}).get("version") != version for addon_id, version in approvals):
         # A changed or removed approved add-on voids the authorisation for this whole pass, so no
@@ -1660,6 +1677,11 @@ def capture_frozen_build(
         diagnostic_categories.add("local_capture_snapshot_changed")
 
     def walk(addon_id: str, optional: bool = False) -> None:
+        if addon_id in excluded:
+            if not optional:
+                errors.append(f"{addon_id}: excluded but required")
+                diagnostic_categories.add("excluded_required")
+            return
         optional_by_id[addon_id] = optional_by_id.get(addon_id, True) and optional
         if addon_id in visiting:
             errors.append(f"dependency cycle at {addon_id}")
@@ -1706,6 +1728,7 @@ def capture_frozen_build(
         if raw is None:
             return
         visiting.add(addon_id)
+        report(('analyze', addon_id))
         metadata = backend.read_installed_metadata(addon_id, installed=listing)
         xml_bytes = None if metadata is None else metadata.xml_bytes
         if xml_bytes is None:
@@ -1736,6 +1759,32 @@ def capture_frozen_build(
 
     for root in sorted(set(root_addon_ids)):
         walk(root, False)
+    if excluded:
+        pruned = set()
+        changed = True
+        while changed:
+            changed = False
+            for item in sorted(visited - pruned):
+                if _is_system_dependency(item):
+                    continue
+                needs = {e.addon_id for e in edges_by_id.get(item, ()) if not e.optional}
+                if needs & (excluded | pruned):
+                    if optional_by_id.get(item, False):
+                        pruned.add(item)
+                        changed = True
+                    elif item not in {r for r in root_addon_ids} or needs & pruned:
+                        errors.append(f"{item}: requires a package left out of this build")
+                        diagnostic_categories.add("excluded_required")
+        for item in pruned:
+            edges_by_id.pop(item, None)
+        reachable, stack = set(), [r for r in sorted(set(root_addon_ids)) if r in visited]
+        while stack:
+            current = stack.pop()
+            if current in reachable or current in pruned or current in excluded:
+                continue
+            reachable.add(current)
+            stack.extend(e.addon_id for e in edges_by_id.get(current, ()) if e.addon_id in visited)
+        visited = reachable
     for root in sorted(set(root_addon_ids)):
         if root in platform_ids:
             # Trusted application add-ons are dependencies, never ordinary managed roots (D-028).
@@ -1765,11 +1814,8 @@ def capture_frozen_build(
                 cancelled = False
             if cancelled:
                 raise CaptureCancelled()
-        if progress is not None and addon_id in reportable:
-            try:
-                progress(addon_id, reportable.index(addon_id) + 1, len(reportable))
-            except Exception:
-                pass
+        if addon_id in reportable:
+            report(('addon', addon_id, reportable.index(addon_id) + 1, len(reportable)))
         if _is_system_dependency(addon_id):
             raw = installed.get(addon_id, {})
             nodes.append(
