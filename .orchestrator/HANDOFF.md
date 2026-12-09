@@ -1,5 +1,53 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-08)
 
+## December 8 checkpoint — BETA CANDIDATE FROZEN (documentation only; supersedes the candidate-selection and baseline statements below)
+
+### Frozen product identity
+
+- Product source: commit `73cf24d8074715660f9485ab749b0dd3e1f289bd`, repository tree `0137c57eda57fd6b5a889fa7ae03fb13e0c62ac1`. This is the Red Light / restart-completion UX product that Supervisor accepted.
+- Verified at HEAD `8787c54`: `addon.xml`, `default.py`, `service.py`, `LICENSE.txt`, `changelog.md` and `resources/` (including `resources/images/icon.png`, SHA-256 `207c44a0474e7e370cf6d210c7646ce243c704a0694ef422c12bd51401628d23`) have identical git object ids to `73cf24d`. `git diff 73cf24d HEAD` touches only `tools/bm_profile_isolation.py`, `tools/bm_redlight_admission.py`, `tests/test_bm_redlight_admission.py` and `.orchestrator/HANDOFF.md`. Those commits are qualification tooling and documentation, not product. Package version stays 0.1.0 (no bump authorized).
+- Package builder `/Users/eengert/Documents/Kodi/repository.eengert/scripts/build_repository.py`: git blob `d91ce24d8ae4f88387e017446f194f3d1e2acab7`, unchanged since the November 20 and 23 packaging rehearsals.
+
+### Final automated validation (HEAD 8787c54, guarded runner `tools/offline_test_suite.py`, no exclusions)
+
+- Ran 5672 tests in 1401.8 s, exit 1: 10 failure entries and 3 errors (9 distinct test methods; 5663 methods passed, 0 skipped). The 5669 count at `73cf24d` is the earlier baseline; the extra tests are the case-insensitive lock tests added later. The 3156-test baseline is obsolete.
+- Every failing method was re-run outside the guarded runner (plain `python3 -m unittest`, same HEAD): all 13 selected tests passed. The causes are demonstrated, not assumed: the runner's kernel policy blocks `/bin/ps` execution (`process_listing_failed`, 8 methods: `bm_test_app.TestRealProcessIdentity` x5, `TestRealPsAndLsof`, `TestRealVanishedProcess`, and `bm_sandbox_launch.StatusProbeTests` through the same ps path) and blocks nested `sandbox-exec` (`item8_network_isolation.NetworkIsolationProfileTests`, empty probe output). No product regression. This is not a clean full-suite PASS; it is a run whose only failures are demonstrated runner-environment blocks.
+- Evidence: `.qualification-evidence/beta-freeze-20261208/` (`full-suite.log`, `isolated-unguarded.log`, `SHA256SUMS`; the directory is git-excluded).
+
+### Evidence rebinding (product bytes changed since each evidence candidate)
+
+Product files changed from each candidate to `73cf24d`: `4a02b833` 71; `a6f4dab`/`7b625cc` 60; `9f686dc`/`afb774b` 23; `99927bb` 13; `dcdae7bc` 11; `13aa8f2` 10 (all restart/completion UX: `default.py`, `service.py`, `session.py`, `frozen_install.py`, `install_workflow.py`, `update_repair_workflow.py`, `completion_presentation.py`, `restart_action.py`, `native_dialogs.py`, strings).
+
+| # | Item | Original evidence | Disposition |
+|---|------|-------------------|-------------|
+| 1 | Candidate | none single | PASS: frozen above. The package from this exact product is not yet built. |
+| 2 | Restart/resume/recovery | offline reviews accepted; D-034 native at `73cf24d`; non-restart Install/Update/Repair live on `a6f4dab`, Create/Install/Verify on `9f686dc` | PARTIAL: restart path carried (same product bytes, D-030/D-034). Ordinary non-restart Install and Update/Repair ran on older bytes; the 10-file UX change touched `install_workflow.py` and `update_repair_workflow.py`, so re-observe in scenarios S3 and S4. |
+| 3 | Frozen install/artifact truth | backend `4a02b833`; artifact decision and blocked live on `a6f4dab`; Red Light frozen install on `73cf24d` | PASS carried for backend and the D-034 frozen install; decision and blocked presentations re-observed in S3. |
+| 4 | Config/skin/private resources | D-034 Red Light native at `73cf24d` (Supervisor accepted); skin fix `13aa8f2` is included | PASS carried exactly. Do not repeat. |
+| 5 | Truthful final validation | backend `4a02b833`; Verify on `9f686dc` | PARTIAL: status and verify code changed after both; re-observe success and failure verification in S3/S4/S5. |
+| 6 | Second reconciliation | backend Oct 6; no-op on `a6f4dab` | PARTIAL: re-observe a second-run no-op in S4. |
+| 7 | No harmful residual state | D-034 terminal verification and AF3 restore at `73cf24d` | PASS for Build Manager state; re-checked at the end of the final pass. Normal Kodi is not inspected by Claude; the user's December 8 launch of normal Kodi is not evidence of Build Manager damage. |
+| 8 | Complete user-facing workflow | October UI live proofs predate the November redesign | OUTSTANDING: one native pass on the final package (S1 to S5). |
+
+D-032 Create preservation: the A15 native Create-conflict run was never executed and its evidence gates (U1 to U4, S4, S8, S9) stay open. Do not reopen that infrastructure. Reconcile within the D-032 text: scenario S2 includes one bounded Create-conflict failure with strict before/after inventory, every difference classified, unwitnessed scopes reported as limitations, and no A15 PASS claimed. This needs Supervisor confirmation that it satisfies the plan's data-preservation gate. D-029 (interrupted-Create recovery) and D-030 deferrals are unchanged.
+
+### Package readiness
+
+- November 23 repository-install test (`.qualification-evidence/bm-repo-install-test-20261123/`): the first Kodi process crashed (SIGSEGV, `EXC_BAD_ACCESS`) on the main thread inside Kodi's own `CAddonInstaller::InstallFromZip` failure-logging call. The log shows `Requested range was not delivered by the server` from the ad hoc loopback HTTP server just before. All top frames are Kodi core; none are Build Manager. The retry used `range_server.py` (HTTP 206 responses): the log shows the repository zip, `addons.xml`, the icon and `script.build.manager-0.1.0.zip` fetched, and the final inventory shows `addons/packages/script.build.manager-0.1.0.zip` and Build Manager add-on data. No verdict was recorded.
+- Conclusion: no demonstrated package or product blocker. The crash points to the test harness server and a Kodi core failure path, not Build Manager. Whether the retry completed a full install is an inference from the inventory. A new ordinary package-install test on the final package resolves the uncertainty. The repository checkout has no Build Manager package published (`omega/zips/script.build.manager` absent), as expected.
+
+### Shortest remaining qualification sequence
+
+1. Supervisor authorizes package build into a scratch repository (no publication) from an export of `73cf24d` using the unchanged builder under the existing sandboxed rehearsal workflow. Verify zip contents equal the frozen tree, icon hash, metadata.
+2. One fresh disposable Test.app profile with a range-capable loopback repository. Install the repository, then Build Manager, through Kodi. This is the only item 8 pass; do not run a separate staged frontend pass first.
+3. On the installed package, scenarios: S1 package, icon, metadata, Help; S2 ordinary Create plus bounded Create-conflict with D-032 inventory; S3 ordinary non-restart Install with plan review and confirmation, artifact decision, blocked path; S4 Update/Repair, then a second-run no-op; S5 Status, Settings, Needs Attention under Estuary; then final residual-state check and AF3 restore.
+4. Not repeated: Red Light restoration, restart/completion UX, offline reviews (same product bytes).
+5. Publication to the Eengert Repository requires separate authorization after acceptance.
+
+### Boundaries and deferrals (unchanged)
+
+Normal Kodi and its profile are off-limits including read-only metadata inspection. Portable Test.app only. D-029, D-030 (except the D-034 Red Light scenario), D-032, D-034 apply. No push, `matrix` mutation, Agent Handoff or publication.
+
 ## December 8 checkpoint — AUTHORITATIVE: beta exit reconciliation (documentation only)
 
 Head `ebad21351fbe8ca02e4ce4fc2e05ca95f4d43a20` on `agent/claude`, local and unpushed, nothing integrated into `matrix`. This section supersedes the November 24 "nothing is qualified" and "next technical task" text below and the stale "Next step" section at the end of this file.
@@ -28,7 +76,7 @@ Head `ebad21351fbe8ca02e4ce4fc2e05ca95f4d43a20` on `agent/claude`, local and unp
 - Evidence is spread across candidates: `4a02b833` (backend baseline, second reconciliation), `a6f4dab`/`7b625cc` (October live UI paths), `9f686dc` (November 16 Create/Install/Verify), the staged `73cf24d8` product (December Red Light and UX). About 60 product files changed after `7b625cc`, including the November UI redesign and the December restart/completion UX. No single exact candidate carries all evidence.
 - Live restart/resume demonstrations other than the D-034 Red Light scenario stay deferred (D-030). Advanced interrupted-Create recovery stays post-beta (D-029).
 - The December 8 completion dialog's title, text and OK were not captured by the controlled run; the Exit Kodi action is known from Eric's report. Normal Kodi activity on December 8 means the real profile's state cannot be asserted by Claude.
-- Item 8's October live proofs ran on older UI; the Estuary pass and second-run/no-op presentation on one final candidate are not recorded. The November 23 repository install test (`.qualification-evidence/bm-repo-install-test-20261123/`) holds a crash report and no recorded verdict here. The November 12 full-suite run on `afb774b` was FAIL (classified as environment-blocked, order-sensitive and one stale expectation, no product regression identified); the current baseline (3156 tests; the same 2 failures, 4 keychain errors, 5 skips) is environmental and recorded in memory notes.
+- Item 8's October live proofs ran on older UI; the Estuary pass and second-run/no-op presentation on one final candidate are not recorded. The November 23 repository install test (`.qualification-evidence/bm-repo-install-test-20261123/`) holds a crash report and no recorded verdict here. The November 12 full-suite run on `afb774b` was FAIL (classified as environment-blocked, order-sensitive and one stale expectation, no product regression identified); the earlier 3156-test baseline (2 failures, 4 keychain errors, 5 skips) is OBSOLETE; the current full-suite result is in the freeze section above.
 - Publication to the Eengert Repository and repository-distributed qualification: not done, not authorized.
 
 ### Remaining mandatory work, in order
