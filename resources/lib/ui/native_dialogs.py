@@ -308,7 +308,8 @@ class NativeDialogs:
             workflow.confirm_local_capture = self.confirm_local_capture_visible
             workflow.confirm_exclusions = self.confirm_exclusions_visible
             return workflow.execute(preview, progress=create_progress_handler(self.progress, self.text),
-                                    should_cancel=self.create_cancel_requested)
+                                    should_cancel=self.create_cancel_requested,
+                                    begin_saving=self.progress.begin_saving)
         finally:
             self.progress.end()
 
@@ -324,6 +325,7 @@ class NativeDialogs:
         saved = self.progress.suspend()
         cancelled = False
         try:
+            self._refuse_if_cancel_pending()        # a Cancel noticed while suspending wins before any dialog opens
             return self.confirm_local_capture(candidates)
         except CreateCancelled:
             cancelled = True          # never reopen the progress dialog just to close it again
@@ -339,6 +341,7 @@ class NativeDialogs:
         saved = self.progress.suspend()
         confirmed = False
         try:
+            self._refuse_if_cancel_pending()
             confirmed = self.confirm_exclusions(excluded_ids, dependent_ids)
             return confirmed
         finally:

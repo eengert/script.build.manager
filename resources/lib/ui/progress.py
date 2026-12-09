@@ -10,6 +10,12 @@ activity text come only from real operation events; nothing is simulated. Rules:
   operations, or a cancellation that waits for a safe stopping point), ``keep_visible()`` recreates it with
   the same text so the screen never goes blank while work is still running. A small keeper thread calls it
   while the dialog is open; offline tests call it directly.
+* Operation ownership is separate from dialog visibility: ``begin()`` takes ownership and only ``end()`` releases
+  it, so a suspended (consent) operation still blocks competing operations. Each ``begin()`` starts a new
+  operation; ``resume()`` and keeper steps carry the operation/keeper they belong to and are ignored, under
+  the lock, if that operation has ended or the dialog they were made for is gone.
+* ``begin_saving()`` makes the decision "no cancel was accepted" and the transition to non-cancellable saving one
+  step under the lock, and reports failure instead of being best-effort.
 * ``end()`` is idempotent and always closes the native handle.
 """
 from threading import Event, RLock, Thread
@@ -22,6 +28,8 @@ class ModalProgress:
         self._use_keeper = keeper
         self._interval = interval
         self._lock = RLock()
+        self._owned = False
+        self._op = 0
         self._stop = None
         self._dialog = None
         self._title_id = None
@@ -51,10 +59,12 @@ class ModalProgress:
     def begin(self, title_id, line_id, cancellable=True):
         """Open the dialog. Returns False, changing nothing, if one is already open."""
         with self._lock:
-            if self._dialog is not None:
+            if self._owned or self._dialog is not None:
                 return False
             line = self._text(line_id)
             self._dialog = self._create(title_id, line)
+            self._owned = True
+            self._op += 1
             self._line, self._title_id, self._cancellable = line, title_id, cancellable
             self._locked, self._cancel_requested, self._percent, self.ignored_cancels = False, False, 0, 0
             self._start_keeper()
@@ -97,9 +107,14 @@ class ModalProgress:
             self.ignored_cancels += 1
             self._line = self._text(32925 if self._locked else 32926)
 
-    def keep_visible(self):
-        """One keeper step: if Cancel was pressed, remember or ignore it and recreate the dialog so it stays up."""
+    def keep_visible(self, keeper=None):
+        """One keeper step: if Cancel was pressed, remember or ignore it and recreate the dialog so it stays up.
+
+        A keeper thread passes its own token; the step is dropped if that keeper is no longer the current one
+        (its dialog was suspended, resumed or ended, or another operation began)."""
         with self._lock:
+            if keeper is not None and (self._stop is not keeper or keeper.is_set()):
+                return False
             if self._dialog is None or not self._poll():
                 return False
             self._note_cancel()
@@ -118,6 +133,22 @@ class ModalProgress:
     def announce_cancelling(self):
         self.update(self._percent, self._text(32924))
 
+    def begin_saving(self, line_id=32925):
+        """Atomically decide there is no accepted Cancel and enter the non-cancellable saving phase.
+
+        Returns False (and stays cancellable, cancel sticky) when a Cancel has been accepted; the caller must
+        then save nothing. Raises when this operation has no open dialog (fail closed)."""
+        with self._lock:
+            if not self._owned or self._dialog is None:
+                raise RuntimeError('no open progress dialog to enter saving')
+            if self._poll():
+                self._note_cancel()
+            if self._cancel_requested and self._cancellable and not self._locked:
+                return False
+            self._locked = True
+            self.update(self._percent, self._text(line_id))
+            return True
+
     def lock_cancel(self, line_id=32925):
         """Point of no return: later Cancel presses are ignored and the dialog says so."""
         with self._lock:
@@ -131,15 +162,15 @@ class ModalProgress:
                 return None
             if self._poll():
                 self._note_cancel()
-            saved = (self._title_id, self._cancellable, self._locked, self._percent, self._line)
+            saved = (self._op, self._title_id, self._cancellable, self._locked, self._percent, self._line)
             self._close_dialog()
             return saved
 
     def resume(self, saved):
         with self._lock:
-            if saved is None:
-                return
-            title_id, cancellable, locked, percent, line = saved
+            if saved is None or not self._owned or saved[0] != self._op or self._dialog is not None:
+                return          # stale: that operation ended (or already resumed)
+            _, title_id, cancellable, locked, percent, line = saved
             self._title_id, self._cancellable, self._locked, self._percent = title_id, cancellable, locked, percent
             self._line = self._text(32924) if self._cancel_requested and cancellable and not locked else line
             self._dialog = self._create(title_id, self._line)
@@ -159,6 +190,7 @@ class ModalProgress:
         with self._lock:
             self._close_dialog()
             self._cancel_requested = False
+            self._owned = False
 
     def _start_keeper(self):
         if not self._use_keeper or self._stop is not None:
@@ -167,7 +199,7 @@ class ModalProgress:
         def run():
             while not stop.wait(self._interval):
                 try:
-                    self.keep_visible()
+                    self.keep_visible(stop)
                 except Exception:
                     pass
         Thread(target=run, daemon=True).start()
@@ -206,6 +238,5 @@ def create_progress_handler(progress, text):
         elif kind == 'checking':
             progress.update(90, text(32922))
         elif kind == 'saving':
-            progress.update(95, text(32925))
-            progress.lock_cancel(32925)
+            progress.update(95, text(32925))        # the lock itself is taken earlier, atomically, by begin_saving
     return handle

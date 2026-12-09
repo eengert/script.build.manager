@@ -365,7 +365,7 @@ class ModalLifecycleTests(unittest.TestCase):
 
     def workflow(self, behaviour):
         flow = SimpleNamespace(confirm_local_capture=None, confirm_exclusions=None)
-        flow.execute = lambda preview, progress=None, should_cancel=None: behaviour(flow, progress, should_cancel)
+        flow.execute = lambda preview, progress=None, should_cancel=None, begin_saving=None: behaviour(flow, progress, should_cancel)
         return flow
 
     def test_success_closes_the_dialog_before_the_result_is_returned(self):
@@ -432,6 +432,7 @@ class ModalLifecycleTests(unittest.TestCase):
 
     def test_cancel_is_ignored_once_saving_has_begun(self):
         def run(f, p, c):
+            self.assertTrue(self.ui.progress.begin_saving())        # the workflow's atomic transition
             p(('saving',))
             self.gui.dialogs[0].cancel = True
             return CreateTerminal(32736) if not c() else CreateTerminal(32923)

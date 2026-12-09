@@ -213,14 +213,16 @@ class CreateBuildWorkflow:
             private_overlay_id=overlay_id)
         return CreatePreview(request, tuple(c.label for c in session.components if c.addon_id not in session.selected), session.include_private)
 
-    def execute(self, preview, progress=None, should_cancel=None):
+    def execute(self, preview, progress=None, should_cancel=None, begin_saving=None):
         """Called only after native confirmation; preserve the one previewed request.
 
         Optional ``progress(event)`` receives real milestones only: ``('addon', id, index, total)``
         ``('discover',)``, ``('analyze', id)`` and ``('addon', id, index, total)`` from the capture, ``('second_pass',)``
         before capture is repeated for approved local copies, then ``('checking',)`` and ``('saving',)``. ``should_cancel()`` is polled
         between add-ons and once before checking; after ``('saving',)`` the commit can no longer be
-        cancelled. Cancellation returns ``CreateTerminal(32923)`` with nothing registered.
+        cancelled. ``begin_saving()`` (when given) is the atomic point of no return: it must decide that no Cancel was
+        accepted and make saving non-cancellable in one step. It must return True; False means Cancel was accepted
+        and an exception means the transition failed, in which case nothing is registered or committed. Cancellation returns ``CreateTerminal(32923)`` with nothing registered.
 
         ``self.confirm_local_capture`` (D-033, set by the presentation layer) receives the (addon_id, version) pairs whose exact
         original is demonstrably unavailable and returns the pairs the user approved, one by one.
@@ -332,8 +334,14 @@ class CreateBuildWorkflow:
                     resource_declarations=request.private_resources)
         except Exception:
             return CreateTerminal(32732)
-        if should_cancel is not None and should_cancel():
-            return CreateTerminal(32923)     # last safe point: nothing has been registered yet
+        try:
+            if begin_saving is not None:
+                if begin_saving() is not True:
+                    return CreateTerminal(32923)    # Cancel accepted at the boundary: nothing has been registered
+            elif should_cancel is not None and should_cancel():
+                return CreateTerminal(32923)        # last safe point: nothing has been registered yet
+        except Exception:
+            return CreateTerminal(32732)            # the transition failed: fail closed before any save
         note('saving')
         def register():
             with public.registration_inputs() as inputs:

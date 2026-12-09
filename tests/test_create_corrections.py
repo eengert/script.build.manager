@@ -234,7 +234,7 @@ class CancellationSurvivalTests(unittest.TestCase):
     def flow(self, behaviour):
         from types import SimpleNamespace
         flow = SimpleNamespace(confirm_local_capture=None, confirm_exclusions=None)
-        flow.execute = lambda preview, progress=None, should_cancel=None: behaviour(flow, progress, should_cancel)
+        flow.execute = lambda preview, progress=None, should_cancel=None, begin_saving=None: behaviour(flow, progress, should_cancel)
         return flow
 
     def test_a_pending_cancel_survives_suspend_and_recreation_of_the_handle(self):
