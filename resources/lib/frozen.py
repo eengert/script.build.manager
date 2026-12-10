@@ -195,6 +195,8 @@ def classify_refusal(exc) -> Tuple[str, str]:
     message = str(exc) if authored else ""
     if isinstance(exc, RepositoryArtifactUnavailable):
         return "NETWORK", fc.D_DNS if "resolved" in message else fc.D_UNAVAILABLE
+    if authored and "stored or cached package" in message:
+        return "CONTENT_MISMATCH", fc.D_DIFF_PACKAGE
     if authored and "differs from the" in message:
         found = re.search(r"\[((?:changed|extra|missing)(?:,(?:changed|extra|missing))*)\]$", message)
         kinds = frozenset(found.group(1).split(",")) if found else frozenset()
@@ -1025,6 +1027,14 @@ def _installed_matches_archive(
     return remaining == dict(archive)
 
 
+def _plain_pair(addon_id, version) -> bool:
+    """Only plain identifiers and versions may become consent candidates: a display placeholder or a malformed value
+    is never an authorization key."""
+    return (isinstance(addon_id, str) and isinstance(version, str) and bool(version)
+            and fc.safe_addon_id(addon_id) == addon_id and fc.safe_version(version) == version
+            and addon_id != fc.UNREADABLE_ID and version != fc.UNREADABLE_VERSION)
+
+
 def _collision_text(exc) -> bool:
     text = str(exc)
     return "duplicate/colliding" in text or "ambiguous package path spelling" in text
@@ -1414,22 +1424,29 @@ class KodiInventoryBackend(InventoryBackend):
                 else f"installed add-on content differs from the {noun}")
 
     def installed_content_matches(self, addon_id: str, version: str, data: bytes) -> Optional[bool]:
-        """D-045: does the installed copy equal this package's content? ``None`` when that cannot be established.
+        """D-045: does the installed copy equal this package's content?
 
-        Used so a stored or cached package is never accepted silently over a changed installed copy."""
+        ``True``/``False`` only after a complete, stable, no-follow scan of the installed tree through its trusted root.
+        Anything that prevents that (untrusted or replaced root, link, unreadable or unsafe entry, unstable snapshot,
+        a platform-provided add-on) raises ``RepositoryArtifactRefusal``: it is never an answer, so it can never be
+        read as permission to reuse a stored or cached package."""
         try:
             details = next((i for i in self.get_installed_addons() if i.get("addonid") == addon_id), None)
             root = self._trusted_root(addon_id, details.get("path") if details else None)
-            if root is None or root is self._application:
-                return None
+            if root is None:
+                raise RepositoryArtifactRefusal("installed add-on location is not trusted")
+            if root is self._application:
+                raise RepositoryArtifactRefusal("platform-provided add-ons are never acquired")
             before = _installed_addon_snapshot(root, addon_id)
             digests = _archive_addon_digests(data, addon_id)
             after = _installed_addon_snapshot(root, addon_id)
-            if after != before:
-                return None
-            return _installed_matches_archive(after.digests, digests)
-        except (RepositoryArtifactRefusal, CaptureError, OSError):
-            return None
+        except RepositoryArtifactRefusal:
+            raise
+        except (CaptureError, OSError, ValueError) as exc:
+            raise RepositoryArtifactRefusal("installed add-on content could not be read safely") from exc
+        if after != before:
+            raise RepositoryArtifactRefusal("installed add-on content changed during inspection")
+        return _installed_matches_archive(after.digests, digests)
 
     # ---- D-039: source-aware acquisition -------------------------------------------------------------------
 
@@ -1820,17 +1837,19 @@ class ArtifactAcquirer:
         self.local_capture_approvals = _exact_local_approvals(local_capture_approvals)
 
     def acquire(self, addon_id: str, version: str) -> ArtifactAcquisition:
-        # D-045: a stored or cached package is never accepted over an installed copy that is known to differ from it;
-        # that would silently discard the installed content. ``None`` (cannot be compared) keeps the older behavior.
+        # D-045: a stored or cached package is only used after its exact identity and integrity are verified and, where the
+        # backend can compare, its content equals the installed files. A comparison that cannot be completed safely is a
+        # hard refusal (never permission to reuse); a verified difference is remembered as fallback-eligible.
         compare = getattr(self.backend, "installed_content_matches", None)
+        soft: Optional[Exception] = None      # fallback-eligible evidence seen so far (never outranks a hard refusal)
+        hard: Optional[Exception] = None      # a genuine refusal seen so far: no fallback
 
-        def differs(data) -> bool:
+        def verdict(data) -> Optional[bool]:
+            """True: use it; False: verified difference; raises RepositoryArtifactRefusal when it cannot be verified."""
             if not callable(compare):
-                return False
-            try:
-                return compare(addon_id, version, data) is False
-            except Exception:
-                return False
+                return True
+            answer = compare(addon_id, version, data)
+            return False if answer is False else True
 
         finder = getattr(self.store, "find_all", None)
         stored = tuple(finder(addon_id, version)) if callable(finder) else tuple(
@@ -1838,20 +1857,31 @@ class ArtifactAcquirer:
         for existing in stored:
             try:
                 data = self.store.read_bytes(existing.sha256)
+                validate_addon_zip(data, expected_addon_id=addon_id, expected_version=version, source="artifact_store")
             except Exception as exc:
                 return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=str(exc), reason="INVALID_ARCHIVE",
                                            detail=fc.D_STORE_UNREADABLE)
-            if differs(data):
-                continue
-            return ArtifactAcquisition(CaptureStatus.COMPLETE, existing, "artifact_store")
+            try:
+                usable = verdict(data)
+            except RepositoryArtifactRefusal as exc:
+                return self._refused(addon_id, version, exc)
+            if usable:
+                return ArtifactAcquisition(CaptureStatus.COMPLETE, existing, "artifact_store")
+            soft = soft or RepositoryArtifactMismatch("installed add-on content differs from a stored or cached package")
 
         for filename, data in self.backend.get_package_cache(addon_id, version):
-            if differs(data):
+            try:
+                validate_addon_zip(data, expected_addon_id=addon_id, expected_version=version, source="package_cache")
+            except ArtifactValidationError:
+                continue                                  # not this add-on's exact package: never compared, never used
+            try:
+                usable = verdict(data)
+            except RepositoryArtifactRefusal as exc:
+                return self._refused(addon_id, version, exc)
+            if not usable:
+                soft = soft or RepositoryArtifactMismatch("installed add-on content differs from a stored or cached package")
                 continue
             try:
-                metadata = validate_addon_zip(
-                    data, expected_addon_id=addon_id, expected_version=version, source="package_cache"
-                )
                 metadata = self.store.import_zip(
                     data, expected_addon_id=addon_id, expected_version=version, source="package_cache"
                 )
@@ -1865,8 +1895,6 @@ class ArtifactAcquirer:
         # Source-aware acquisition (D-039). The origin repository Kodi recorded for a third-party add-on is looked at
         # first, then the official repository, then configured File Manager sources; the first archive that passes exact
         # validation and equals the installed content wins. Only an unproven absence may lead to local packaging.
-        hard: Optional[Exception] = None
-        soft: Optional[Exception] = None
         unavailable_note: Optional[Exception] = None
         official_unlisted = False
         # Order: recorded origin repository -> official repository -> configured File Manager sources. A step
@@ -1897,6 +1925,9 @@ class ArtifactAcquirer:
                         soft = soft or RepositoryArtifactCollision("downloaded archive has case-colliding entries")
                     elif hard is None and soft is None:
                         return done
+                    else:
+                        # An earlier fallback-eligible result must not hide this acceptance or import failure.
+                        hard = hard or RepositoryArtifactRefusal("downloaded archive failed exact validation")
                 continue
             lookup = self.backend.get_origin_artifact if step == "origin" else self.backend.get_file_source_artifact
             try:
@@ -1960,6 +1991,13 @@ class ArtifactAcquirer:
             reason="NETWORK" if unavailable_note is not None else "ORIGINAL_UNAVAILABLE",
             detail=(classify_refusal(unavailable_note)[1] if unavailable_note is not None else fc.D_NO_SOURCE),
         )
+
+    @staticmethod
+    def _refused(addon_id: str, version: str, exc: Exception) -> ArtifactAcquisition:
+        reason, detail = classify_refusal(exc)
+        return ArtifactAcquisition(
+            CaptureStatus.INCOMPLETE_ARTIFACT,
+            error=f"exact artifact unavailable for {addon_id} {version}: {exc}", reason=reason, detail=detail)
 
     def _accept_original(self, addon_id: str, version: str, candidate, label: str) -> ArtifactAcquisition:
         filename, data = candidate
@@ -2063,10 +2101,11 @@ def _parse_dependency_edges(xml_bytes: bytes, addon_id: str) -> Tuple[Dependency
         if child.tag != "import":
             raise CaptureError(f"{addon_id}: malformed or namespace-qualified import declaration")
         target = child.attrib.get("addon", "")
+        if target.startswith("kodi.binary."):
+            # D-045: native platform code, recognised before any acquisition, with or without a minversion.
+            raise PlatformBinaryError(f"{addon_id}: platform binary interface imports are unsupported")
         if target.startswith(("xbmc.", "kodi.")) and any(
                 key.rsplit("}", 1)[-1] == "minversion" for key in child.attrib):
-            if target.startswith("kodi.binary."):
-                raise PlatformBinaryError(f"{addon_id}: builtin minversion declarations are unsupported")
             raise CaptureError(f"{addon_id}: builtin minversion declarations are unsupported")
         optional_value = child.get("optional", "false")
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", target) or
@@ -2486,7 +2525,7 @@ def capture_frozen_build(
                 )
             )
             fail(addon_id, raw.get("version", ""), "METADATA_INVALID", metadata_detail.get(addon_id, fc.D_META))
-            if addon_id in platform_binary_ids and isinstance(raw.get("version"), str) and raw.get("version"):
+            if addon_id in platform_binary_ids and _plain_pair(addon_id, raw.get("version")):
                 exclusion_only.append((addon_id, raw["version"]))      # D-045: may only be left out, never packaged
             continue
         version = raw.get("version")
@@ -2506,7 +2545,7 @@ def capture_frozen_build(
         acquisition = ArtifactAcquirer(store, backend, approvals).acquire(addon_id, version)
         acquisition_seen = True
         store_only = store_only and acquisition.source == "artifact_store"
-        if acquisition.local_capture_eligible:
+        if acquisition.local_capture_eligible and _plain_pair(addon_id, version):
             local_candidates.append((addon_id, version))
         status = acquisition.status
         if status == CaptureStatus.COMPLETE:

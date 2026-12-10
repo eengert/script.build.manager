@@ -49,6 +49,25 @@ def case_collision_only(data, expected_addon_id, expected_version=None):
         return False
 
 
+def _require_case_only(first, second):
+    """Two names may collide as a *representation* problem only when they differ by genuine letter case. Unicode
+    case-folding also expands characters (a ligature versus its letters, sharp s versus ss); those are different
+    spellings, not case variants, and stay refusals."""
+    if first.lower() != second.lower():
+        raise AddonZipError("ambiguous package path spelling")
+
+
+def _fold_clash(seen, name):
+    """Record ``name``; True when it collides with an earlier, different name by letter case alone."""
+    folded = name.casefold()
+    earlier = seen.get(folded)
+    seen.setdefault(folded, name)
+    if earlier is None or earlier == name:
+        return False
+    _require_case_only(earlier, name)
+    return True
+
+
 def _validated(data, expected_addon_id, expected_version, tolerate_case):
     collided = False
     try:
@@ -61,7 +80,7 @@ def _validated(data, expected_addon_id, expected_version, tolerate_case):
             if not 0 < len(infos) <= 20000 or sum(i.file_size for i in infos) > 512 * 1024**2:
                 raise AddonZipError("package entry/expanded byte limit")
             roots, entries, spellings, files, parents = set(), set(), {}, set(), set()
-            folded_seen, fold_spelling = set(), {}
+            folded_seen, fold_spelling = {}, {}
             for item in infos:
                 name = item.filename
                 if (not name or item.orig_filename != name or name.endswith('//')
@@ -79,15 +98,13 @@ def _validated(data, expected_addon_id, expected_version, tolerate_case):
                     raise AddonZipError("duplicate/colliding package entries")
                 entries.add(canonical)
                 if tolerate_case:
-                    folded = nfc.casefold()
-                    if folded in folded_seen:
-                        collided = True
-                    folded_seen.add(folded)
+                    collided |= _fold_clash(folded_seen, nfc)
                 for n in range(1, len(parts) + 1):
                     spelling = '/'.join(parts[:n]); key = unicodedata.normalize('NFC', spelling)
                     if tolerate_case:
                         fold = key.casefold()
                         if fold_spelling.setdefault(fold, key) != key:
+                            _require_case_only(key, fold_spelling[fold])
                             collided = True
                     else:
                         key = key.casefold()
@@ -114,8 +131,14 @@ def _validated(data, expected_addon_id, expected_version, tolerate_case):
                 with z.open(item) as stream:
                     while stream.read(1024 * 1024):
                         pass
-            if tolerate_case and {f.casefold() for f in files} & {p.casefold() for p in parents}:
-                collided = True
+            if tolerate_case:
+                shared = {f.casefold() for f in files} & {p.casefold() for p in parents}
+                if shared:
+                    for f in files:
+                        for p in parents:
+                            if f.casefold() == p.casefold():
+                                _require_case_only(f, p)
+                    collided = True
             if len(roots) != 1 or files.intersection(parents):
                 raise AddonZipError("ambiguous package roots or file/directory collision")
             root = next(iter(roots))

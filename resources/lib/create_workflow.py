@@ -202,6 +202,14 @@ class CreateBuildWorkflow:
         major, minor, patch = max(versions)
         return f'{major}.{minor}.{patch + 1}'
 
+    def _still_installed(self, pairs):
+        """Fresh trusted inventory: every excluded id is installed at exactly the version it was offered with."""
+        try:
+            now = {item.get('addonid'): item.get('version') for item in self.inventory.get_installed_addons()}
+        except Exception:
+            return False
+        return all(now.get(addon_id) == version for addon_id, version in pairs)
+
     def preview(self, session):
         bid, did = identity(session.name), identity(session.device_label)
         version_tuple(session.version)
@@ -263,8 +271,8 @@ class CreateBuildWorkflow:
         try:
             engine = self.engine_factory()
             result = engine.capture(request, created_at=self.clock(), **extra)
-            candidates = tuple(getattr(result, 'local_capture_candidates', ()))
-            binary_only = tuple(getattr(result, 'exclusion_only_candidates', ()))
+            candidates = _exact_pairs(getattr(result, 'local_capture_candidates', ()))
+            binary_only = _exact_pairs(getattr(result, 'exclusion_only_candidates', ()))
             asks_copy = bool(candidates) and self.confirm_local_capture is not None
             asks_binary = bool(binary_only) and self.confirm_exclusion_only is not None
             if result.status is not CreateCaptureStatus.COMPLETE and (asks_copy or asks_binary):
@@ -289,6 +297,10 @@ class CreateBuildWorkflow:
                     checkpoint()
                     # Only exact offered pairs count, and the answer can never approve packaging anything.
                     excluded_pairs = tuple(sorted(set(excluded_pairs) | set(_approved_local_pairs(left_raw, binary_only))))
+                if excluded_pairs and not self._still_installed(excluded_pairs):
+                    # The exclusion was authorised for these exact identities; if any changed or vanished while the
+                    # question was open, nothing authorised stands (the whole answer, like a contradictory one).
+                    approved = excluded_pairs = ()
                 excluded_ids = tuple(sorted(addon_id for addon_id, _ in excluded_pairs))
                 if excluded_ids:
                     plan = _exclusion_plan(request, result, excluded_ids)
@@ -408,6 +420,16 @@ class CreateBuildWorkflow:
         return CreateTerminal(32736, result.addon_count, result.skin_included, bool(result.private_overlay),
                               len(getattr(result, 'local_capture_artifacts', ())),
                               len(getattr(result, 'repository_local_artifacts', ())), excluded_display)
+
+
+def _exact_pairs(pairs):
+    """The plain (id, version) pairs among ``pairs``, sorted; malformed values and display placeholders are dropped, so
+    they can neither be offered nor serve as authorization keys."""
+    from resources.lib.frozen import _plain_pair
+    try:
+        return tuple(sorted({(i, v) for i, v in pairs if _plain_pair(i, v)}))
+    except Exception:
+        return ()
 
 
 def _approved_local_pairs(answer, offered):

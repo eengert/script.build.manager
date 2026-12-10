@@ -11,6 +11,7 @@ from resources.lib.ui import repair_view as repair
 from resources.lib.ui.status_view import (
     S_CHECKED_AT, S_ROW, StatusViewModel,
 )
+from resources.lib.failure_catalog import safe_addon_id, safe_version
 from resources.lib.failure_diagnostics import call, emit
 from resources.lib.plan_model import PlanState
 S_RESTART_PENDING = 32810    # "Kodi must be fully closed and reopened to continue this operation."
@@ -442,7 +443,7 @@ class NativeDialogs:
         for addon_id, version in candidates:
             # Cancel Build, Escape and remote Back all answer "cancel": the whole Create stops here and
             # no further consent is asked. Excluding leaves the package out; nothing is uninstalled.
-            answer = self.create_dialogs.consent(self.text(32749) % (addon_id, version))
+            answer = self.create_dialogs.consent(self.text(32749) % (safe_addon_id(addon_id), safe_version(version)))
             self.settle(200)
             if answer == 'package':
                 approved.append((addon_id, version))
@@ -459,7 +460,7 @@ class NativeDialogs:
         Cancel Build, Escape and remote Back stop the whole Create."""
         excluded = []
         for addon_id, version in candidates:
-            answer = self.create_dialogs.exclusion_choice(self.text(32968) % (addon_id, version))
+            answer = self.create_dialogs.exclusion_choice(self.text(32968) % (safe_addon_id(addon_id), safe_version(version)))
             self.settle(200)
             if answer != 'exclude':
                 raise CreateCancelled()
