@@ -286,7 +286,7 @@ class ConsentRevalidationTests(CreateWorkflowPolicyTests):
                 row["version"] = "21.1.99"
 
     def remove(self):
-        self.backend.addons[:] = [r for r in self.backend.addons if r["addonid"] != JOYSTICK]
+        self.backend.addons = tuple(r for r in self.backend.addons if r["addonid"] != JOYSTICK)
 
     def run_with(self, mutate):
         self.build({ROOT_ID: "mismatch"})
@@ -320,17 +320,27 @@ ROOT_ID = "plugin.demo"
 class FinalExclusionFreshnessTests(CreateWorkflowPolicyTests):
     """The exclusions are re-validated at the boundary that consumes them, after the last callback."""
 
-    def mutate(self, how):
-        for row in list(self.backend.addons):
-            if row["addonid"] == JOYSTICK:
-                if how == "version":
-                    row["version"] = "21.1.99"
-                elif how == "missing":
-                    self.backend.addons.remove(row)
-                elif how == "duplicate":
-                    self.backend.addons.append(dict(row))
+    mutations = 0
 
-    def assert_voided(self, terminal):
+    def build(self, *args, **kwargs):
+        self.mutations = 0
+        return super().build(*args, **kwargs)
+
+    def mutate(self, how):
+        rows = tuple(self.backend.addons)
+        if how == "version":
+            for row in rows:
+                if row["addonid"] == JOYSTICK:
+                    row["version"] = "21.1.99"
+        elif how == "missing":
+            self.backend.addons = tuple(r for r in rows if r["addonid"] != JOYSTICK)
+        elif how == "duplicate":
+            self.backend.addons = rows + tuple(dict(r) for r in rows if r["addonid"] == JOYSTICK)
+        if how != "none":
+            self.mutations += 1                      # proves the callback really changed the inventory
+
+    def assert_voided(self, terminal):  # noqa
+        self.assertGreaterEqual(self.mutations, 1)
         self.assertNotEqual(32736, terminal.string_id)
         self.assertEqual([], list(self.base.entries()))
         self.assertEqual([], self.backend.captured)
@@ -362,6 +372,53 @@ class FinalExclusionFreshnessTests(CreateWorkflowPolicyTests):
         wf.confirm_exclusions = lambda e, d: True
         terminal = self.run_create()
         self.assertIn(JOYSTICK, terminal.excluded_ids)              # applied, and the dependent was dropped with it
+
+
+class SnapshotBoundaryTests(FinalExclusionFreshnessTests):
+    """The exclusion pairs are validated against the inventory snapshot capture itself uses, so a change made inside
+    a progress callback (after the workflow's own check) cannot slip through."""
+
+    def run_with_callback(self, trigger, how, joystick="optional"):
+        self.build({ROOT_ID: "mismatch"}, joystick=joystick)
+        self.mutations = 0
+        wf = self.base.workflow
+        wf.confirm_local_capture = lambda c: tuple(c)
+        wf.confirm_exclusion_only = lambda c: tuple(c)
+        discovers = []
+
+        def progress(event):
+            if event == ("second_pass",) and trigger == "second_pass":
+                self.mutate(how)
+            if event == ("discover",):
+                discovers.append(1)
+                if trigger == "discover" and len(discovers) == 2:       # the second pass's own discovery
+                    self.mutate(how)
+        return wf.execute(wf.preview(self.base.session), progress=progress)
+
+    def test_both_callbacks_void_the_authorisation_for_every_kind_of_change(self):
+        for trigger in ("second_pass", "discover"):
+            for how in ("version", "missing", "duplicate"):
+                with self.subTest(trigger=trigger, how=how):
+                    terminal = self.run_with_callback(trigger, how)
+                    self.assert_voided(terminal)
+
+    def test_an_unchanged_inventory_still_saves(self):
+        for trigger in ("second_pass", "discover"):
+            with self.subTest(trigger=trigger):
+                terminal = self.run_with_callback(trigger, "none")
+                self.assertEqual(32736, terminal.string_id)
+
+    def test_capture_checks_the_pairs_before_any_traversal_or_acquisition(self):
+        rows = [{"addonid": JOYSTICK, "version": "21.1.23", "enabled": True, "installed": True, "type": "kodi.peripheral"},
+                {"addonid": JOYSTICK, "version": "21.1.23", "enabled": True, "installed": True, "type": "kodi.peripheral"}]
+        backend = InMemoryInventoryBackend(rows, {JOYSTICK: JOYSTICK_XML})
+        backend.read_installed_metadata = mock.Mock(side_effect=AssertionError("traversed"))
+        with tempfile.TemporaryDirectory() as raw, mock.patch.object(
+                ArtifactAcquirer, "acquire", side_effect=AssertionError("acquired")):
+            with self.assertRaises(frozen.ExclusionAuthorizationVoid):
+                capture_frozen_build(backend=backend, store=ArtifactStore(Path(raw) / "s"), build_id="b", name="b",
+                                     created_at="2026-12-10T00:00:00Z", root_addon_ids=(JOYSTICK,),
+                                     excluded_addon_ids=(JOYSTICK,), excluded_pairs=((JOYSTICK, "21.1.23"),))
 
 
 class ConsentPrivacyTests(unittest.TestCase):

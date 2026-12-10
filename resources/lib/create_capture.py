@@ -306,7 +306,8 @@ class CreateBuildCaptureEngine:
     def capture(self, request: CreateBuildRequest, *, created_at: str,
                 local_capture_approvals: tuple[tuple[str, str], ...] = (),
                 progress: Callable | None = None, should_cancel: Callable | None = None,
-                excluded_addon_ids: tuple[str, ...] = ()) -> CreateBuildResult:
+                excluded_addon_ids: tuple[str, ...] = (),
+                excluded_pairs: tuple[tuple[str, str], ...] = ()) -> CreateBuildResult:
         if not isinstance(request, CreateBuildRequest):
             return CreateBuildResult(CreateCaptureStatus.FAILED, "", "", 0, 0, False, 0, 0, 0, 0,
                                      gaps=("INVALID_CREATE_REQUEST",))
@@ -339,7 +340,8 @@ class CreateBuildCaptureEngine:
                                            configuration_packages=(request.config_package_id,),
                                            local_capture_approvals=local_capture_approvals,
                                            progress=progress, should_cancel=should_cancel,
-                                           excluded_addon_ids=excluded_addon_ids)
+                                           excluded_addon_ids=excluded_addon_ids,
+                                           excluded_pairs=excluded_pairs)
             raw = captured.manifest
             exact = sum(n.artifact is not None for n in raw.addons)
             # A platform-provided requirement is verified on the target, so it is never a missing artifact.

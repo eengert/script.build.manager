@@ -308,7 +308,8 @@ class CreateBuildWorkflow:
                     if plan is None:
                         return CreateTerminal(32932)        # excluding it would drop the skin or everything
                     request, removed, dependents, left_out = plan
-                    extra['excluded_addon_ids'] = left_out    # the request itself is a persisted format; never extend it
+                    extra['excluded_addon_ids'] = left_out
+                    extra['excluded_pairs'] = tuple(excluded_pairs)     # validated again inside the capture snapshot    # the request itself is a persisted format; never extend it
                     if dependents:
                         # Dependent add-ons are only dropped after an explicit, informed confirmation.
                         if self.confirm_exclusions is None:
@@ -322,6 +323,7 @@ class CreateBuildWorkflow:
                     if not self._still_installed(excluded_pairs):
                         request, excluded_display, stale = first_request, (), True
                         extra.pop('excluded_addon_ids', None)
+                        extra.pop('excluded_pairs', None)
                     else:
                         note('second_pass')
                         result = engine.capture(request, created_at=self.clock(), local_capture_approvals=approved,

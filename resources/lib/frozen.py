@@ -84,6 +84,10 @@ class CaptureError(Exception):
     """Base class for inventory and capture errors."""
 
 
+class ExclusionAuthorizationVoid(CaptureError):
+    """The identities a user authorised to be left out no longer match the installed inventory (D-045)."""
+
+
 class PlatformBinaryError(CaptureError):
     """An add-on that imports a ``kodi.binary.*`` interface: native, platform-specific code (D-045)."""
 
@@ -2243,6 +2247,7 @@ def capture_frozen_build(
     progress: Optional[Callable[[tuple], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
     excluded_addon_ids: Iterable[str] = (),
+    excluded_pairs: Iterable[Tuple[str, str]] = (),
 ) -> FrozenBuildCaptureResult:
     """Capture exact installed software for selected roots and dependencies.
 
@@ -2276,6 +2281,14 @@ def capture_frozen_build(
         addon_id = raw.get("addonid")
         if isinstance(addon_id, str) and addon_id not in installed:
             installed[addon_id] = dict(raw)
+
+    # D-045: the exclusions were authorised for exact identities. They are checked here, against the very inventory
+    # snapshot this capture uses and before any graph traversal or acquisition; a changed, missing or ambiguous
+    # (duplicate) identity voids the whole authorisation and the capture stops.
+    for pair_id, pair_version in tuple(excluded_pairs):
+        rows = [raw for raw in listing if raw.get("addonid") == pair_id]
+        if len(rows) != 1 or rows[0].get("version") != pair_version:
+            raise ExclusionAuthorizationVoid("excluded identity changed, is missing or is ambiguous")
 
     edges_by_id: Dict[str, List[DependencyEdge]] = {}
     optional_by_id: Dict[str, bool] = {}
