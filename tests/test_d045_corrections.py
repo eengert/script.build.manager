@@ -216,6 +216,23 @@ class LigatureCollisionTests(Base):
         directories = zip_of(ADDON_ID, {**ORIGINAL, "ﬁ/x": b"1", "fi/y": b"2"})
         self.assertFalse(case_collision_only(directories, *ident))
 
+    def test_dotted_capital_i_versus_i_with_combining_dot_is_not_a_case_difference(self):
+        ident = (ADDON_ID, VER)
+        for pair in (("\u0130.txt", "i\u0307.txt"), ("a\u0130b", "ai\u0307b")):
+            with self.subTest(pair=pair):
+                self.assertFalse(case_collision_only(self.archive(*pair), *ident))
+        self.assertTrue(case_collision_only(self.archive("Ab.TXT", "aB.txt"), *ident))
+
+    def test_dotted_capital_i_is_a_hard_refusal_through_acquisition_and_ascii_is_not(self):
+        for names, eligible in ((("\u0130.txt", "i\u0307.txt"), False), (("Ab.txt", "aB.txt"), True)):
+            with self.subTest(names=names):
+                self.setUp()
+                self.install_repository("repository.alpha", ALPHA)
+                self.install(ADDON_ID, VER, origin="repository.alpha")
+                self.publish(ALPHA, [(ADDON_ID, VER, self.archive(*names))], sidecar=False)
+                result = self.acquire(ADDON_ID, VER)
+                self.assertEqual((CaptureStatus.INCOMPLETE_ARTIFACT, eligible), (result.status, result.local_capture_eligible))
+
     def test_a_ligature_collision_is_a_hard_refusal_through_acquisition(self):
         self.install_repository("repository.alpha", ALPHA)
         self.install(ADDON_ID, VER, origin="repository.alpha")
@@ -298,6 +315,53 @@ class ConsentRevalidationTests(CreateWorkflowPolicyTests):
 
 
 ROOT_ID = "plugin.demo"
+
+
+class FinalExclusionFreshnessTests(CreateWorkflowPolicyTests):
+    """The exclusions are re-validated at the boundary that consumes them, after the last callback."""
+
+    def mutate(self, how):
+        for row in list(self.backend.addons):
+            if row["addonid"] == JOYSTICK:
+                if how == "version":
+                    row["version"] = "21.1.99"
+                elif how == "missing":
+                    self.backend.addons.remove(row)
+                elif how == "duplicate":
+                    self.backend.addons.append(dict(row))
+
+    def assert_voided(self, terminal):
+        self.assertNotEqual(32736, terminal.string_id)
+        self.assertEqual([], list(self.base.entries()))
+        self.assertEqual([], self.backend.captured)
+
+    def test_mutation_during_the_dependent_confirmation_voids_the_exclusion(self):
+        for how in ("version", "missing", "duplicate"):
+            with self.subTest(how=how):
+                self.build({}, joystick="required")
+                wf = self.base.workflow
+                wf.confirm_exclusion_only = lambda c: tuple(c)
+                seen = []
+                wf.confirm_exclusions = lambda e, d: seen.append(d) or self.mutate(how) or True
+                self.assert_voided(self.run_create())
+                self.assertEqual([(ROOT_ID,)], seen)             # the dependent confirmation did run
+
+    def test_mixed_copy_and_exclusion_decisions_are_voided_by_a_late_mutation(self):
+        for how in ("version", "missing", "duplicate"):
+            with self.subTest(how=how):
+                self.build({ROOT_ID: "mismatch"})
+                wf = self.base.workflow
+                wf.confirm_local_capture = lambda c: self.mutate(how) or tuple(c)      # mutation while copies are decided
+                wf.confirm_exclusion_only = lambda c: tuple(c)
+                self.assert_voided(self.run_create())
+
+    def test_unchanged_identities_still_save_after_the_dependent_confirmation(self):
+        self.build({}, joystick="required")
+        wf = self.base.workflow
+        wf.confirm_exclusion_only = lambda c: tuple(c)
+        wf.confirm_exclusions = lambda e, d: True
+        terminal = self.run_create()
+        self.assertIn(JOYSTICK, terminal.excluded_ids)              # applied, and the dependent was dropped with it
 
 
 class ConsentPrivacyTests(unittest.TestCase):

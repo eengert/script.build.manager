@@ -53,7 +53,9 @@ def _require_case_only(first, second):
     """Two names may collide as a *representation* problem only when they differ by genuine letter case. Unicode
     case-folding also expands characters (a ligature versus its letters, sharp s versus ss); those are different
     spellings, not case variants, and stay refusals."""
-    if first.lower() != second.lower():
+    def one_to_one(a, b):
+        return a == b or (len(a.lower()) == 1 and len(b.lower()) == 1 and a.lower() == b.lower())
+    if len(first) != len(second) or not all(one_to_one(a, b) for a, b in zip(first, second)):
         raise AddonZipError("ambiguous package path spelling")
 
 
