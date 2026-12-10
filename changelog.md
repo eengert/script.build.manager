@@ -22,6 +22,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs a choice, what is blocked, and whether an earlier review is still
   valid. It changes nothing and offers no Apply action.
 
+## [0.1.4] — 2026-12-10
+
+### Added
+- An add-on package whose single top folder is named differently from the
+  add-on ID is accepted when its `addon.xml` identity, version and complete
+  content match the installed add-on.
+- When an add-on's original package differs from the installed copy, or cannot
+  be unpacked exactly because entry names differ only by letter case, Create
+  Build packages the installed copy as a local copy: automatically for
+  repository add-ons, with Package local copy / Exclude package / Cancel Build
+  for others. The original archive stays rejected.
+- Platform-specific binary add-ons (those importing `kodi.binary.*`) are never
+  packaged; Create Build offers to leave them out.
+- Kodi 21.1 and 21.3 macOS builds (x86_64 and arm64) are recognized for
+  built-in dependency verification. The failure summary is a scrollable page.
+
+### Changed
+- A stored or cached package is no longer used over an installed copy that
+  differs from it, and an installed copy that cannot be verified safely is
+  refused. Exclusions apply only to the exact add-on versions that were offered.
+
 ## [0.1.3] — 2026-12-10
 
 Diagnostic beta. Create Build's saving and acquisition behavior is unchanged.
