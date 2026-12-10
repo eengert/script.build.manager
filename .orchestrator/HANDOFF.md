@@ -1,5 +1,9 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-10)
 
+## December 10 checkpoint — D-047: 0.1.4 PUBLISHED (authoritative)
+
+- Build Manager 0.1.4 is live: distribution `main` `462287dbbb9dac987567c3d5c32bb766257a38df` (from `f766d8f`), ZIP SHA-256 `a8015558d7bd2f919b3d0c49df1e7f25db30d5b07ed74dd67dca1aee7377c877` verified from GitHub Pages; index, md5 and unrelated add-ons verified; 0.1.3 ZIP removed from the served path (history `f766d8f`). Outstanding: native exercise of the new prompts, HTTPS install check, third-party HTTPS acquisition, archival of retained operation `c0444651…`. Eric's next step is a beta run of 0.1.4 on the ten original failures.
+
 ## December 10 checkpoint — D-046: 0.1.4 PREPARED, NOT PUBLISHED (authoritative; local commits only)
 
 - Product `b3fee79`, release `a58060b`, ZIP SHA-256 `a8015558d7bd2f919b3d0c49df1e7f25db30d5b07ed74dd67dca1aee7377c877`, prepared distribution commit `462287dbbb9dac987567c3d5c32bb766257a38df` (scratch, parent `f766d8f`). Awaiting Eric's publication approval; new prompts not exercised natively.
