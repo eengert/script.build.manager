@@ -302,7 +302,9 @@ class NativeDialogs:
                 offer, graph, affected = row[4], row[5], tuple(safe_addon_id(a) for a in row[6])
                 lines.append(self.text(32943) % (addon_id, version or '-',
                                                  self.text(self._FAILURE_TEXT.get(reason, 32955))))
-                if offer == 'eligible':
+                if offer == 'unknown':
+                    lines.append('  ' + self.text(32967))
+                elif offer == 'eligible':
                     lines.append('  ' + self.text(32966))
                 elif offer != 'presented':
                     lines.append('  ' + self.text(32960))

@@ -286,6 +286,32 @@ class WorkflowReportTests(unittest.TestCase):
                              [("plugin.a", "1.0.1")])
         self.assertEqual("eligible", _failure_report(request, result, [("plugin.a", "1.0.0")])[0][4])
 
+    def test_two_overlong_versions_never_share_a_placeholder_identity(self):
+        """Supervisor finding: distinct versions beyond the display limit both normalize to the same placeholder."""
+        request = self.request(("plugin.a", "plugin.keep"))
+        long_a, long_b = "1." + "0" * 60, "2." + "0" * 60
+        parents = [("plugin.a", (), ()), ("plugin.keep", (), ())]
+        result = self.result([("plugin.a", long_b, "NOT_IN_OFFICIAL_INDEX", "")], parents, [("plugin.a", long_b)])
+        rows = _failure_report(request, result, [("plugin.a", long_a)])         # a different, equally overlong pair
+        self.assertEqual(("unknown", "n/a", ()), rows[0][4:])
+        rows = _failure_report(request, result, [("plugin.a", long_b)])         # even the very same raw pair: unreliable
+        self.assertEqual(("unknown", "n/a", ()), rows[0][4:])
+        rows = _failure_report(request, result, [("plugin.a", UNREADABLE_VERSION)])
+        self.assertEqual("unknown", rows[0][4])
+
+    def test_a_placeholder_id_is_never_an_identity_key(self):
+        request = self.request(("plugin.keep",))
+        bad = "bad id " + SECRET
+        result = self.result([(bad, "1.0.0", "NOT_IN_OFFICIAL_INDEX", "")], [("plugin.keep", (), ())], [(bad, "1.0.0")])
+        rows = _failure_report(request, result, [(bad, "1.0.0"), (UNREADABLE_ID, "1.0.0")])
+        self.assertEqual("unknown", rows[0][4])
+        self.assertNotIn(SECRET, repr(rows))
+
+    def test_a_versionless_row_is_simply_not_eligible(self):
+        request = self.request(("plugin.keep",))
+        result = self.result([("plugin.gone", "", "NOT_INSTALLED", "")], [("plugin.keep", (), ())])
+        self.assertEqual("not_eligible", _failure_report(request, result, [("plugin.gone", "1.0.0")])[0][4])
+
     def test_a_presented_pair_that_later_fails_differently_stays_presented(self):
         request = self.request(("plugin.a",))
         result = self.result([("plugin.a", "1.0.0", "LOCAL_CAPTURE_REFUSED", "")], [("plugin.a", (), ())], [])
@@ -364,6 +390,13 @@ class DialogTextTests(unittest.TestCase):
         self.assertNotIn(SECRET, text)
         self.assertIn(table[32955], text)
         self.assertIn(UNREADABLE_ID, text)
+
+    def test_an_unknown_offer_state_makes_no_claim(self):
+        dialogs, table = self.dialogs()
+        text = dialogs.failure_lines([("plugin.a", UNREADABLE_VERSION, "NOT_IN_OFFICIAL_INDEX", "", "unknown", "n/a", ())])
+        self.assertIn(table[32967], text)
+        for forbidden in (32956, 32958, 32960, 32966):
+            self.assertNotIn(table[forbidden], text)
 
     def test_garbage_yields_nothing(self):
         dialogs, _ = self.dialogs()

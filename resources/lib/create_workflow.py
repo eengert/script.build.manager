@@ -11,7 +11,8 @@ from resources.lib.build_library import LibraryConflict
 from resources.lib.config import ConfigPackageLoader
 from resources.lib.create_capture import (CreateBuildRequest, CreateCaptureStatus, PublicCaptureSpecification,
     PublicCaptureSpecification, PublicSettingTarget, PreparedPublicBundle)
-from resources.lib.failure_catalog import normalize_failure, safe_addon_id, safe_version
+from resources.lib.failure_catalog import (UNREADABLE_ID, UNREADABLE_VERSION, normalize_failure, safe_addon_id,
+                                           safe_version)
 from resources.lib.failure_diagnostics import emit
 from resources.lib.dependencies import _is_system_dependency
 from resources.lib.manifest import SettingTargetKind, validate_manifest
@@ -428,17 +429,25 @@ def _failure_report(request, result, presented=()):
     is ``_failure_total``."""
     rows = []
     try:
-        eligible = {(safe_addon_id(i), safe_version(v)) for i, v in getattr(result, 'local_capture_candidates', ())}
-        shown = {(safe_addon_id(i), safe_version(v)): (i, v) for i, v in presented}
+        def exact(pairs):
+            """Raw pairs usable as identity keys: both parts already plain, never a display placeholder."""
+            return {(i, v) for i, v in pairs
+                    if isinstance(i, str) and isinstance(v, str) and safe_addon_id(i) == i and safe_version(v) == v
+                    and i != UNREADABLE_ID and v != UNREADABLE_VERSION}
+        eligible = exact(getattr(result, 'local_capture_candidates', ()))
+        shown = exact(presented)
         for entry in tuple(getattr(result, 'artifact_failures', ()))[:_FAILURE_ROW_LIMIT]:
             addon_id, version, reason, detail = normalize_failure(*entry)
             graph, affected = 'n/a', ()
-            offer = ('presented' if (addon_id, version) in shown
-                     else 'eligible' if (addon_id, version) in eligible else 'not_eligible')
+            if addon_id == UNREADABLE_ID or version == UNREADABLE_VERSION:
+                offer = 'unknown'                       # identity cannot be established: make no exclusion claim
+            else:
+                key = (addon_id, version)
+                offer = 'presented' if key in shown else 'eligible' if key in eligible else 'not_eligible'
             if offer == 'presented':
                 graph = 'unknown'
                 try:
-                    plan = _exclusion_plan(request, result, (shown[(addon_id, version)][0],))
+                    plan = _exclusion_plan(request, result, (addon_id,))
                     if plan is None:
                         graph = 'blocked'
                     elif plan[2]:

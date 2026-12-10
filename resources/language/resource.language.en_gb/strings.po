@@ -1508,3 +1508,7 @@ msgstr ""
 msgctxt "#32966"
 msgid "No choice to leave it out was presented in this run."
 msgstr ""
+
+msgctxt "#32967"
+msgid "Whether leaving it out was offered could not be determined."
+msgstr ""
