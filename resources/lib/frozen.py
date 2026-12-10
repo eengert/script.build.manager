@@ -141,6 +141,8 @@ class ArtifactAcquisition:
 
 _REFUSAL_RULES = (
     # (needle in the code-authored refusal wording, reason, fixed detail); first match wins.
+    ("case-colliding", "INVALID_ARCHIVE", fc.D_COLLISION),
+    ("root does not match", "INVALID_ARCHIVE", fc.D_ROOT_MISMATCH),
     ("differs from the", "CONTENT_MISMATCH", fc.D_MISMATCH),
     ("checksum", "CONTENT_MISMATCH", fc.D_CHECKSUM),
     ("size is invalid", "CONTENT_MISMATCH", fc.D_CHECKSUM),
@@ -177,6 +179,10 @@ def classify_refusal(exc) -> Tuple[str, str]:
     message = str(exc) if authored else ""
     if isinstance(exc, RepositoryArtifactUnavailable):
         return "NETWORK", fc.D_DNS if "resolved" in message else fc.D_UNAVAILABLE
+    if authored and "differs from the" in message:
+        found = re.search(r"\[((?:changed|extra|missing)(?:,(?:changed|extra|missing))*)\]$", message)
+        kinds = frozenset(found.group(1).split(",")) if found else frozenset()
+        return "CONTENT_MISMATCH", fc.MISMATCH_DETAILS.get(kinds, fc.D_MISMATCH)
     for needle, reason, detail in _REFUSAL_RULES:
         if needle in message:
             return reason, detail
@@ -1001,6 +1007,24 @@ def _installed_matches_archive(
     return remaining == dict(archive)
 
 
+def _difference_kinds(installed, archive) -> Tuple[str, ...]:
+    """Which kinds of difference separate the installed tree from the archive: a subset of changed/extra/missing.
+
+    Counts and names stay out of the result on purpose; only these three fixed words may reach a message."""
+    remaining = {
+        parts: value for parts, value in installed.items()
+        if parts in archive or not _is_tolerated_cache(parts, installed, archive)
+    }
+    kinds = []
+    if any(parts in archive and archive[parts] != value for parts, value in remaining.items()):
+        kinds.append("changed")
+    if any(parts not in archive for parts in remaining):
+        kinds.append("extra")
+    if any(parts not in remaining for parts in archive):
+        kinds.append("missing")
+    return tuple(kinds)
+
+
 def _archive_addon_digests(archive_bytes: bytes, addon_id: str) -> Dict[Tuple[str, ...], Tuple[int, str]]:
     """Digest every file member of an exact official archive, CRC-checked and size-bounded. Nothing is skipped."""
     digests: Dict[Tuple[str, ...], Tuple[int, str]] = {}
@@ -1346,6 +1370,8 @@ class KodiInventoryBackend(InventoryBackend):
         try:
             validate_addon_zip(archive, expected_addon_id=addon_id, expected_version=version, source=label)
         except ArtifactValidationError as exc:
+            if "duplicate/colliding" in str(exc):
+                raise RepositoryArtifactRefusal(f"{noun} has duplicate or case-colliding entries") from exc
             raise RepositoryArtifactRefusal(f"{noun} failed exact validation") from exc
         archive_digests = _archive_addon_digests(archive, addon_id)
         # Freshness boundary: the installed evidence is read again immediately before acceptance,
@@ -1355,7 +1381,10 @@ class KodiInventoryBackend(InventoryBackend):
         if after != before:
             raise RepositoryArtifactRefusal("installed add-on content changed during acquisition")
         if not _installed_matches_archive(after.digests, archive_digests):
-            raise RepositoryArtifactRefusal(f"installed add-on content differs from the {noun}")
+            kinds = _difference_kinds(after.digests, archive_digests)
+            raise RepositoryArtifactRefusal(
+                f"installed add-on content differs from the {noun} [{','.join(kinds)}]" if kinds
+                else f"installed add-on content differs from the {noun}")
 
     # ---- D-039: source-aware acquisition -------------------------------------------------------------------
 
@@ -1805,7 +1834,9 @@ class ArtifactAcquirer:
                 done = self._accept_original(addon_id, version, (filename, data), label)
                 if done.status == CaptureStatus.COMPLETE:
                     return done
-                blocked = blocked or RepositoryArtifactRefusal("downloaded archive failed exact validation")
+                blocked = blocked or RepositoryArtifactRefusal(
+                    "downloaded archive has duplicate or case-colliding entries" if done.detail == fc.D_COLLISION
+                    else "downloaded archive failed exact validation")
         if blocked is not None:
             reason, detail = classify_refusal(blocked)
             return ArtifactAcquisition(
@@ -1848,8 +1879,10 @@ class ArtifactAcquirer:
             metadata = self.store.import_zip(data, expected_addon_id=addon_id, expected_version=version, source=label)
             return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, label)
         except ArtifactValidationError as exc:
+            collision = "duplicate/colliding" in str(exc)
             return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
-                                       reason="INVALID_ARCHIVE", detail=fc.D_DOWNLOAD_INVALID)
+                                       reason="INVALID_ARCHIVE",
+                                       detail=fc.D_COLLISION if collision else fc.D_DOWNLOAD_INVALID)
         except Exception as exc:
             return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
                                        reason="INVALID_ARCHIVE", detail=fc.D_DOWNLOAD_STORE)
@@ -2134,6 +2167,8 @@ def capture_frozen_build(
         if row not in failures:
             failures.append(row)
 
+    metadata_detail: Dict[str, str] = {}
+
     def installed_version(addon_id):
         return (installed.get(addon_id) or {}).get("version", "")
     acquisition_seen = False
@@ -2227,6 +2262,8 @@ def capture_frozen_build(
             except CaptureError as exc:
                 errors.append(str(exc))
                 diagnostic_categories.add("metadata_invalid")
+                if "builtin minversion" in str(exc):
+                    metadata_detail[addon_id] = fc.D_BUILTIN_MINVERSION
                 metadata_errors.add(addon_id)
         visiting.remove(addon_id)
 
@@ -2351,7 +2388,7 @@ def capture_frozen_build(
                     error="addon.xml is unavailable or malformed",
                 )
             )
-            fail(addon_id, raw.get("version", ""), "METADATA_INVALID", fc.D_META)
+            fail(addon_id, raw.get("version", ""), "METADATA_INVALID", metadata_detail.get(addon_id, fc.D_META))
             continue
         version = raw.get("version")
         addon_type = raw.get("type", "")

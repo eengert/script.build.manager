@@ -38,10 +38,20 @@ D_LOCAL_BINARY = "installed add-on contains platform-specific binary content"
 D_LOCAL_SIZE = "installed add-on exceeds the local capture size limit"
 D_LOCAL_LINK = "installed add-on contains a link or unsupported file type"
 D_LOCAL_UNSAFE = "installed add-on could not be packaged safely"
+D_ROOT_MISMATCH = "the archive's top folder is not named after the add-on"
+D_COLLISION = "the archive has entries that repeat or differ only by letter case, so it cannot be unpacked exactly"
+D_DIFF_CHANGED = "some installed files differ from the archive's files"
+D_DIFF_EXTRA = "the installed copy has files that are not in the archive"
+D_DIFF_MISSING = "files from the archive are missing from the installed copy"
+D_DIFF_CHANGED_EXTRA = "some installed files differ from the archive, and the installed copy has extra files"
+D_DIFF_CHANGED_MISSING = "some installed files differ from the archive, and some archive files are missing"
+D_DIFF_EXTRA_MISSING = "the installed copy has extra files and is missing some archive files"
+D_DIFF_ALL = "installed files differ from the archive, with extra and missing files"
 D_CYCLE = "add-on requires itself, directly or through other add-ons"
 D_EXCLUDED_NEEDED = "this package is left out of the build but another add-on requires it"
 D_EXCLUDED_REQ = "it needs a package that is left out of this build"
 D_META = "installed add-on information is missing or malformed"
+D_BUILTIN_MINVERSION = "it imports a built-in add-on with a minversion, which is not supported"
 D_NOT_INSTALLED = "a required add-on is not installed"
 D_PLATFORM = "add-on does not meet a platform requirement"
 D_APP_ROOT = "a platform add-on cannot be an ordinary build root"
@@ -80,3 +90,10 @@ def safe_reason(value):
 
 def normalize_failure(addon_id, version, reason, detail=""):
     return safe_addon_id(addon_id), safe_version(version), safe_reason(reason), safe_detail(detail)
+
+
+MISMATCH_DETAILS = {
+    frozenset({"changed"}): D_DIFF_CHANGED, frozenset({"extra"}): D_DIFF_EXTRA, frozenset({"missing"}): D_DIFF_MISSING,
+    frozenset({"changed", "extra"}): D_DIFF_CHANGED_EXTRA, frozenset({"changed", "missing"}): D_DIFF_CHANGED_MISSING,
+    frozenset({"extra", "missing"}): D_DIFF_EXTRA_MISSING, frozenset({"changed", "extra", "missing"}): D_DIFF_ALL,
+}

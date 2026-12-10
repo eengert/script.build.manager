@@ -373,15 +373,25 @@ class DialogTextTests(unittest.TestCase):
         for forbidden in (32956, 32957, 32958, 32960):
             self.assertNotIn(table[forbidden].split("%")[0], text)
 
-    def test_55_failures_with_six_listed_report_49_more(self):
+    def test_the_overflow_count_is_the_true_total_minus_the_rows_listed(self):
         dialogs, table = self.dialogs()
-        rows = [(f"plugin.n{i}", "1.0.0", "NETWORK", "", "not_eligible", "n/a", ()) for i in range(50)]
-        text = dialogs.failure_lines(rows, 55)
-        self.assertIn("plugin.n5 ", text)
-        self.assertNotIn("plugin.n6 ", text)
-        self.assertEqual(table[32959] % 49, text.splitlines()[-1])
-        self.assertEqual(table[32959] % 3, dialogs.failure_lines(rows[:9]).splitlines()[-1])    # no total: rows only
+        limit = NativeDialogs._FAILURE_LIMIT
+        rows = [(f"plugin.n{i}", "1.0.0", "NETWORK", "", "not_eligible", "n/a", ()) for i in range(limit)]
+        text = dialogs.failure_lines(rows, limit + 5)
+        self.assertIn(f"plugin.n{limit - 1} ", text)
+        self.assertEqual(table[32959] % 5, text.splitlines()[-1])
+        self.assertEqual(table[32959] % 3, dialogs.failure_lines(rows[:limit], limit + 3).splitlines()[-1])
         self.assertNotIn("more", dialogs.failure_lines(rows[:6], 6))
+        # the bounded-rows case from the review: 55 true failures, rows capped by the workflow
+        self.assertEqual(table[32959] % (55 - limit), dialogs.failure_lines(rows, 55).splitlines()[-1])
+
+    def test_each_row_shows_its_fixed_detail_sentence_and_nothing_else(self):
+        from resources.lib import failure_catalog as fc
+        dialogs, _ = self.dialogs()
+        text = dialogs.failure_lines([("plugin.a", "1.0.0", "INVALID_ARCHIVE", fc.D_COLLISION, "not_eligible", "n/a", ()),
+                                      ("plugin.b", "1.0.0", "INVALID_ARCHIVE", f"leak {SECRET}", "not_eligible", "n/a", ())])
+        self.assertIn(fc.D_COLLISION[:1].upper() + fc.D_COLLISION[1:] + ".", text)
+        self.assertNotIn(SECRET, text)
 
     def test_malformed_rows_are_normalized_at_the_dialog(self):
         dialogs, table = self.dialogs()
@@ -407,6 +417,31 @@ class DialogTextTests(unittest.TestCase):
         _, table = self.dialogs()
         for reason in FAILURE_REASONS - {"UNKNOWN"}:
             self.assertIn(NativeDialogs._FAILURE_TEXT[reason], table)
+
+
+class PresentationTests(unittest.TestCase):
+    """The failure summary goes to the scrollable page, with the OK dialog only as a fallback."""
+
+    def build(self, information_raises=False):
+        dialogs, table = DialogTextTests().dialogs()
+        pages, oks = [], []
+        def information(title, body, actions, focus=201):
+            if information_raises:
+                raise RuntimeError(SECRET)
+            pages.append(body)
+        dialogs.create_dialogs = SimpleNamespace(information=information)
+        dialogs.dialog = SimpleNamespace(ok=lambda heading, body: oks.append(body))
+        return dialogs, pages, oks
+
+    def test_failures_use_the_scrollable_page(self):
+        dialogs, pages, oks = self.build()
+        dialogs.present_failure("headline\nrow")
+        self.assertEqual((["headline\nrow"], []), (pages, oks))
+
+    def test_a_page_that_cannot_open_falls_back_to_the_ok_dialog_without_leaking(self):
+        dialogs, pages, oks = self.build(information_raises=True)
+        dialogs.present_failure("headline\nrow")
+        self.assertEqual(([], ["headline\nrow"]), (pages, oks))
 
 
 class WorkflowEndToEndTests(unittest.TestCase):

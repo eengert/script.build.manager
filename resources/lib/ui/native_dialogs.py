@@ -267,8 +267,12 @@ class NativeDialogs:
                                     message += '\n' + self.text(32933) % ', '.join(left_out)
                                 self.present_completion(message)
                             else:
-                                message += self.failure_lines(getattr(terminal, 'failures', ()), getattr(terminal, 'failure_total', None))
-                                self.dialog.ok(self.text(32100), message)
+                                failures = getattr(terminal, 'failures', ())
+                                if failures:
+                                    message += self.failure_lines(failures, getattr(terminal, 'failure_total', None))
+                                    self.present_failure(message)
+                                else:
+                                    self.dialog.ok(self.text(32100), message)
                             self.settle(200)
                             return
                         else:
@@ -283,7 +287,7 @@ class NativeDialogs:
                      'PLATFORM_RESTRICTED': 32952, 'NOT_INSTALLED': 32953, 'METADATA_INVALID': 32954,
                      'EXCLUDED_REQUIRED': 32961, 'DEPENDENCY_CYCLE': 32962, 'APPLICATION_ROOT_REFUSED': 32963,
                      'BUILTIN_UNAVAILABLE': 32964, 'BUILTIN_INCOMPATIBLE': 32965}
-    _FAILURE_LIMIT = 6
+    _FAILURE_LIMIT = 50           # the summary is a scrollable page; the workflow bounds the rows it carries
 
     def failure_lines(self, failures, total=None):
         """Per-add-on failure text for an incomplete capture: id, exact version, reason, exclusion statement.
@@ -294,7 +298,7 @@ class NativeDialogs:
         try:
             if not failures:
                 return ''
-            from resources.lib.failure_catalog import normalize_failure, safe_addon_id
+            from resources.lib.failure_catalog import normalize_failure, safe_addon_id, safe_detail
             shown = tuple(failures[:self._FAILURE_LIMIT])
             lines = ['', self.text(32942)]
             for row in shown:
@@ -302,6 +306,9 @@ class NativeDialogs:
                 offer, graph, affected = row[4], row[5], tuple(safe_addon_id(a) for a in row[6])
                 lines.append(self.text(32943) % (addon_id, version or '-',
                                                  self.text(self._FAILURE_TEXT.get(reason, 32955))))
+                detail = safe_detail(_detail)
+                if detail:
+                    lines.append('  ' + detail[:1].upper() + detail[1:] + '.')
                 if offer == 'unknown':
                     lines.append('  ' + self.text(32967))
                 elif offer == 'eligible':
@@ -320,6 +327,17 @@ class NativeDialogs:
             return '\n'.join(lines)
         except Exception:
             return ''       # the headline result already stands; never turn it into a different failure
+
+    def present_failure(self, message):
+        """Show a Create failure summary on the scrollable page; a long list never overflows the native OK dialog.
+
+        If the page cannot open, the same text falls back to the OK dialog. Nothing here changes the result."""
+        try:
+            self.create_dialogs.information(self.text(32100), message, actions=(('ok', self.text(32744)),))
+            return
+        except Exception:
+            pass
+        self.dialog.ok(self.text(32100), message)
 
     def present_completion(self, message):
         """Show a completed Create's summary; presentation can never turn success into failure.
