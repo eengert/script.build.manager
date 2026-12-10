@@ -1,5 +1,10 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-10)
 
+## December 10 checkpoint — D-043: 0.1.3 PUBLISHED (authoritative)
+
+- Build Manager 0.1.3 is live: distribution `main` `f766d8f08920cde653babb37afa0e6f527e6df5e` (from `a40a717`), ZIP SHA-256 `bdf02e966ddb441b16b0d9666ec5c4236350844d11c3ca370c91423dc6c50f49`; index, md5 and unrelated add-ons verified. 0.1.2 ZIP removed from the served path (history `a40a717`).
+- Outstanding: new dialog/log not exercised natively; HTTPS install check; third-party HTTPS acquisition untested; retained operation `c0444651…` needs archival. Eric's next step is a beta run of 0.1.3 to read the per-add-on failure list.
+
 ## December 10 checkpoint — D-042: 0.1.3 DIAGNOSTIC BETA PREPARED, NOT PUBLISHED (authoritative; local commits only)
 
 - Product `b5cfdf47`; release commit `05a1396a21608b42743a8a49ddd1869cc66301be`; package SHA-256 `bdf02e966ddb441b16b0d9666ec5c4236350844d11c3ca370c91423dc6c50f49` (805790 bytes, 94 members, deterministic rebuild); prepared distribution commit `f766d8f08920cde653babb37afa0e6f527e6df5e` in `/Users/eengert/Documents/Kodi/qualification-inputs/bm-0.1.3-release-prep-20261210/dist-scratch` (parent `a40a717`). The real `repository.eengert` is untouched at `a40a717`.
