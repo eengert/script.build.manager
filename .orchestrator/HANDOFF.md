@@ -1,5 +1,9 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-10)
 
+## December 10 checkpoint — D-046: 0.1.4 PREPARED, NOT PUBLISHED (authoritative; local commits only)
+
+- Product `b3fee79`, release `a58060b`, ZIP SHA-256 `a8015558d7bd2f919b3d0c49df1e7f25db30d5b07ed74dd67dca1aee7377c877`, prepared distribution commit `462287dbbb9dac987567c3d5c32bb766257a38df` (scratch, parent `f766d8f`). Awaiting Eric's publication approval; new prompts not exercised natively.
+
 ## December 10 checkpoint — D-045: 0.1.4 COMPATIBILITY POLICY IMPLEMENTED LOCALLY (authoritative; not released)
 
 - Approved policy (D-045): alternate single archive roots accepted; content differences and case-only archive collisions fall back to a controlled, consented local copy (automatic for repository-only add-ons); `kodi.binary.*` platform add-ons are exclusion-only; stale stored/cached packages never override a differing installed copy; hard refusals unchanged. Builds on the Kodi 21.1/21.3 passive-builtin and scrollable-summary work (D-044, `70e01ec`, `9632053`).
