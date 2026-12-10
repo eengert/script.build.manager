@@ -16,7 +16,7 @@ from typing import Callable
 from resources.lib.a15_observation import registration_staging
 from resources.lib.build_library import _validate_bundle, _validate_bundle_structure, FILE_LIMIT, BUNDLE_LIMIT
 from resources.lib.config import ConfigSettingType, ConfigTargetKind, ConfigAddonUnavailableError, validate_package_id
-from resources.lib.failure_diagnostics import emit
+from resources.lib.failure_diagnostics import emit, emit_addon_failure
 from resources.lib.frozen import capture_frozen_build, CaptureCancelled, FrozenBuildManifest, CaptureStatus
 from resources.lib.local_capture import LOCAL_CAPTURE_SOURCE, LOCAL_CAPTURE_SOURCES, LOCAL_REPOSITORY_CAPTURE_SOURCE
 from resources.lib.manifest import PrivateSettingDeclaration, SettingTargetKind, validate_manifest
@@ -162,6 +162,8 @@ class CreateBuildResult:
     dependency_parents: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = ()
     # D-039: the subset of local copies that were repository add-ons packaged automatically, without a question.
     repository_local_artifacts: tuple[tuple[str, str], ...] = ()
+    # Per-add-on reasons when software capture is incomplete: (add-on id, exact version, reason code, sanitized detail).
+    artifact_failures: tuple[tuple[str, str, str, str], ...] = ()
     public_bundle: PreparedPublicBundle | None = field(default=None, repr=False)
     private_overlay: PrivateOverlay | None = field(default=None, repr=False)
 
@@ -367,7 +369,11 @@ class CreateBuildCaptureEngine:
                     emit("create.capture." + status)
                 if captured.errors:
                     emit("create.capture.capture_errors")
-                return replace(result, status=CreateCaptureStatus.INCOMPLETE, gaps=("SOFTWARE_INCOMPLETE",), artifact_gaps=gaps)
+                failures = tuple((f.addon_id, f.version, f.reason, f.detail) for f in captured.failures)
+                for addon_id, failed_version, reason, detail in failures:
+                    emit_addon_failure(addon_id, failed_version, reason, detail)
+                return replace(result, status=CreateCaptureStatus.INCOMPLETE, gaps=("SOFTWARE_INCOMPLETE",),
+                               artifact_gaps=gaps, artifact_failures=failures)
             # Strip diagnostic maps, not software/acquisition truth; recompute canonical identity.
             frozen = replace(raw, source_metadata={}, addons=tuple(replace(n, provenance_detail={}, error="") for n in raw.addons))
             nodes = {n.addon_id: n for n in frozen.addons}

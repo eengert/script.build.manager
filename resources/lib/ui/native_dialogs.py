@@ -267,6 +267,7 @@ class NativeDialogs:
                                     message += '\n' + self.text(32933) % ', '.join(left_out)
                                 self.present_completion(message)
                             else:
+                                message += self.failure_lines(getattr(terminal, 'failures', ()))
                                 self.dialog.ok(self.text(32100), message)
                             self.settle(200)
                             return
@@ -275,6 +276,36 @@ class NativeDialogs:
             except Exception as exc:
                 self.dialog.ok(self.text(32100), self.text(exc.string_id if isinstance(exc, CreateValidationError) else 32732))
                 self.settle(200)
+
+    _FAILURE_TEXT = {'ORIGINAL_UNAVAILABLE': 32944, 'NOT_IN_OFFICIAL_INDEX': 32945, 'CONTENT_MISMATCH': 32946,
+                     'INVALID_ARCHIVE': 32947, 'NETWORK': 32948, 'SOURCE_REFUSED': 32949,
+                     'LOCAL_CAPTURE_REFUSED': 32950, 'LOCAL_COPY_NOT_APPROVED': 32951,
+                     'PLATFORM_RESTRICTED': 32952, 'NOT_INSTALLED': 32953, 'METADATA_INVALID': 32954}
+    _FAILURE_LIMIT = 6
+
+    def failure_lines(self, failures):
+        """Per-add-on failure text for an incomplete capture: id, exact version, reason, exclusion verdict.
+
+        Only fixed, localized phrases and validated identifiers are shown; the sanitized detail goes to the log."""
+        try:
+            if not failures:
+                return ''
+            lines = ['', self.text(32942)]
+            for row in failures[:self._FAILURE_LIMIT]:
+                addon_id, version, reason, _detail, exclusion, affected = row
+                lines.append(self.text(32943) % (addon_id, version or '-',
+                                                 self.text(self._FAILURE_TEXT.get(reason, 32955))))
+                if exclusion == 'dependents':
+                    lines.append('  ' + self.text(32957) % ', '.join(affected))
+                elif exclusion == 'blocked':
+                    lines.append('  ' + self.text(32958))
+                elif exclusion == 'possible':
+                    lines.append('  ' + self.text(32956))
+            if len(failures) > self._FAILURE_LIMIT:
+                lines.append(self.text(32959) % (len(failures) - self._FAILURE_LIMIT))
+            return '\n'.join(lines)
+        except Exception:
+            return ''       # the headline result already stands; never turn it into a different failure
 
     def present_completion(self, message):
         """Show a completed Create's summary; presentation can never turn success into failure.

@@ -1408,3 +1408,75 @@ msgstr ""
 msgctxt "#32941"
 msgid "Repository add-ons packaged automatically from their installed copies: %d"
 msgstr ""
+
+msgctxt "#32942"
+msgid "Add-ons that could not be saved:"
+msgstr ""
+
+msgctxt "#32943"
+msgid "%s %s: %s"
+msgstr ""
+
+msgctxt "#32944"
+msgid "the exact original could not be found in any source"
+msgstr ""
+
+msgctxt "#32945"
+msgid "this exact version is not in the official repository (a local copy needs your approval)"
+msgstr ""
+
+msgctxt "#32946"
+msgid "the downloaded file does not match the installed add-on"
+msgstr ""
+
+msgctxt "#32947"
+msgid "the package file is not a valid add-on archive"
+msgstr ""
+
+msgctxt "#32948"
+msgid "a network problem prevented the download"
+msgstr ""
+
+msgctxt "#32949"
+msgid "a source was refused for safety"
+msgstr ""
+
+msgctxt "#32950"
+msgid "a local copy was refused for safety"
+msgstr ""
+
+msgctxt "#32951"
+msgid "a local copy was not approved"
+msgstr ""
+
+msgctxt "#32952"
+msgid "it does not meet a platform requirement"
+msgstr ""
+
+msgctxt "#32953"
+msgid "it is required but not installed"
+msgstr ""
+
+msgctxt "#32954"
+msgid "its installed information is unreadable"
+msgstr ""
+
+msgctxt "#32955"
+msgid "the reason could not be determined"
+msgstr ""
+
+msgctxt "#32956"
+msgid "can be left out of a build"
+msgstr ""
+
+msgctxt "#32957"
+msgid "leaving it out would also remove: %s"
+msgstr ""
+
+msgctxt "#32958"
+msgid "cannot be left out: the current skin needs it or nothing would be left"
+msgstr ""
+
+msgctxt "#32959"
+msgid "...and %d more (see the Kodi log)"
+msgstr ""

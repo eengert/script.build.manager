@@ -223,6 +223,14 @@ class CreateCaptureTests(unittest.TestCase):
         with patch.dict('sys.modules', xbmc=SimpleNamespace(
                 LOGINFO=1, log=lambda message, level: logs.append(message))):
             result = self.capture()
+        self.failure_logs = [m for m in logs if 'phase=create.capture.addon_failure ' in m]
+        logs = [m for m in logs if m not in self.failure_logs]
+        for message in self.failure_logs:       # per-add-on lines: validated id, version, fixed reason, plain detail
+            self.assertRegex(message, r'^\[script.build.manager\] diagnostic phase=create\.capture\.addon_failure '
+                                      r'addon=[A-Za-z0-9_.\-]+ version=[A-Za-z0-9.+~_\-]+ reason=[A-Z_]+'
+                                      r'( detail="[A-Za-z0-9 .,;:\'()/_+-]+")?$')
+            for private in (SECRET, str(self.base), 'exception=', '://'):
+                self.assertNotIn(private, message)
         for message in logs:
             self.assertRegex(message, r'^\[script.build.manager\] diagnostic phase=create\.(capture|evidence)\.[a-z_]+$')
             for private in (SECRET, ROOT, DEP, str(self.base), 'exception='):

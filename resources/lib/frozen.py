@@ -131,6 +131,62 @@ class ArtifactAcquisition:
     # True only when the checksum-verified official index proved the exact original is absent
     # and an explicit per-add-on local capture has not been authorised (D-033).
     local_capture_eligible: bool = False
+    # Fixed failure vocabulary (see ``FAILURE_REASONS``) and a sanitized, code-authored explanation. Never raw
+    # exception text, paths or URLs; neither field takes part in manifest or fingerprint truth.
+    reason: str = ""
+    detail: str = ""
+
+
+FAILURE_REASONS = frozenset({
+    "ORIGINAL_UNAVAILABLE", "NOT_IN_OFFICIAL_INDEX", "CONTENT_MISMATCH", "INVALID_ARCHIVE", "NETWORK",
+    "SOURCE_REFUSED", "LOCAL_CAPTURE_REFUSED", "LOCAL_COPY_NOT_APPROVED", "PLATFORM_RESTRICTED",
+    "NOT_INSTALLED", "METADATA_INVALID", "UNKNOWN",
+})
+
+_SAFE_DETAIL = re.compile(r"[A-Za-z0-9 .,;:'()_+-]{1,120}")
+
+
+def safe_detail(text) -> str:
+    """Return ``text`` only when it is a short, plain sentence; otherwise an empty string.
+
+    Refusal messages in this module are fixed strings authored here. This is the second line of defence: anything
+    that looks like a URL, a path, a credential or free-form exception text is dropped rather than shown or logged."""
+    if not isinstance(text, str):
+        return ""
+    text = text.strip()
+    if not _SAFE_DETAIL.fullmatch(text) or "@" in text:
+        return ""
+    return text
+
+
+_REFUSAL_RULES = (
+    ("CONTENT_MISMATCH", ("differs from the", "checksum", "size is invalid")),
+    ("INVALID_ARCHIVE", ("failed exact validation", "archive is malformed", "archive has an unsafe path",
+                         "archive has duplicate entries", "archive root does not match", "archive exceeds",
+                         "not a valid archive")),
+    ("NETWORK", ("TLS", "could not be resolved", "request failed", "truncated", "time budget",
+                 "unexpected status", "redirect", "unapproved address", "response ")),
+)
+
+
+def classify_refusal(exc) -> Tuple[str, str]:
+    """Map a refusal to ``(reason, detail)`` from the fixed vocabulary. Unknown wording is SOURCE_REFUSED with no detail."""
+    # Only refusals raised by this code base carry fixed, code-authored wording; any other exception is never quoted.
+    authored = isinstance(exc, (RepositoryArtifactRefusal, LocalCaptureRefusal))
+    message = str(exc) if authored else ""
+    for reason, needles in _REFUSAL_RULES:
+        if any(needle in message for needle in needles):
+            return reason, safe_detail(message)
+    return "SOURCE_REFUSED", safe_detail(message)
+
+
+@dataclass(frozen=True)
+class ArtifactFailure:
+    """One add-on whose exact original could not be saved: what, which version, why."""
+    addon_id: str
+    version: str
+    reason: str
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -351,6 +407,8 @@ class FrozenBuildCaptureResult:
     # (addon_id, version) pairs whose exact original is demonstrably unavailable and that
     # may be offered for explicit local capture. Excluded from manifest/fingerprint truth.
     local_capture_candidates: Tuple[Tuple[str, str], ...] = ()
+    # Every add-on that blocked the capture, with a fixed reason; excluded from manifest/fingerprint truth.
+    failures: Tuple[ArtifactFailure, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -1681,7 +1739,8 @@ class ArtifactAcquirer:
             try:
                 self.store.read_bytes(existing.sha256)
             except Exception as exc:
-                return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=str(exc))
+                return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=str(exc), reason="INVALID_ARCHIVE",
+                                           detail="stored package could not be read")
             return ArtifactAcquisition(CaptureStatus.COMPLETE, existing, "artifact_store")
 
         for filename, data in self.backend.get_package_cache(addon_id, version):
@@ -1696,7 +1755,8 @@ class ArtifactAcquirer:
             except ArtifactValidationError:
                 continue
             except Exception as exc:
-                return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
+                return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
+                                           reason="INVALID_ARCHIVE", detail="cached package could not be stored")
 
         # Source-aware acquisition (D-039). The origin repository Kodi recorded for a third-party add-on is looked at
         # first, then the official repository, then configured File Manager sources; the first archive that passes exact
@@ -1739,11 +1799,13 @@ class ArtifactAcquirer:
                 done = self._accept_original(addon_id, version, (filename, data), label)
                 if done.status == CaptureStatus.COMPLETE:
                     return done
-                blocked = blocked or ValueError(done.error)
+                blocked = blocked or RepositoryArtifactRefusal("downloaded archive failed exact validation")
         if blocked is not None:
+            reason, detail = classify_refusal(blocked)
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
                 error=f"exact artifact unavailable for {addon_id} {version}: {blocked}",
+                reason=reason, detail=detail,
             )
         # Nothing wrong was seen and no source supplied the original. A repository add-on is packaged from its own
         # installed copy without a question: it carries only repository metadata, and the same exact, bounded,
@@ -1761,13 +1823,17 @@ class ArtifactAcquirer:
                 return ArtifactAcquisition(
                     CaptureStatus.INCOMPLETE_ARTIFACT,
                     error=f"exact artifact unavailable for {addon_id} {version}: exact version is not listed in the official index",
-                    local_capture_eligible=True,
+                    local_capture_eligible=True, reason="NOT_IN_OFFICIAL_INDEX",
+                    detail="exact version is not in the official index; a local copy needs your approval",
                 )
             return self._acquire_local_capture(addon_id, version)
         suffix = f": {unavailable_note}" if unavailable_note is not None else ""
         return ArtifactAcquisition(
             CaptureStatus.INCOMPLETE_ARTIFACT,
             error=f"exact artifact unavailable for {addon_id} {version}{suffix}",
+            reason="NETWORK" if unavailable_note is not None else "ORIGINAL_UNAVAILABLE",
+            detail=(safe_detail(str(unavailable_note)) if unavailable_note is not None
+                    else "no source supplied the exact original"),
         )
 
     def _accept_original(self, addon_id: str, version: str, candidate, label: str) -> ArtifactAcquisition:
@@ -1777,9 +1843,11 @@ class ArtifactAcquirer:
             metadata = self.store.import_zip(data, expected_addon_id=addon_id, expected_version=version, source=label)
             return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, label)
         except ArtifactValidationError as exc:
-            return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
+            return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
+                                       reason="INVALID_ARCHIVE", detail="downloaded archive failed exact validation")
         except Exception as exc:
-            return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
+            return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
+                                       reason="INVALID_ARCHIVE", detail="downloaded archive could not be stored")
 
     def _acquire_local_capture(self, addon_id: str, version: str, *, automatic: bool = False):
         """D-033: store a controlled package of the installed files, recorded as local capture.
@@ -1791,6 +1859,7 @@ class ArtifactAcquirer:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
                 error=f"local capture is not approved for {addon_id} {version}",
+                reason="LOCAL_COPY_NOT_APPROVED", detail="a local copy was not approved",
             )
         try:
             if automatic:
@@ -1803,11 +1872,13 @@ class ArtifactAcquirer:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
                 error=f"local capture refused for {addon_id} {version}: {exc}",
+                reason="LOCAL_CAPTURE_REFUSED", detail=safe_detail(str(exc)),
             )
         if candidate is None:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
                 error=f"exact artifact unavailable for {addon_id} {version}",
+                reason="ORIGINAL_UNAVAILABLE", detail="no local copy could be made",
             )
         filename, data = candidate
         try:
@@ -1816,7 +1887,8 @@ class ArtifactAcquirer:
                 data, expected_addon_id=addon_id, expected_version=version, source=source,
             )
         except Exception as exc:
-            return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}")
+            return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
+                                       reason="INVALID_ARCHIVE", detail="local copy failed exact validation")
         return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, source)
 
 
@@ -2048,6 +2120,7 @@ def capture_frozen_build(
     errors: List[str] = []
     diagnostic_categories = set()
     local_candidates: List[Tuple[str, str]] = []
+    failures: List[ArtifactFailure] = []
     acquisition_seen = False
     store_only = True
     excluded = frozenset(excluded_addon_ids)
@@ -2228,6 +2301,8 @@ def capture_frozen_build(
                     error="add-on is not installed",
                 )
             )
+            if not optional_by_id.get(addon_id, False):
+                failures.append(ArtifactFailure(addon_id, "", "NOT_INSTALLED", "a required add-on is not installed"))
             continue
         if addon_id in platform_ids and addon_id not in metadata_errors:
             # Platform-provided: no acquisition, provenance lookup, install or enablement.
@@ -2240,6 +2315,8 @@ def capture_frozen_build(
             if platform_node.status is not CaptureStatus.PLATFORM_PROVIDED:
                 errors.append(f"{addon_id}: {platform_node.error}")
                 diagnostic_categories.add("platform_requirement_unsatisfied")
+                failures.append(ArtifactFailure(addon_id, str(raw.get("version", "")), "PLATFORM_RESTRICTED",
+                                                "add-on does not meet a platform requirement"))
             continue
         if addon_id in metadata_errors:
             nodes.append(
@@ -2254,6 +2331,8 @@ def capture_frozen_build(
                     error="addon.xml is unavailable or malformed",
                 )
             )
+            failures.append(ArtifactFailure(addon_id, str(raw.get("version", "")), "METADATA_INVALID",
+                                            "installed addon.xml is unavailable or malformed"))
             continue
         version = raw.get("version")
         addon_type = raw.get("type", "")
@@ -2266,6 +2345,8 @@ def capture_frozen_build(
                     status=CaptureStatus.UNSUPPORTED, error="installed metadata is malformed",
                 )
             )
+            failures.append(ArtifactFailure(addon_id, str(version or ""), "METADATA_INVALID",
+                                            "installed add-on metadata is malformed"))
             continue
         provenance, detail = backend.get_provenance(addon_id)
         acquisition = ArtifactAcquirer(store, backend, approvals).acquire(addon_id, version)
@@ -2292,6 +2373,8 @@ def capture_frozen_build(
         nodes.append(node)
         if status != CaptureStatus.COMPLETE:
             errors.append(f"{addon_id}: {status.value}: {acquisition.error}")
+            failures.append(ArtifactFailure(addon_id, version, acquisition.reason if acquisition.reason in FAILURE_REASONS
+                                            else "UNKNOWN", safe_detail(acquisition.detail)))
 
     blocking = [
         node
@@ -2341,4 +2424,5 @@ def capture_frozen_build(
         recoverability,
         tuple(sorted(diagnostic_categories)),
         tuple(sorted(set(local_candidates))),
+        tuple(sorted(set(failures), key=lambda f: (f.addon_id, f.version, f.reason))),
     )

@@ -11,6 +11,7 @@ from resources.lib.build_library import LibraryConflict
 from resources.lib.config import ConfigPackageLoader
 from resources.lib.create_capture import (CreateBuildRequest, CreateCaptureStatus, PublicCaptureSpecification,
     PublicCaptureSpecification, PublicSettingTarget, PreparedPublicBundle)
+from resources.lib.failure_diagnostics import emit
 from resources.lib.dependencies import _is_system_dependency
 from resources.lib.manifest import SettingTargetKind, validate_manifest
 from resources.lib.resolver import resolve_manifest
@@ -108,6 +109,10 @@ class CreateTerminal:
     local_copy_count: int = 0
     repository_copy_count: int = 0    # D-039: of those, repository add-ons packaged automatically
     excluded_ids: tuple = ()          # packages left out at the user's request (never uninstalled)
+    # Incomplete capture only: (add-on id, exact version, reason code, sanitized detail, exclusion, affected ids).
+    # ``exclusion`` is 'possible', 'dependents' (``affected`` would also be left out) or 'blocked' (the current skin
+    # needs it, or nothing would be left). Advisory: Create only ever offers exclusion for a demonstrably absent original.
+    failures: tuple = ()
     def safe_dict(self):
         return dict(vars(self))
 
@@ -296,7 +301,8 @@ class CreateBuildWorkflow:
                 raise CaptureCancelled()
         except (CaptureCancelled, CreateCancelled):
             return CreateTerminal(32923)
-        except Exception:
+        except Exception as exc:
+            emit('create.capture.capture_errors', exc)
             return CreateTerminal(32732)
         note('checking')
         if result.status is not CreateCaptureStatus.COMPLETE:
@@ -304,7 +310,7 @@ class CreateBuildWorkflow:
             category = 32723 if 'ACTIVE_SKIN_UNAVAILABLE' in gaps else 32730 if 'SOFTWARE_INCOMPLETE' in gaps else 32731 if gaps & {
                 'PUBLIC_SETTING_UNREADABLE', 'PUBLIC_FILE_UNREADABLE', 'PRIVATE_SETTING_UNREADABLE',
                 'PRIVATE_RESOURCE_UNREADABLE'} else 32732
-            return CreateTerminal(category)
+            return CreateTerminal(category, failures=_failure_report(request, result))
         if result.public_bundle is None or bool(result.private_overlay) != request.captures_private:
             return CreateTerminal(32732)
         try:
@@ -399,6 +405,28 @@ def _approved_local_pairs(answer, offered):
             return ()
         approved.add(item)
     return tuple(sorted(approved))
+
+
+def _failure_report(request, result):
+    """Per-add-on failure rows with an advisory exclusion verdict; never raises."""
+    rows = []
+    try:
+        for entry in tuple(getattr(result, 'artifact_failures', ()))[:50]:
+            addon_id, version, reason, detail = entry
+            exclusion, affected = 'unknown', ()
+            try:
+                plan = _exclusion_plan(request, result, (addon_id,))
+                if plan is not None:
+                    dependents = plan[2]
+                    exclusion, affected = ('dependents', tuple(dependents)) if dependents else ('possible', ())
+                else:
+                    exclusion = 'blocked'
+            except Exception:
+                pass
+            rows.append((addon_id, version, reason, detail, exclusion, affected))
+    except Exception:
+        return ()
+    return tuple(rows)
 
 
 def _exclusion_plan(request, result, excluded_ids):
