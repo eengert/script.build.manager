@@ -1466,17 +1466,41 @@ msgid "the reason could not be determined"
 msgstr ""
 
 msgctxt "#32956"
-msgid "can be left out of a build"
+msgid "Leaving it out was offered, and the dependency check allows it."
 msgstr ""
 
 msgctxt "#32957"
-msgid "leaving it out would also remove: %s"
+msgid "Leaving it out was offered; it would also remove: %s"
 msgstr ""
 
 msgctxt "#32958"
-msgid "cannot be left out: the current skin needs it or nothing would be left"
+msgid "Leaving it out was offered but cannot be done: the current skin needs it or nothing would be left."
 msgstr ""
 
 msgctxt "#32959"
 msgid "...and %d more (see the Kodi log)"
+msgstr ""
+
+msgctxt "#32960"
+msgid "Leaving it out is not offered for this kind of problem."
+msgstr ""
+
+msgctxt "#32961"
+msgid "it is required by, or needs, a package that is left out of this build"
+msgstr ""
+
+msgctxt "#32962"
+msgid "it requires itself, directly or through other add-ons"
+msgstr ""
+
+msgctxt "#32963"
+msgid "it is a platform add-on and cannot be an ordinary build item"
+msgstr ""
+
+msgctxt "#32964"
+msgid "built-in dependency information could not be verified"
+msgstr ""
+
+msgctxt "#32965"
+msgid "a built-in dependency version is incompatible"
 msgstr ""

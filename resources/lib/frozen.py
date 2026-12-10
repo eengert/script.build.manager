@@ -49,6 +49,8 @@ from resources.lib.official_repository import (
     parse_repository_directories,
     validate_https_directory,
 )
+from resources.lib import failure_catalog as fc
+from resources.lib.failure_catalog import FAILURE_REASONS, safe_detail
 from resources.lib.local_capture import (
     LOCAL_CAPTURE_MAX_BYTES,
     LOCAL_CAPTURE_SOURCE,
@@ -137,47 +139,51 @@ class ArtifactAcquisition:
     detail: str = ""
 
 
-FAILURE_REASONS = frozenset({
-    "ORIGINAL_UNAVAILABLE", "NOT_IN_OFFICIAL_INDEX", "CONTENT_MISMATCH", "INVALID_ARCHIVE", "NETWORK",
-    "SOURCE_REFUSED", "LOCAL_CAPTURE_REFUSED", "LOCAL_COPY_NOT_APPROVED", "PLATFORM_RESTRICTED",
-    "NOT_INSTALLED", "METADATA_INVALID", "UNKNOWN",
-})
-
-_SAFE_DETAIL = re.compile(r"[A-Za-z0-9 .,;:'()_+-]{1,120}")
-
-
-def safe_detail(text) -> str:
-    """Return ``text`` only when it is a short, plain sentence; otherwise an empty string.
-
-    Refusal messages in this module are fixed strings authored here. This is the second line of defence: anything
-    that looks like a URL, a path, a credential or free-form exception text is dropped rather than shown or logged."""
-    if not isinstance(text, str):
-        return ""
-    text = text.strip()
-    if not _SAFE_DETAIL.fullmatch(text) or "@" in text:
-        return ""
-    return text
-
-
 _REFUSAL_RULES = (
-    ("CONTENT_MISMATCH", ("differs from the", "checksum", "size is invalid")),
-    ("INVALID_ARCHIVE", ("failed exact validation", "archive is malformed", "archive has an unsafe path",
-                         "archive has duplicate entries", "archive root does not match", "archive exceeds",
-                         "not a valid archive")),
-    ("NETWORK", ("TLS", "could not be resolved", "request failed", "truncated", "time budget",
-                 "unexpected status", "redirect", "unapproved address", "response ")),
+    # (needle in the code-authored refusal wording, reason, fixed detail); first match wins.
+    ("differs from the", "CONTENT_MISMATCH", fc.D_MISMATCH),
+    ("checksum", "CONTENT_MISMATCH", fc.D_CHECKSUM),
+    ("size is invalid", "CONTENT_MISMATCH", fc.D_CHECKSUM),
+    ("failed exact validation", "INVALID_ARCHIVE", fc.D_DOWNLOAD_INVALID),
+    ("archive", "INVALID_ARCHIVE", fc.D_ARCHIVE_BAD),
+    ("TLS", "NETWORK", fc.D_TLS),
+    ("could not be resolved", "NETWORK", fc.D_DNS),
+    ("redirect", "NETWORK", fc.D_REDIRECT),
+    ("request failed", "NETWORK", fc.D_TRANSFER),
+    ("truncated", "NETWORK", fc.D_TRANSFER),
+    ("time budget", "NETWORK", fc.D_TRANSFER),
+    ("unexpected status", "NETWORK", fc.D_TRANSFER),
+    ("unapproved address", "NETWORK", fc.D_TRANSFER),
+    ("response ", "NETWORK", fc.D_TRANSFER),
+    ("ambiguous", "SOURCE_REFUSED", fc.D_AMBIGUOUS),
+)
+_LOCAL_RULES = (
+    ("changed during", fc.D_CONTENT_CHANGED),
+    ("private or local-state", fc.D_LOCAL_PRIVATE),
+    ("bytecode", fc.D_LOCAL_BYTECODE),
+    ("platform-specific", fc.D_LOCAL_BINARY),
+    ("size limit", fc.D_LOCAL_SIZE),
+    ("safe size", fc.D_LOCAL_SIZE),
+    ("symbolic link", fc.D_LOCAL_LINK),
+    ("unsupported file type", fc.D_LOCAL_LINK),
+    ("link or special file", fc.D_LOCAL_LINK),
 )
 
 
 def classify_refusal(exc) -> Tuple[str, str]:
-    """Map a refusal to ``(reason, detail)`` from the fixed vocabulary. Unknown wording is SOURCE_REFUSED with no detail."""
-    # Only refusals raised by this code base carry fixed, code-authored wording; any other exception is never quoted.
+    """Map a refusal to ``(reason, detail)``. Both come from fixed tables; the exception's wording is only matched
+    against needles, never returned, and a foreign exception is never inspected at all."""
     authored = isinstance(exc, (RepositoryArtifactRefusal, LocalCaptureRefusal))
     message = str(exc) if authored else ""
-    for reason, needles in _REFUSAL_RULES:
-        if any(needle in message for needle in needles):
-            return reason, safe_detail(message)
-    return "SOURCE_REFUSED", safe_detail(message)
+    if isinstance(exc, RepositoryArtifactUnavailable):
+        return "NETWORK", fc.D_DNS if "resolved" in message else fc.D_UNAVAILABLE
+    for needle, reason, detail in _REFUSAL_RULES:
+        if needle in message:
+            return reason, detail
+    for needle, detail in _LOCAL_RULES:
+        if needle in message:
+            return "SOURCE_REFUSED", detail
+    return "SOURCE_REFUSED", fc.D_REFUSED
 
 
 @dataclass(frozen=True)
@@ -1740,7 +1746,7 @@ class ArtifactAcquirer:
                 self.store.read_bytes(existing.sha256)
             except Exception as exc:
                 return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=str(exc), reason="INVALID_ARCHIVE",
-                                           detail="stored package could not be read")
+                                           detail=fc.D_STORE_UNREADABLE)
             return ArtifactAcquisition(CaptureStatus.COMPLETE, existing, "artifact_store")
 
         for filename, data in self.backend.get_package_cache(addon_id, version):
@@ -1756,7 +1762,7 @@ class ArtifactAcquirer:
                 continue
             except Exception as exc:
                 return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
-                                           reason="INVALID_ARCHIVE", detail="cached package could not be stored")
+                                           reason="INVALID_ARCHIVE", detail=fc.D_CACHE_STORE)
 
         # Source-aware acquisition (D-039). The origin repository Kodi recorded for a third-party add-on is looked at
         # first, then the official repository, then configured File Manager sources; the first archive that passes exact
@@ -1824,7 +1830,7 @@ class ArtifactAcquirer:
                     CaptureStatus.INCOMPLETE_ARTIFACT,
                     error=f"exact artifact unavailable for {addon_id} {version}: exact version is not listed in the official index",
                     local_capture_eligible=True, reason="NOT_IN_OFFICIAL_INDEX",
-                    detail="exact version is not in the official index; a local copy needs your approval",
+                    detail=fc.D_NOT_LISTED,
                 )
             return self._acquire_local_capture(addon_id, version)
         suffix = f": {unavailable_note}" if unavailable_note is not None else ""
@@ -1832,8 +1838,7 @@ class ArtifactAcquirer:
             CaptureStatus.INCOMPLETE_ARTIFACT,
             error=f"exact artifact unavailable for {addon_id} {version}{suffix}",
             reason="NETWORK" if unavailable_note is not None else "ORIGINAL_UNAVAILABLE",
-            detail=(safe_detail(str(unavailable_note)) if unavailable_note is not None
-                    else "no source supplied the exact original"),
+            detail=(classify_refusal(unavailable_note)[1] if unavailable_note is not None else fc.D_NO_SOURCE),
         )
 
     def _accept_original(self, addon_id: str, version: str, candidate, label: str) -> ArtifactAcquisition:
@@ -1844,10 +1849,10 @@ class ArtifactAcquirer:
             return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, label)
         except ArtifactValidationError as exc:
             return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
-                                       reason="INVALID_ARCHIVE", detail="downloaded archive failed exact validation")
+                                       reason="INVALID_ARCHIVE", detail=fc.D_DOWNLOAD_INVALID)
         except Exception as exc:
             return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
-                                       reason="INVALID_ARCHIVE", detail="downloaded archive could not be stored")
+                                       reason="INVALID_ARCHIVE", detail=fc.D_DOWNLOAD_STORE)
 
     def _acquire_local_capture(self, addon_id: str, version: str, *, automatic: bool = False):
         """D-033: store a controlled package of the installed files, recorded as local capture.
@@ -1859,7 +1864,7 @@ class ArtifactAcquirer:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
                 error=f"local capture is not approved for {addon_id} {version}",
-                reason="LOCAL_COPY_NOT_APPROVED", detail="a local copy was not approved",
+                reason="LOCAL_COPY_NOT_APPROVED", detail=fc.D_NOT_APPROVED,
             )
         try:
             if automatic:
@@ -1872,13 +1877,13 @@ class ArtifactAcquirer:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
                 error=f"local capture refused for {addon_id} {version}: {exc}",
-                reason="LOCAL_CAPTURE_REFUSED", detail=safe_detail(str(exc)),
+                reason="LOCAL_CAPTURE_REFUSED", detail=classify_refusal(exc)[1],
             )
         if candidate is None:
             return ArtifactAcquisition(
                 CaptureStatus.INCOMPLETE_ARTIFACT,
                 error=f"exact artifact unavailable for {addon_id} {version}",
-                reason="ORIGINAL_UNAVAILABLE", detail="no local copy could be made",
+                reason="ORIGINAL_UNAVAILABLE", detail=fc.D_NO_LOCAL,
             )
         filename, data = candidate
         try:
@@ -1888,7 +1893,7 @@ class ArtifactAcquirer:
             )
         except Exception as exc:
             return ArtifactAcquisition(CaptureStatus.INVALID_PACKAGE, error=f"{filename}: {exc}",
-                                       reason="INVALID_ARCHIVE", detail="local copy failed exact validation")
+                                       reason="INVALID_ARCHIVE", detail=fc.D_LOCAL_INVALID)
         return ArtifactAcquisition(CaptureStatus.COMPLETE, metadata, source)
 
 
@@ -2121,6 +2126,16 @@ def capture_frozen_build(
     diagnostic_categories = set()
     local_candidates: List[Tuple[str, str]] = []
     failures: List[ArtifactFailure] = []
+
+    def fail(addon_id, version, reason, detail=""):
+        """Record one blocking add-on. Identifier, version, reason and detail are normalized here, once, so malformed
+        installed metadata can never reach presentation or a log."""
+        row = ArtifactFailure(*fc.normalize_failure(addon_id, version, reason, detail))
+        if row not in failures:
+            failures.append(row)
+
+    def installed_version(addon_id):
+        return (installed.get(addon_id) or {}).get("version", "")
     acquisition_seen = False
     store_only = True
     excluded = frozenset(excluded_addon_ids)
@@ -2136,11 +2151,13 @@ def capture_frozen_build(
             if not optional:
                 errors.append(f"{addon_id}: excluded but required")
                 diagnostic_categories.add("excluded_required")
+                fail(addon_id, installed_version(addon_id), "EXCLUDED_REQUIRED", fc.D_EXCLUDED_NEEDED)
             return
         optional_by_id[addon_id] = optional_by_id.get(addon_id, True) and optional
         if addon_id in visiting:
             errors.append(f"dependency cycle at {addon_id}")
             diagnostic_categories.add("dependency_cycle")
+            fail(addon_id, installed_version(addon_id), "DEPENDENCY_CYCLE", fc.D_CYCLE)
             return
         if addon_id in visited:
             return
@@ -2175,6 +2192,7 @@ def capture_frozen_build(
                 # an incoming requirement when trusted metadata is unavailable.
                 errors.append(f"{addon_id}: trusted builtin closure unavailable")
                 diagnostic_categories.add("builtin_closure_unavailable")
+                fail(addon_id, "", "BUILTIN_UNAVAILABLE", fc.D_BUILTIN_UNAVAILABLE)
                 metadata_errors.add(addon_id)
             finally:
                 visiting.remove(addon_id)
@@ -2230,6 +2248,7 @@ def capture_frozen_build(
                     elif item not in {r for r in root_addon_ids} or needs & pruned:
                         errors.append(f"{item}: requires a package left out of this build")
                         diagnostic_categories.add("excluded_required")
+                        fail(item, installed_version(item), "EXCLUDED_REQUIRED", fc.D_EXCLUDED_REQ)
         for item in pruned:
             edges_by_id.pop(item, None)
         reachable, stack = set(), [r for r in sorted(set(root_addon_ids)) if r in visited]
@@ -2245,6 +2264,7 @@ def capture_frozen_build(
             # Trusted application add-ons are dependencies, never ordinary managed roots (D-028).
             errors.append(f"{root}: platform-provided add-on cannot be an ordinary managed root")
             diagnostic_categories.add("application_root_refused")
+            fail(root, installed_version(root), "APPLICATION_ROOT_REFUSED", fc.D_APP_ROOT)
 
     incoming_minima: Dict[str, List[str]] = {}
     for parent_edges in edges_by_id.values():
@@ -2258,6 +2278,7 @@ def capture_frozen_build(
                for minimum in incoming_minima.get(addon_id, ())):
             errors.append(f"{addon_id}: incompatible builtin requirement")
             diagnostic_categories.add("builtin_requirement_incompatible")
+            fail(addon_id, version, "BUILTIN_INCOMPATIBLE", fc.D_BUILTIN_INCOMPATIBLE)
 
     nodes: List[AddonCaptureNode] = []
     reportable = [item for item in sorted(visited) if not _is_system_dependency(item)]
@@ -2302,7 +2323,7 @@ def capture_frozen_build(
                 )
             )
             if not optional_by_id.get(addon_id, False):
-                failures.append(ArtifactFailure(addon_id, "", "NOT_INSTALLED", "a required add-on is not installed"))
+                fail(addon_id, "", "NOT_INSTALLED", fc.D_NOT_INSTALLED)
             continue
         if addon_id in platform_ids and addon_id not in metadata_errors:
             # Platform-provided: no acquisition, provenance lookup, install or enablement.
@@ -2315,8 +2336,7 @@ def capture_frozen_build(
             if platform_node.status is not CaptureStatus.PLATFORM_PROVIDED:
                 errors.append(f"{addon_id}: {platform_node.error}")
                 diagnostic_categories.add("platform_requirement_unsatisfied")
-                failures.append(ArtifactFailure(addon_id, str(raw.get("version", "")), "PLATFORM_RESTRICTED",
-                                                "add-on does not meet a platform requirement"))
+                fail(addon_id, raw.get("version", ""), "PLATFORM_RESTRICTED", fc.D_PLATFORM)
             continue
         if addon_id in metadata_errors:
             nodes.append(
@@ -2331,8 +2351,7 @@ def capture_frozen_build(
                     error="addon.xml is unavailable or malformed",
                 )
             )
-            failures.append(ArtifactFailure(addon_id, str(raw.get("version", "")), "METADATA_INVALID",
-                                            "installed addon.xml is unavailable or malformed"))
+            fail(addon_id, raw.get("version", ""), "METADATA_INVALID", fc.D_META)
             continue
         version = raw.get("version")
         addon_type = raw.get("type", "")
@@ -2345,8 +2364,7 @@ def capture_frozen_build(
                     status=CaptureStatus.UNSUPPORTED, error="installed metadata is malformed",
                 )
             )
-            failures.append(ArtifactFailure(addon_id, str(version or ""), "METADATA_INVALID",
-                                            "installed add-on metadata is malformed"))
+            fail(addon_id, version or "", "METADATA_INVALID", fc.D_META)
             continue
         provenance, detail = backend.get_provenance(addon_id)
         acquisition = ArtifactAcquirer(store, backend, approvals).acquire(addon_id, version)
@@ -2373,8 +2391,7 @@ def capture_frozen_build(
         nodes.append(node)
         if status != CaptureStatus.COMPLETE:
             errors.append(f"{addon_id}: {status.value}: {acquisition.error}")
-            failures.append(ArtifactFailure(addon_id, version, acquisition.reason if acquisition.reason in FAILURE_REASONS
-                                            else "UNKNOWN", safe_detail(acquisition.detail)))
+            fail(addon_id, version, acquisition.reason, acquisition.detail)
 
     blocking = [
         node

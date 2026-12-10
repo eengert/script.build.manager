@@ -11,6 +11,7 @@ from resources.lib.build_library import LibraryConflict
 from resources.lib.config import ConfigPackageLoader
 from resources.lib.create_capture import (CreateBuildRequest, CreateCaptureStatus, PublicCaptureSpecification,
     PublicCaptureSpecification, PublicSettingTarget, PreparedPublicBundle)
+from resources.lib.failure_catalog import normalize_failure, safe_addon_id, safe_version
 from resources.lib.failure_diagnostics import emit
 from resources.lib.dependencies import _is_system_dependency
 from resources.lib.manifest import SettingTargetKind, validate_manifest
@@ -109,10 +110,9 @@ class CreateTerminal:
     local_copy_count: int = 0
     repository_copy_count: int = 0    # D-039: of those, repository add-ons packaged automatically
     excluded_ids: tuple = ()          # packages left out at the user's request (never uninstalled)
-    # Incomplete capture only: (add-on id, exact version, reason code, sanitized detail, exclusion, affected ids).
-    # ``exclusion`` is 'possible', 'dependents' (``affected`` would also be left out) or 'blocked' (the current skin
-    # needs it, or nothing would be left). Advisory: Create only ever offers exclusion for a demonstrably absent original.
+    # Incomplete capture only: (id, exact version, reason, fixed detail, offer, graph, affected ids); see _failure_report.
     failures: tuple = ()
+    failure_total: int = 0            # the true number of failed add-ons; ``failures`` is bounded for presentation
     def safe_dict(self):
         return dict(vars(self))
 
@@ -310,7 +310,8 @@ class CreateBuildWorkflow:
             category = 32723 if 'ACTIVE_SKIN_UNAVAILABLE' in gaps else 32730 if 'SOFTWARE_INCOMPLETE' in gaps else 32731 if gaps & {
                 'PUBLIC_SETTING_UNREADABLE', 'PUBLIC_FILE_UNREADABLE', 'PRIVATE_SETTING_UNREADABLE',
                 'PRIVATE_RESOURCE_UNREADABLE'} else 32732
-            return CreateTerminal(category, failures=_failure_report(request, result))
+            return CreateTerminal(category, failures=_failure_report(request, result),
+                                  failure_total=_failure_total(result))
         if result.public_bundle is None or bool(result.private_overlay) != request.captures_private:
             return CreateTerminal(32732)
         try:
@@ -407,26 +408,50 @@ def _approved_local_pairs(answer, offered):
     return tuple(sorted(approved))
 
 
+_FAILURE_ROW_LIMIT = 50
+_AFFECTED_LIMIT = 6
+
+
 def _failure_report(request, result):
-    """Per-add-on failure rows with an advisory exclusion verdict; never raises."""
+    """Per-add-on failure rows ``(id, version, reason, detail, offer, graph, affected)``; never raises.
+
+    ``offer`` says whether this run actually offered to leave the package out ('offered': a demonstrably absent
+    original at the consent step) or not ('not_offered': Create has no exclusion for this kind of problem).
+    ``graph`` is the dependency-graph feasibility, worked out only for an offered package: 'possible', 'dependents'
+    (``affected`` would also be dropped), 'blocked' (the current skin needs it or nothing would be left) or 'unknown'.
+    Every identifier and version is validated here, whatever the producer supplied. Rows are bounded; the true count
+    is ``_failure_total``."""
     rows = []
     try:
-        for entry in tuple(getattr(result, 'artifact_failures', ()))[:50]:
-            addon_id, version, reason, detail = entry
-            exclusion, affected = 'unknown', ()
-            try:
-                plan = _exclusion_plan(request, result, (addon_id,))
-                if plan is not None:
-                    dependents = plan[2]
-                    exclusion, affected = ('dependents', tuple(dependents)) if dependents else ('possible', ())
-                else:
-                    exclusion = 'blocked'
-            except Exception:
-                pass
-            rows.append((addon_id, version, reason, detail, exclusion, affected))
+        offered = {(safe_addon_id(i), safe_version(v)) for i, v in getattr(result, 'local_capture_candidates', ())}
+        for entry in tuple(getattr(result, 'artifact_failures', ()))[:_FAILURE_ROW_LIMIT]:
+            addon_id, version, reason, detail = normalize_failure(*entry)
+            graph, affected = 'n/a', ()
+            offer = 'offered' if (addon_id, version) in offered else 'not_offered'
+            if offer == 'offered':
+                graph = 'unknown'
+                try:
+                    plan = _exclusion_plan(request, result, tuple(i for i, v in getattr(result, 'local_capture_candidates', ())
+                                                                   if (safe_addon_id(i), safe_version(v)) == (addon_id, version)))
+                    if plan is None:
+                        graph = 'blocked'
+                    elif plan[2]:
+                        graph, affected = 'dependents', tuple(dict.fromkeys(safe_addon_id(d) for d in plan[2]))[:_AFFECTED_LIMIT]
+                    else:
+                        graph = 'possible'
+                except Exception:
+                    pass
+            rows.append((addon_id, version, reason, detail, offer, graph, affected))
     except Exception:
         return ()
     return tuple(rows)
+
+
+def _failure_total(result):
+    try:
+        return len(tuple(getattr(result, 'artifact_failures', ())))
+    except Exception:
+        return 0
 
 
 def _exclusion_plan(request, result, excluded_ids):

@@ -8,11 +8,13 @@ import unittest
 from types import SimpleNamespace
 
 from resources.lib.artifacts import ArtifactStore
-from resources.lib.create_workflow import CreateTerminal, _failure_report
+from resources.lib.create_workflow import CreateTerminal, _failure_report, _failure_total
 from resources.lib.failure_diagnostics import emit_addon_failure
-from resources.lib.frozen import (
-    FAILURE_REASONS, CaptureStatus, capture_frozen_build, classify_refusal, safe_detail)
-from resources.lib.official_repository import RepositoryArtifactRefusal
+from resources.lib.failure_catalog import (
+    D_MISMATCH, DETAILS, FAILURE_REASONS, UNREADABLE_ID, UNREADABLE_VERSION, safe_addon_id, safe_detail, safe_version)
+from resources.lib.frozen import CaptureStatus, capture_frozen_build, classify_refusal
+from resources.lib.local_capture import LocalCaptureRefusal
+from resources.lib.official_repository import RepositoryArtifactRefusal, RepositoryArtifactUnavailable
 from resources.lib.ui.native_dialogs import NativeDialogs
 from tests.test_official_repository_artifacts import (
     CHECKSUM_PATH, HOST, INDEX_PATH, _addon_zip, _index, _md5)
@@ -62,7 +64,6 @@ class SimultaneousFailureTests(OfficialFixture):
         for failure in captured.failures:
             self.assertIn(failure.reason, FAILURE_REASONS)
             self.assertEqual(failure.detail, safe_detail(failure.detail))
-            self.assertNotIn("://", failure.detail)
 
     def test_every_unreachable_source_is_reported_as_a_network_problem_not_a_missing_original(self):
         self.install_repository("repository.alpha", ALPHA)
@@ -95,15 +96,120 @@ class ClassificationTests(unittest.TestCase):
             "official repository lists this version ambiguously": "SOURCE_REFUSED",
         }
         for message, expected in cases.items():
-            self.assertEqual(expected, classify_refusal(RepositoryArtifactRefusal(message))[0], message)
+            reason, detail = classify_refusal(RepositoryArtifactRefusal(message))
+            self.assertEqual(expected, reason, message)
+            self.assertIn(detail, DETAILS)
 
-    def test_hostile_text_never_becomes_detail(self):
-        for text in (f"https://user:{SECRET}@evil.example/x.zip", "/Users/eric/secret/key.txt", "C:\\Users\\eric\\k", "a" * 500,
-                     f"token={SECRET}\nnext", "name@host", 7, None):
-            self.assertEqual("", safe_detail(text), text)
-        reason, detail = classify_refusal(RepositoryArtifactRefusal(f"GET https://h/{SECRET}"))
-        self.assertEqual(("SOURCE_REFUSED", ""), (reason, detail))
-        self.assertNotIn(SECRET, repr(classify_refusal(ValueError(SECRET))))
+    def test_free_form_refusal_wording_is_never_returned(self):
+        """Review blocker 1: plain-word text (no URL, no path) used to pass a regex filter and reach the dialog."""
+        for text in (f"bad key {SECRET} rejected", f"https://user:{SECRET}@evil.example/x.zip", "/Users/eric/key",
+                     "a" * 500, f"token={SECRET}\nnext", "name@host"):
+            for exc in (RepositoryArtifactRefusal(text), LocalCaptureRefusal(text), ValueError(text),
+                        RepositoryArtifactUnavailable(text)):
+                reason, detail = classify_refusal(exc)
+                self.assertIn(reason, FAILURE_REASONS)
+                self.assertIn(detail, DETAILS)
+                self.assertNotIn(SECRET, repr((reason, detail)))
+
+    def test_safe_detail_is_exact_membership(self):
+        self.assertEqual("", safe_detail(f"{SECRET} but plain words"))
+        self.assertEqual("", safe_detail(None))
+        for fixed in DETAILS:
+            self.assertEqual(fixed, safe_detail(fixed))
+
+    def test_identifier_and_version_normalization(self):
+        for bad in (f"plugin x {SECRET}", "https://h/x", "a/b", "x" * 200, "", None, 7, "line\nbreak", "id\n"):
+            self.assertEqual(UNREADABLE_ID, safe_addon_id(bad), bad)
+        for bad in (f"1.0 token={SECRET}", "v" * 99, None, 3, "1.0\n", "../1"):
+            self.assertEqual(UNREADABLE_VERSION, safe_version(bad), bad)
+        self.assertEqual("", safe_version(""))
+        self.assertEqual("21.0.1+matrix.1", safe_version("21.0.1+matrix.1"))
+        self.assertEqual("plugin.video.demo-2", safe_addon_id("plugin.video.demo-2"))
+
+
+class MalformedMetadataTests(OfficialFixture):
+    def test_malformed_installed_version_never_reaches_the_capture_result(self):
+        self.install("plugin.ok", "1.0.0")
+        self.listing[-1]["version"] = f"1.0 token={SECRET}"
+        captured = self.capture(("plugin.ok",))
+        self.assertTrue(captured.failures)
+        for failure in captured.failures:
+            self.assertNotIn(SECRET, repr(failure))
+            self.assertIn(failure.version, ("", UNREADABLE_VERSION) + tuple())
+
+    def test_malformed_ids_reach_logs_and_dialog_only_as_placeholders(self):
+        out = []
+        emit_addon_failure(f"plugin {SECRET}", f"1 {SECRET}", "NETWORK", f"leak {SECRET}", log=out.append)
+        self.assertEqual(1, len(out))
+        self.assertNotIn(SECRET, out[0])
+        self.assertIn(f"addon={UNREADABLE_ID} version={UNREADABLE_VERSION} reason=NETWORK", out[0])
+        self.assertNotIn("detail=", out[0])
+
+
+class StaticAuditTests(unittest.TestCase):
+    def test_every_fail_call_uses_catalog_reasons_and_details(self):
+        import ast
+        from pathlib import Path
+        from resources.lib import failure_catalog
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "resources/lib/frozen.py").read_text())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "fail"]
+        self.assertGreaterEqual(len(calls), 11)
+        for call in calls:
+            if len(call.args) > 2 and isinstance(call.args[2], ast.Constant):
+                self.assertIn(call.args[2].value, FAILURE_REASONS)
+            if (len(call.args) > 3 and isinstance(call.args[3], ast.Attribute)
+                    and isinstance(call.args[3].value, ast.Name) and call.args[3].value.id == "fc"):
+                self.assertTrue(hasattr(failure_catalog, call.args[3].attr), call.args[3].attr)
+        reasons = {c.args[2].value for c in calls if len(c.args) > 2 and isinstance(c.args[2], ast.Constant)}
+        for expected in ("DEPENDENCY_CYCLE", "EXCLUDED_REQUIRED", "APPLICATION_ROOT_REFUSED", "BUILTIN_UNAVAILABLE",
+                         "BUILTIN_INCOMPATIBLE", "NOT_INSTALLED", "PLATFORM_RESTRICTED", "METADATA_INVALID"):
+            self.assertIn(expected, reasons)
+
+
+class DependencyGraphRowTests(OfficialFixture):
+    """Review blocker 2: a cycle produced no per-add-on row when every package was otherwise acquirable."""
+
+    @staticmethod
+    def dep(addon_id, needs):
+        imports = "".join(f'<import addon="{n}" version="1.0.0"/>' for n in needs)
+        return (f'<addon id="{addon_id}" name="s" version="1.0.0" provider-name="x"><requires>{imports}</requires>'
+                '<extension point="xbmc.python.script" library="lib.py"/></addon>').encode()
+
+    def install_cached(self, addon_id, needs):
+        xml = self.dep(addon_id, needs)
+        self.install(addon_id, "1.0.0", xml=xml)
+        (self.packages / f"{addon_id}-1.0.0.zip").write_bytes(
+            _addon_zip(addon_id, "1.0.0", files={"addon.xml": xml, "lib.py": b"VALUE = 1\n"}))
+
+    def test_self_dependency_has_a_row(self):
+        self.install_cached("plugin.self", ["plugin.self"])
+        captured = self.capture(("plugin.self",))
+        self.assertFalse(captured.complete)
+        self.assertEqual([("plugin.self", "1.0.0", "DEPENDENCY_CYCLE")],
+                         [(f.addon_id, f.version, f.reason) for f in captured.failures])
+
+    def test_two_add_on_cycle_has_a_row(self):
+        self.install_cached("plugin.a", ["plugin.b"])
+        self.install_cached("plugin.b", ["plugin.a"])
+        captured = self.capture(("plugin.a",))
+        self.assertTrue(any(f.reason == "DEPENDENCY_CYCLE" for f in captured.failures))
+
+    def test_excluded_required_dependency_has_rows(self):
+        self.install_cached("plugin.root", ["plugin.base"])
+        self.install_cached("plugin.base", [])
+        captured = capture_frozen_build(backend=self.backend(), store=ArtifactStore(self.base / "x"), build_id="b1",
+                                        name="b", created_at="2026-12-10T00:00:00Z", root_addon_ids=("plugin.root",),
+                                        excluded_addon_ids=("plugin.base",))
+        self.assertFalse(captured.complete)
+        self.assertEqual({"plugin.base"}, {f.addon_id for f in captured.failures if f.reason == "EXCLUDED_REQUIRED"})
+
+    def test_a_root_that_needs_an_excluded_package_is_reported(self):
+        self.install_cached("plugin.root", ["plugin.base"])
+        self.install_cached("plugin.base", [])
+        captured = capture_frozen_build(backend=self.backend(), store=ArtifactStore(self.base / "y"), build_id="b1",
+                                        name="b", created_at="2026-12-10T00:00:00Z", root_addon_ids=("plugin.root",),
+                                        excluded_addon_ids=("plugin.base",))
+        self.assertTrue(captured.failures)
 
 
 class LogLineTests(unittest.TestCase):
@@ -113,19 +219,15 @@ class LogLineTests(unittest.TestCase):
         return out
 
     def test_a_valid_failure_is_one_plain_line(self):
-        (line,) = self.line("plugin.demo", "1.0.0", "CONTENT_MISMATCH", "the archive differs")
+        (line,) = self.line("plugin.demo", "1.0.0", "CONTENT_MISMATCH", D_MISMATCH)
         self.assertEqual('[script.build.manager] diagnostic phase=create.capture.addon_failure '
-                         'addon=plugin.demo version=1.0.0 reason=CONTENT_MISMATCH detail="the archive differs"', line)
+                         'addon=plugin.demo version=1.0.0 reason=CONTENT_MISMATCH detail="' + D_MISMATCH + '"', line)
 
-    def test_hostile_fields_are_dropped(self):
-        self.assertEqual([], self.line("https://evil/" + SECRET, "1", "NETWORK", ""))
-        self.assertEqual([], self.line("plugin x\nforged", "1", "NETWORK", ""))
-        (line,) = self.line("plugin.demo", f"1.0 {SECRET}\n", "made_up", f"see https://u:{SECRET}@h/")
+    def test_free_text_detail_and_unknown_reason_are_dropped(self):
+        (line,) = self.line("plugin.demo", "1.0.0", "made_up", f"see https://u:{SECRET}@h/")
         self.assertNotIn(SECRET, line)
-        self.assertNotIn("\n", line)
         self.assertIn("reason=UNKNOWN", line)
         self.assertNotIn("detail=", line)
-        self.assertRegex(line, r"version=invalid")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -149,66 +251,98 @@ class WorkflowReportTests(unittest.TestCase):
     def request(self, roots, skin=""):
         return _Request(tuple(roots), skin, bool(skin), _Public((), ()), (), (), "")
 
-    def result(self, failures, parents):
-        return SimpleNamespace(artifact_failures=tuple(failures), dependency_parents=tuple(parents))
+    def result(self, failures, parents, candidates=()):
+        return SimpleNamespace(artifact_failures=tuple(failures), dependency_parents=tuple(parents),
+                               local_capture_candidates=tuple(candidates))
 
-    def test_exclusion_verdicts_for_simultaneous_failures(self):
+    def test_graph_verdicts_apply_only_to_offered_packages(self):
+        """Review blocker 3: feasibility in the graph is not availability in the workflow."""
         request = self.request(("plugin.free", "plugin.parent", "skin.demo"), skin="skin.demo")
-        result = self.result(
-            [("plugin.free", "1.0.0", "NETWORK", ""), ("plugin.base", "2.0.0", "CONTENT_MISMATCH", "x"),
-             ("skin.demo", "3.0.0", "INVALID_ARCHIVE", "")],
-            [("plugin.free", (), ()), ("plugin.parent", ("plugin.base",), ()), ("plugin.base", (), ()),
-             ("skin.demo", (), ())])
-        rows = {r[0]: r for r in _failure_report(request, result)}
-        self.assertEqual("possible", rows["plugin.free"][4])
-        self.assertEqual(("dependents", ("plugin.parent",)), rows["plugin.base"][4:])
-        self.assertEqual("blocked", rows["skin.demo"][4])
+        failures = [("plugin.free", "1.0.0", "NOT_IN_OFFICIAL_INDEX", ""), ("plugin.base", "2.0.0", "NOT_IN_OFFICIAL_INDEX", ""),
+                    ("skin.demo", "3.0.0", "NOT_IN_OFFICIAL_INDEX", ""), ("plugin.net", "4.0.0", "NETWORK", "")]
+        parents = [("plugin.free", (), ()), ("plugin.parent", ("plugin.base",), ()), ("plugin.base", (), ()),
+                   ("skin.demo", (), ()), ("plugin.net", (), ())]
+        offered = [("plugin.free", "1.0.0"), ("plugin.base", "2.0.0"), ("skin.demo", "3.0.0")]
+        rows = {r[0]: r for r in _failure_report(request, self.result(failures, parents, offered))}
+        self.assertEqual(("offered", "possible", ()), rows["plugin.free"][4:])
+        self.assertEqual(("offered", "dependents", ("plugin.parent",)), rows["plugin.base"][4:])
+        self.assertEqual(("offered", "blocked", ()), rows["skin.demo"][4:])
+        self.assertEqual(("not_offered", "n/a", ()), rows["plugin.net"][4:])      # graph-possible, but Create never offers it
+
+    def test_nothing_is_offered_without_candidates(self):
+        rows = _failure_report(self.request(("plugin.free",)),
+                               self.result([("plugin.free", "1.0.0", "NETWORK", "")], [("plugin.free", (), ())]))
+        self.assertEqual("not_offered", rows[0][4])
+
+    def test_malformed_producer_values_are_normalized_in_rows_and_dependents(self):
+        request = self.request(("plugin.parent", "plugin x"))
+        result = self.result([(f"plugin {SECRET}", f"1 {SECRET}", "BOGUS", f"leak {SECRET}")],
+                             [("plugin.parent", (f"plugin {SECRET}",), ())], [(f"plugin {SECRET}", f"1 {SECRET}")])
+        rows = _failure_report(request, result)
+        self.assertNotIn(SECRET, repr(rows))
+        self.assertEqual((UNREADABLE_ID, UNREADABLE_VERSION, "UNKNOWN", ""), rows[0][:4])
+
+    def test_rows_are_bounded_but_the_true_total_is_not(self):
+        """Review blocker 4."""
+        failures = [(f"plugin.n{i}", "1.0.0", "NETWORK", "") for i in range(55)]
+        result = self.result(failures, [])
+        self.assertEqual(50, len(_failure_report(self.request(()), result)))
+        self.assertEqual(55, _failure_total(result))
 
     def test_a_broken_report_never_raises(self):
         self.assertEqual((), _failure_report(None, None))
         rows = _failure_report(None, SimpleNamespace(artifact_failures=(("plugin.a", "1", "NETWORK", ""),)))
-        self.assertEqual("unknown", rows[0][4])
+        self.assertEqual("not_offered", rows[0][4])
+        self.assertEqual(0, _failure_total(None))
 
 
 class DialogTextTests(unittest.TestCase):
-    STRINGS = None
-
     def dialogs(self):
         po = (__import__("pathlib").Path(__file__).resolve().parents[1]
               / "resources/language/resource.language.en_gb/strings.po").read_text()
         table = {int(i): t for i, t in re.findall(r'msgctxt "#(\d+)"\nmsgid "((?:[^"\\]|\\.)*)"', po)}
-        addon = SimpleNamespace(getLocalizedString=lambda i: table[i])
-        return NativeDialogs.__new__(NativeDialogs), addon, table
+        dialogs = NativeDialogs.__new__(NativeDialogs)
+        dialogs.addon = SimpleNamespace(getLocalizedString=lambda i: table[i])
+        return dialogs, table
 
-    def test_lines_name_each_add_on_version_reason_and_exclusion(self):
-        dialogs, addon, table = self.dialogs()
-        dialogs.addon = addon
-        rows = [("plugin.a", "1.0.0", "CONTENT_MISMATCH", "", "possible", ()),
-                ("plugin.b", "2.0.0", "NETWORK", "", "dependents", ("plugin.c",)),
-                ("skin.d", "3.0.0", "NOT_INSTALLED", "", "blocked", ())]
+    def test_lines_name_each_add_on_version_reason_and_exclusion_state(self):
+        dialogs, table = self.dialogs()
+        rows = [("plugin.a", "1.0.0", "CONTENT_MISMATCH", "", "not_offered", "n/a", ()),
+                ("plugin.b", "2.0.0", "NOT_IN_OFFICIAL_INDEX", "", "offered", "dependents", ("plugin.c",)),
+                ("skin.d", "3.0.0", "NOT_INSTALLED", "", "offered", "blocked", ()),
+                ("plugin.e", "4.0.0", "NOT_IN_OFFICIAL_INDEX", "", "offered", "possible", ())]
         text = dialogs.failure_lines(rows)
-        for expected in ("plugin.a 1.0.0", table[32946], "plugin.b 2.0.0", table[32948], "plugin.c",
-                         "skin.d 3.0.0", table[32953], table[32956], table[32958]):
+        for expected in ("plugin.a 1.0.0", table[32946], "plugin.b 2.0.0", "plugin.c", "skin.d 3.0.0", table[32953],
+                         table[32960], table[32958], table[32956]):
             self.assertIn(expected, text)
+        self.assertEqual(1, text.count(table[32960]))          # only the not-offered one
+        self.assertNotIn("can be left out of a build", text)   # no implied available action
 
-    def test_long_lists_are_capped_and_point_to_the_log(self):
-        dialogs, addon, table = self.dialogs()
-        dialogs.addon = addon
-        rows = [(f"plugin.n{i}", "1.0.0", "NETWORK", "", "possible", ()) for i in range(9)]
-        text = dialogs.failure_lines(rows)
+    def test_55_failures_with_six_listed_report_49_more(self):
+        dialogs, table = self.dialogs()
+        rows = [(f"plugin.n{i}", "1.0.0", "NETWORK", "", "not_offered", "n/a", ()) for i in range(50)]
+        text = dialogs.failure_lines(rows, 55)
         self.assertIn("plugin.n5 ", text)
         self.assertNotIn("plugin.n6 ", text)
-        self.assertIn(table[32959] % 3, text)
+        self.assertEqual(table[32959] % 49, text.splitlines()[-1])
+        self.assertEqual(table[32959] % 3, dialogs.failure_lines(rows[:9]).splitlines()[-1])    # no total: rows only
+        self.assertNotIn("more", dialogs.failure_lines(rows[:6], 6))
 
-    def test_unknown_reason_gets_the_generic_phrase_and_garbage_yields_nothing(self):
-        dialogs, addon, table = self.dialogs()
-        dialogs.addon = addon
-        self.assertIn(table[32955], dialogs.failure_lines([("plugin.x", "1", "WEIRD", "", "possible", ())]))
+    def test_malformed_rows_are_normalized_at_the_dialog(self):
+        dialogs, table = self.dialogs()
+        text = dialogs.failure_lines([(f"bad {SECRET}", f"1 {SECRET}", "WEIRD", f"leak {SECRET}", "offered",
+                                       "dependents", (f"x {SECRET}",))])
+        self.assertNotIn(SECRET, text)
+        self.assertIn(table[32955], text)
+        self.assertIn(UNREADABLE_ID, text)
+
+    def test_garbage_yields_nothing(self):
+        dialogs, _ = self.dialogs()
         self.assertEqual("", dialogs.failure_lines([("short",)]))
         self.assertEqual("", dialogs.failure_lines(()))
 
     def test_every_reason_has_a_string(self):
-        _, _, table = self.dialogs()
+        _, table = self.dialogs()
         for reason in FAILURE_REASONS - {"UNKNOWN"}:
             self.assertIn(NativeDialogs._FAILURE_TEXT[reason], table)
 
@@ -234,10 +368,33 @@ class WorkflowEndToEndTests(unittest.TestCase):
         rows = {row[0]: row for row in terminal.failures}
         self.assertEqual("1.0.0", rows["plugin.demo"][1])
         self.assertEqual("NOT_IN_OFFICIAL_INDEX", rows["plugin.demo"][2])
-        self.assertIn(rows["plugin.demo"][4], {"possible", "dependents", "blocked"})
+        self.assertEqual("offered", rows["plugin.demo"][4])
+        self.assertEqual(1, terminal.failure_total)
         mine = [m for m in logs if "addon_failure" in m and "addon=plugin.demo " in m]
         self.assertEqual(1, len(mine))
         self.assertIn("version=1.0.0 reason=NOT_IN_OFFICIAL_INDEX", mine[0])
+
+    def test_the_dialog_path_lists_the_failure_and_the_overflow_count(self):
+        self.base.workflow.confirm_local_capture = lambda candidates: ()
+        terminal, _ = self.run_create()
+        dialogs = DialogTextTests().dialogs()[0]
+        text = dialogs.failure_lines(terminal.failures, terminal.failure_total)
+        self.assertIn("plugin.demo 1.0.0", text)
+
+    def test_a_capture_error_without_any_row_still_gets_one(self):
+        """The completeness backstop: gaps with no producer row become UNKNOWN rows, never silence."""
+        from unittest.mock import patch
+        import dataclasses
+        from resources.lib import create_capture
+        real = create_capture.capture_frozen_build
+
+        def stripped(*args, **kwargs):
+            return dataclasses.replace(real(*args, **kwargs), failures=())
+        with patch.object(create_capture, "capture_frozen_build", stripped):
+            terminal, _ = self.run_create()
+        self.assertEqual(32730, terminal.string_id)
+        self.assertTrue(terminal.failures)
+        self.assertEqual("UNKNOWN", terminal.failures[0][2])
 
     def test_no_consent_handler_still_reports_details(self):
         terminal, _ = self.run_create()

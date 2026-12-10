@@ -267,7 +267,7 @@ class NativeDialogs:
                                     message += '\n' + self.text(32933) % ', '.join(left_out)
                                 self.present_completion(message)
                             else:
-                                message += self.failure_lines(getattr(terminal, 'failures', ()))
+                                message += self.failure_lines(getattr(terminal, 'failures', ()), getattr(terminal, 'failure_total', None))
                                 self.dialog.ok(self.text(32100), message)
                             self.settle(200)
                             return
@@ -280,29 +280,39 @@ class NativeDialogs:
     _FAILURE_TEXT = {'ORIGINAL_UNAVAILABLE': 32944, 'NOT_IN_OFFICIAL_INDEX': 32945, 'CONTENT_MISMATCH': 32946,
                      'INVALID_ARCHIVE': 32947, 'NETWORK': 32948, 'SOURCE_REFUSED': 32949,
                      'LOCAL_CAPTURE_REFUSED': 32950, 'LOCAL_COPY_NOT_APPROVED': 32951,
-                     'PLATFORM_RESTRICTED': 32952, 'NOT_INSTALLED': 32953, 'METADATA_INVALID': 32954}
+                     'PLATFORM_RESTRICTED': 32952, 'NOT_INSTALLED': 32953, 'METADATA_INVALID': 32954,
+                     'EXCLUDED_REQUIRED': 32961, 'DEPENDENCY_CYCLE': 32962, 'APPLICATION_ROOT_REFUSED': 32963,
+                     'BUILTIN_UNAVAILABLE': 32964, 'BUILTIN_INCOMPATIBLE': 32965}
     _FAILURE_LIMIT = 6
 
-    def failure_lines(self, failures):
-        """Per-add-on failure text for an incomplete capture: id, exact version, reason, exclusion verdict.
+    def failure_lines(self, failures, total=None):
+        """Per-add-on failure text for an incomplete capture: id, exact version, reason, exclusion statement.
 
-        Only fixed, localized phrases and validated identifiers are shown; the sanitized detail goes to the log."""
+        Everything shown is a validated identifier or a fixed, localized phrase; whatever the caller supplies is
+        normalized again here. ``total`` is the true failure count: the overflow line reports ``total`` minus the rows
+        actually listed, however many rows the caller bounded."""
         try:
             if not failures:
                 return ''
+            from resources.lib.failure_catalog import normalize_failure, safe_addon_id
+            shown = tuple(failures[:self._FAILURE_LIMIT])
             lines = ['', self.text(32942)]
-            for row in failures[:self._FAILURE_LIMIT]:
-                addon_id, version, reason, _detail, exclusion, affected = row
+            for row in shown:
+                addon_id, version, reason, _detail = normalize_failure(*row[:4])
+                offer, graph, affected = row[4], row[5], tuple(safe_addon_id(a) for a in row[6])
                 lines.append(self.text(32943) % (addon_id, version or '-',
                                                  self.text(self._FAILURE_TEXT.get(reason, 32955))))
-                if exclusion == 'dependents':
+                if offer != 'offered':
+                    lines.append('  ' + self.text(32960))
+                elif graph == 'dependents':
                     lines.append('  ' + self.text(32957) % ', '.join(affected))
-                elif exclusion == 'blocked':
+                elif graph == 'blocked':
                     lines.append('  ' + self.text(32958))
-                elif exclusion == 'possible':
+                elif graph == 'possible':
                     lines.append('  ' + self.text(32956))
-            if len(failures) > self._FAILURE_LIMIT:
-                lines.append(self.text(32959) % (len(failures) - self._FAILURE_LIMIT))
+            count = total if isinstance(total, int) and total >= len(shown) else len(failures)
+            if count > len(shown):
+                lines.append(self.text(32959) % (count - len(shown)))
             return '\n'.join(lines)
         except Exception:
             return ''       # the headline result already stands; never turn it into a different failure

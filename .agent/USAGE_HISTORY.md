@@ -622,3 +622,5 @@ Task result addendum (WF-ITEM8-CONSOLIDATED-20261017): full host 3799/3801, only
 | claude | Sonnet 5.5 (effort low) | unavailable | BM-012-RELEASE-PREP | release preparation | medium | unavailable | unavailable | unavailable | ready for publication approval | scratch package built and verified; related version tests passed |
 
 | claude | Sonnet 5.5 (effort low) | unavailable | BM-012-CREATE-FAILURE-DIAGNOSTICS | diagnostics | medium | start=unknown | end=5-hour 4%, weekly 25% | delta=unknown | ready for review | focused tests passed (368 related + 8 area modules) |
+
+| claude | Sonnet 5.5 (effort low) | unavailable | BM-013-DIAGNOSTIC-CORRECTIONS | correction | medium | unavailable | unavailable | unavailable | ready for review | focused modules passed (12 modules) |

@@ -16,6 +16,7 @@ from typing import Callable
 from resources.lib.a15_observation import registration_staging
 from resources.lib.build_library import _validate_bundle, _validate_bundle_structure, FILE_LIMIT, BUNDLE_LIMIT
 from resources.lib.config import ConfigSettingType, ConfigTargetKind, ConfigAddonUnavailableError, validate_package_id
+from resources.lib.failure_catalog import normalize_failure, safe_addon_id
 from resources.lib.failure_diagnostics import emit, emit_addon_failure
 from resources.lib.frozen import capture_frozen_build, CaptureCancelled, FrozenBuildManifest, CaptureStatus
 from resources.lib.local_capture import LOCAL_CAPTURE_SOURCE, LOCAL_CAPTURE_SOURCES, LOCAL_REPOSITORY_CAPTURE_SOURCE
@@ -369,7 +370,14 @@ class CreateBuildCaptureEngine:
                     emit("create.capture." + status)
                 if captured.errors:
                     emit("create.capture.capture_errors")
-                failures = tuple((f.addon_id, f.version, f.reason, f.detail) for f in captured.failures)
+                failures = tuple(normalize_failure(f.addon_id, f.version, f.reason, f.detail) for f in captured.failures)
+                # Completeness backstop: every blocking gap and every capture error has at least one row.
+                listed = {row[0] for row in failures}
+                extra = tuple(normalize_failure(addon_id, '', 'UNKNOWN') for addon_id, _status in gaps
+                              if safe_addon_id(addon_id) not in listed)
+                failures = failures + tuple(r for i, r in enumerate(extra) if r not in extra[:i])
+                if not failures:
+                    failures = (normalize_failure('', '', 'UNKNOWN'),)
                 for addon_id, failed_version, reason, detail in failures:
                     emit_addon_failure(addon_id, failed_version, reason, detail)
                 return replace(result, status=CreateCaptureStatus.INCOMPLETE, gaps=("SOFTWARE_INCOMPLETE",),
