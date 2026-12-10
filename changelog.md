@@ -22,6 +22,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs a choice, what is blocked, and whether an earlier review is still
   valid. It changes nothing and offers no Apply action.
 
+## [0.1.3] — 2026-12-10
+
+Diagnostic beta. Create Build's saving and acquisition behavior is unchanged.
+
+### Added
+- When a build cannot be saved, the message lists each blocking add-on by ID
+  and exact version with a plain reason (original not found, content mismatch,
+  invalid archive, network, refused source or local copy, platform restriction,
+  dependency cycle, and others), and says whether leaving it out was offered,
+  was only possible, or is not offered for that kind of problem.
+- One sanitized Kodi log line per blocking add-on (`addon_failure`), built only
+  from validated identifiers and fixed wording.
+
 ## [0.1.2] — 2026-12-09
 
 ### Changed
