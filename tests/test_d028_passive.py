@@ -503,7 +503,7 @@ class PassiveMutationTests(unittest.TestCase):
     def test_core_native_grant_boundary_is_detected(self):
         self.mutate(fi, fi, '_builtin_metadata_edges',
             [('isinstance(metadata, _PinnedPassiveMetadata)', 'True'),
-             ('metadata.addon_id == addon_id and metadata.build == _PASSIVE_BUILD', 'True')],
+             ('metadata.addon_id == addon_id and metadata.build in _reviewed_builds()', 'True')],
             PassiveNativeTests, 'test_core_exception_requires_native_grant_and_exact_hash')
 
 

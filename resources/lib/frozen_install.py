@@ -1589,6 +1589,26 @@ def _admission_dependency_edges(xml_bytes, addon_id):
 # and descriptor only.
 _PASSIVE_BUILD = "20251031-a3a448d26b"
 _PASSIVE_PLIST_SHA256 = "9f37ef7b63021ef2ab01b98a44f2f62c8eb68c3f61c014510cc3b7166450bcac"
+
+
+def _reviewed_builds():
+    """Reviewed Kodi macOS builds that carry the pinned passive builtins: ``{revision: (minor, short, plist digests)}``.
+
+    Every entry comes from the public Kodi macOS release images (x86_64 and arm64): the bundle ``Info.plist`` digest
+    below is that file's SHA-256, and the four pinned descriptors in ``_PASSIVE_BUILTINS`` are byte-identical in every
+    listed build (also in the matching upstream source tags), so one descriptor table serves them all. A build is only
+    ever selected by its exact revision string, which must equal both the bundle's ``CFBundleVersion`` and the
+    compiled revision Kodi reports; nothing is inferred from a release number. The 21.3 x86_64 digest is read from
+    ``_PASSIVE_PLIST_SHA256`` so the primary anchor stays a single, separately replaceable value.
+    """
+    return {
+        _PASSIVE_BUILD: (3, "21.3.", frozenset({
+            _PASSIVE_PLIST_SHA256,
+            "e7c9755ef26a8c335975f850047f2afb24bae340867142a22f03228ccc2d7d66"})),     # 21.3 arm64
+        "20240817-183eb85f10": (1, "21.1.", frozenset({
+            "85cc891a7522dba8e2990d1e27926fbb78000e22b33a1e69f41e91b06d8fdde2",         # 21.1 x86_64
+            "5602ea8e12f45b34620e04c31d4adcff895258054f3207806873af9ea5e39a00"})),     # 21.1 arm64
+    }
 _PASSIVE_BUILTINS = MappingProxyType({
     "xbmc.core": ("0.1.0", "0.1", "e38ace50afe6e15b918fa51038504fc11888038671bdacac2521af931b538a6f"),
     "xbmc.gui": ("5.17.0", "5.17.0", "7d8602ff6510bbb5ae8098d60c563c4e82c5f0b682220aad297982c9e116e6bb"),
@@ -1608,7 +1628,7 @@ def _builtin_metadata_edges(metadata, addon_id):
     # Only the native-bound exact core descriptor receives this interpretation.
     # Managed/repository/capture XML always uses the unchanged general parser.
     if (addon_id == "xbmc.core" and isinstance(metadata, _PinnedPassiveMetadata)
-            and metadata.addon_id == addon_id and metadata.build == _PASSIVE_BUILD
+            and metadata.addon_id == addon_id and metadata.build in _reviewed_builds()
             and metadata.origin is InstalledOrigin.APPLICATION
             and hashlib.sha256(metadata.xml_bytes).hexdigest() == _PASSIVE_BUILTINS[addon_id][2]):
         return ()
@@ -2155,14 +2175,16 @@ class KodiRuntimeFrozenArtifactBackend(FrozenArtifactBackend):
         def identity(fd):
             s = os.fstat(fd)
             return (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        reviewed = _reviewed_builds()
         def compiled():
             value = self._rpc('Application.GetProperties', {'properties': ['version']})
             if value.get('error') is not None:
                 raise ValueError("unavailable compiled Kodi identity")
             value = value.get('result', {}).get('version', {})
-            if (type(value.get('major')) is not int or value['major'] != 21 or
-                    type(value.get('minor')) is not int or value['minor'] != 3 or
-                    value.get('revision') != _PASSIVE_BUILD or value.get('tag') != 'stable'):
+            entry = reviewed.get(value.get('revision')) if isinstance(value.get('revision'), str) else None
+            if (entry is None or type(value.get('major')) is not int or value['major'] != 21 or
+                    type(value.get('minor')) is not int or value['minor'] != entry[0] or
+                    value.get('tag') != 'stable'):
                 raise ValueError("unsupported compiled Kodi build")
             return (value['major'], value['minor'], value['revision'], value['tag'])
         try:
@@ -2175,20 +2197,26 @@ class KodiRuntimeFrozenArtifactBackend(FrozenArtifactBackend):
                 raise ValueError("nonexecutable Kodi image")
             plist = regular(contents, 'Info.plist', 1024 * 1024)
             raw = os.read(plist, 1024 * 1024 + 1)
-            if hashlib.sha256(raw).hexdigest() != _PASSIVE_PLIST_SHA256:
-                raise ValueError("unsupported bundle descriptor")
             info = plistlib.loads(raw)
+            bundle_build = info.get('CFBundleVersion')
+            entry = reviewed.get(bundle_build) if isinstance(bundle_build, str) else None
+            if entry is None or hashlib.sha256(raw).hexdigest() not in entry[2]:
+                raise ValueError("unsupported bundle descriptor")
             if any(info.get(k) != v for k, v in {
-                    'CFBundleIdentifier': 'org.xbmc.kodi', 'CFBundleShortVersionString': '21.3.',
-                    'CFBundleVersion': _PASSIVE_BUILD, 'CFBundleExecutable': 'Kodi',
+                    'CFBundleIdentifier': 'org.xbmc.kodi', 'CFBundleShortVersionString': entry[1],
+                    'CFBundleVersion': bundle_build, 'CFBundleExecutable': 'Kodi',
                     'CFBundlePackageType': 'APPL'}.items()):
                 raise ValueError("wrong Kodi bundle identity")
             observations = tuple(identity(fd) for fd in (root, contents, macos, binary, plist))
             native = compiled()
+            if native[2] != bundle_build:
+                raise ValueError("compiled Kodi build is not the bundle build")        # one build, three witnesses
+            native_fresh_build = bundle_build
             # The caller runs this inside the metadata reader's held-object
             # validation callback, before its final descriptor freshness check.
             def native_fresh():
                 return compiled() == native and _native_process_executable() == executable
+            native_fresh.build = native_fresh_build
             yield native_fresh
             fresh_root = _open_canonical_directory(bundle)
             fds.append(fresh_root)
@@ -2218,6 +2246,7 @@ class KodiRuntimeFrozenArtifactBackend(FrozenArtifactBackend):
             if not enabled():
                 return None
             with self._passive_build_binding(inventory) as native_fresh:
+                build = native_fresh.build
                 fields = ('id', 'version', 'path', 'type')
                 addon = xbmcaddon.Addon(edge.addon_id)
                 info = tuple(addon.getAddonInfo(k) for k in fields)
@@ -2243,7 +2272,7 @@ class KodiRuntimeFrozenArtifactBackend(FrozenArtifactBackend):
                 metadata = inventory.read_application_builtin_metadata(edge.addon_id, info[2], validate=validate)
                 if metadata is None:
                     return None
-            return _PinnedPassiveMetadata(metadata.xml_bytes, metadata.origin, edge.addon_id, _PASSIVE_BUILD)
+            return _PinnedPassiveMetadata(metadata.xml_bytes, metadata.origin, edge.addon_id, build)
         except Exception:
             return None
 
