@@ -149,6 +149,7 @@ class CreateBuildWorkflow:
         self.clock = clock or (lambda: datetime.now(timezone.utc).isoformat())
         # D-033: presentation-layer consent callback. None means no local capture is ever offered.
         self.confirm_local_capture = None
+        self.confirm_exclusion_only = None   # D-045: (platform-binary pairs) -> pairs to leave out; never packages anything
         self.confirm_exclusions = None     # (excluded ids, dependent ids) -> bool; required before dependents are dropped
 
     def _is_application_addon(self, addon_id, inventory):
@@ -263,20 +264,31 @@ class CreateBuildWorkflow:
             engine = self.engine_factory()
             result = engine.capture(request, created_at=self.clock(), **extra)
             candidates = tuple(getattr(result, 'local_capture_candidates', ()))
-            if (result.status is not CreateCaptureStatus.COMPLETE and candidates
-                    and self.confirm_local_capture is not None):
-                checkpoint()                                    # a pending Cancel wins before any consent is shown
-                answer = self.confirm_local_capture(candidates)
-                presented.update(tuple(pair) for pair in candidates)    # recorded only once the step ran to its answer
-                checkpoint()                                    # ...and after it, before any more work
-                if isinstance(answer, LocalCaptureDecision):
-                    approved_raw, excluded_raw = answer.approved, answer.excluded
-                else:
-                    approved_raw, excluded_raw = answer, ()
+            binary_only = tuple(getattr(result, 'exclusion_only_candidates', ()))
+            asks_copy = bool(candidates) and self.confirm_local_capture is not None
+            asks_binary = bool(binary_only) and self.confirm_exclusion_only is not None
+            if result.status is not CreateCaptureStatus.COMPLETE and (asks_copy or asks_binary):
+                approved_raw, excluded_raw = (), ()
+                if asks_copy:
+                    checkpoint()                                # a pending Cancel wins before any consent is shown
+                    answer = self.confirm_local_capture(candidates)
+                    presented.update(tuple(pair) for pair in candidates)    # recorded once the step ran to its answer
+                    checkpoint()                                # ...and after it, before any more work
+                    if isinstance(answer, LocalCaptureDecision):
+                        approved_raw, excluded_raw = answer.approved, answer.excluded
+                    else:
+                        approved_raw, excluded_raw = answer, ()
                 approved = _approved_local_pairs(approved_raw, candidates)
                 excluded_pairs = _approved_local_pairs(excluded_raw, candidates)
                 if set(approved) & set(excluded_pairs):
                     approved = excluded_pairs = ()          # a contradictory answer authorises nothing
+                if asks_binary:
+                    checkpoint()
+                    left_raw = self.confirm_exclusion_only(binary_only)
+                    presented.update(tuple(pair) for pair in binary_only)
+                    checkpoint()
+                    # Only exact offered pairs count, and the answer can never approve packaging anything.
+                    excluded_pairs = tuple(sorted(set(excluded_pairs) | set(_approved_local_pairs(left_raw, binary_only))))
                 excluded_ids = tuple(sorted(addon_id for addon_id, _ in excluded_pairs))
                 if excluded_ids:
                     plan = _exclusion_plan(request, result, excluded_ids)
@@ -434,7 +446,8 @@ def _failure_report(request, result, presented=()):
             return {(i, v) for i, v in pairs
                     if isinstance(i, str) and isinstance(v, str) and safe_addon_id(i) == i and safe_version(v) == v
                     and i != UNREADABLE_ID and v != UNREADABLE_VERSION}
-        eligible = exact(getattr(result, 'local_capture_candidates', ()))
+        eligible = exact(tuple(getattr(result, 'local_capture_candidates', ()))
+                         + tuple(getattr(result, 'exclusion_only_candidates', ())))
         shown = exact(presented)
         for entry in tuple(getattr(result, 'artifact_failures', ()))[:_FAILURE_ROW_LIMIT]:
             addon_id, version, reason, detail = normalize_failure(*entry)

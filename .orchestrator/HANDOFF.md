@@ -1,5 +1,10 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-10)
 
+## December 10 checkpoint — D-045: 0.1.4 COMPATIBILITY POLICY IMPLEMENTED LOCALLY (authoritative; not released)
+
+- Approved policy (D-045): alternate single archive roots accepted; content differences and case-only archive collisions fall back to a controlled, consented local copy (automatic for repository-only add-ons); `kodi.binary.*` platform add-ons are exclusion-only; stale stored/cached packages never override a differing installed copy; hard refusals unchanged. Builds on the Kodi 21.1/21.3 passive-builtin and scrollable-summary work (D-044, `70e01ec`, `9632053`).
+- Not done: no version bump, publication or push; new dialogs and fallback prompts not exercised natively; private beta artifacts for `repository.redwizard` and `service.af3.topupaction` unavailable (equivalent conditions used).
+
 ## December 10 checkpoint — D-043: 0.1.3 PUBLISHED (authoritative)
 
 - Build Manager 0.1.3 is live: distribution `main` `f766d8f08920cde653babb37afa0e6f527e6df5e` (from `a40a717`), ZIP SHA-256 `bdf02e966ddb441b16b0d9666ec5c4236350844d11c3ca370c91423dc6c50f49`; index, md5 and unrelated add-ons verified. 0.1.2 ZIP removed from the served path (history `a40a717`).

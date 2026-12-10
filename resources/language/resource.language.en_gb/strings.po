@@ -1216,7 +1216,7 @@ msgstr ""
 
 # D-033 last-resort local capture
 msgctxt "#32749"
-msgid "The original package for %s %s could not be obtained from the official Kodi repository. Package local copy: save the files installed on this device (a local copy, not the original; it may not work on other platforms). Exclude package: leave it, and any add-on that requires it, out of this build; nothing is uninstalled. Cancel Build: stop and save nothing."
+msgid "An exact original package for %s %s could not be obtained for the copy installed on this device (it is not offered by the official Kodi repository, its files differ from the installed files, or it cannot be unpacked exactly here). Package local copy: save the files installed on this device (a local copy, not the original; it may not work on other platforms). Exclude package: leave it, and any add-on that requires it, out of this build; nothing is uninstalled. Cancel Build: stop and save nothing."
 msgstr ""
 
 msgctxt "#32750"
@@ -1511,4 +1511,8 @@ msgstr ""
 
 msgctxt "#32967"
 msgid "Whether leaving it out was offered could not be determined."
+msgstr ""
+
+msgctxt "#32968"
+msgid "%s %s is a platform-specific binary add-on. Build Manager never packages binaries. Exclude package: leave it, and any add-on that requires it, out of this build; nothing is uninstalled. Cancel Build: stop and save nothing."
 msgstr ""

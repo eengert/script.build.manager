@@ -39,13 +39,20 @@ class ArchiveDiagnosticTests(OriginFixture):
         files["resources/language/resource.language.he_il/strings.po"] = b"a"
         files["resources/language/resource.language.he_IL/strings.po"] = b"b"
         result = self.served("script.kodi.loguploader", "1.0.5", zip_of("script.kodi.loguploader", files))
-        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)     # the original itself stays rejected
         self.assertEqual(("INVALID_ARCHIVE", fc.D_COLLISION), (result.reason, result.detail))
+        self.assertTrue(result.local_capture_eligible)                         # D-045: representation, not hostility
 
-    def test_a_top_folder_that_is_not_the_add_on_id_is_named_as_such(self):
-        archive = zip_of("repository.umbrellaplug.github.io", {"addon.xml": plain_xml("repository.umbrella", "2.2.6")})
-        result = self.served("repository.umbrella", "2.2.6", archive)
-        self.assertEqual(("INVALID_ARCHIVE", fc.D_ROOT_MISMATCH), (result.reason, result.detail))
+    def test_a_top_folder_that_is_not_the_add_on_id_is_accepted_when_content_is_exact(self):
+        # D-045: repository.umbrella 2.2.6 ships under repository.umbrellaplug.github.io; identity comes from addon.xml.
+        archive = zip_of("repository.umbrellaplug.github.io", {"addon.xml": plain_xml("repository.umbrella", "2.2.6"),
+                                                              "lib.py": b"VALUE = 1\n"})
+        self.install_repository("repository.alpha", ALPHA)
+        self.install("repository.umbrella", "2.2.6", origin="repository.alpha",
+                     xml=plain_xml("repository.umbrella", "2.2.6"))
+        self.publish(ALPHA, [("repository.umbrella", "2.2.6", archive)], sidecar=False)
+        result = self.acquire("repository.umbrella", "2.2.6")
+        self.assertEqual((CaptureStatus.COMPLETE, "origin_repository"), (result.status, result.source))
 
     def test_an_ordinary_validation_failure_keeps_the_generic_detail(self):
         archive = zip_of("plugin.x", {"addon.xml": plain_xml("plugin.x", "9.9.9")})        # wrong version inside
@@ -86,7 +93,7 @@ class ContentDifferenceTests(OriginFixture):
                 result = self.run_case(**kwargs)
                 self.assertEqual(("CONTENT_MISMATCH", expected), (result.reason, result.detail))
                 self.assertIn(result.status, (CaptureStatus.INCOMPLETE_ARTIFACT,))
-                self.assertFalse(result.local_capture_eligible)       # integrity policy unchanged: never silent
+                self.assertTrue(result.local_capture_eligible)        # D-045: offered, never silent
 
     def test_a_clean_match_still_succeeds(self):
         self.assertEqual(CaptureStatus.COMPLETE, self.run_case().status)
@@ -126,7 +133,7 @@ class JoystickBinaryAddonTests(unittest.TestCase):
             with self.subTest(application=application):
                 captured = self.capture(application)
                 self.assertFalse(captured.complete)
-                self.assertEqual([("peripheral.joystick", "21.1.23", "METADATA_INVALID", fc.D_BUILTIN_MINVERSION)],
+                self.assertEqual([("peripheral.joystick", "21.1.23", "METADATA_INVALID", fc.D_PLATFORM_BINARY)],
                                  [(f.addon_id, f.version, f.reason, f.detail) for f in captured.failures])
 
     def test_the_descriptor_is_the_authentic_one(self):

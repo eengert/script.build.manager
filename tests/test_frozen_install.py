@@ -69,6 +69,15 @@ SESSION_A = "11111111-1111-4111-8111-111111111111"
 SESSION_B = "22222222-2222-4222-8222-222222222222"
 
 
+def _cache_installed(path, home, addon_id):
+    """D-045: a cached package is only used when it equals the installed files, so these fixtures cache exactly
+    what is installed (the add-on's addon.xml) instead of an independently generated descriptor."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(f"{addon_id}/addon.xml", (home / addon_id / "addon.xml").read_bytes())
+    path.write_bytes(buf.getvalue())
+
+
 def _zip(addon_id, version, *, requires=(), repository=False):
     buf = io.BytesIO()
     requires_xml = "".join(
@@ -2340,8 +2349,7 @@ class PlatformProvidedInstallTests(unittest.TestCase):
                      imports=((PLATFORM_ID, "1.1.7", False),))
         _write_addon(self.application, PLATFORM_ID, version="5.1.0", point="xbmc.python.module",
                      imports=(("xbmc.python", "3.0.0", False),))
-        (self.cache / "plugin.video.redlight.fixture-2.6.8.zip").write_bytes(
-            _zip(PLATFORM_ROOT, "2.6.8", requires=((PLATFORM_ID, "1.1.7"),)))
+        _cache_installed(self.cache / "plugin.video.redlight.fixture-2.6.8.zip", self.home, PLATFORM_ROOT)
         self.entries = [
             _kodi_entry(PLATFORM_ROOT, f"special://home/addons/{PLATFORM_ROOT}/", "2.6.8",
                         addon_type="xbmc.python.pluginsource"),
@@ -2525,7 +2533,7 @@ class PlatformProvidedInstallTests(unittest.TestCase):
 
     def test_managed_child_below_a_platform_node_is_installed_as_exact_software_before_its_parent(self):
         _write_addon(self.home, "script.module.child", version="1.0.0")
-        (self.cache / "script.module.child-1.0.0.zip").write_bytes(_zip("script.module.child", "1.0.0"))
+        _cache_installed(self.cache / "script.module.child-1.0.0.zip", self.home, "script.module.child")
         _write_addon(self.application, PLATFORM_ID, version="5.1.0", point="xbmc.python.module", imports=(
             ("xbmc.python", "3.0.0", False), ("script.module.child", "1.0.0", False),
         ))
@@ -2550,13 +2558,12 @@ class PlatformProvidedInstallTests(unittest.TestCase):
         root_requires = ((PLATFORM_ID, "1.1.7"), ("script.module.requests", "2.31.0"))
         _write_addon(self.home, PLATFORM_ROOT, version="2.6.8", imports=tuple(
             (target, minimum, False) for target, minimum in root_requires))
-        (self.cache / "plugin.video.redlight.fixture-2.6.8.zip").write_bytes(
-            _zip(PLATFORM_ROOT, "2.6.8", requires=root_requires))
+        _cache_installed(self.cache / "plugin.video.redlight.fixture-2.6.8.zip", self.home, PLATFORM_ROOT)
         entries = list(self.entries)
         for addon_id, (version, requires) in closure.items():
             _write_addon(self.home, addon_id, version=version, imports=tuple(
                 (target, minimum, False) for target, minimum in requires))
-            (self.cache / f"{addon_id}-{version}.zip").write_bytes(_zip(addon_id, version, requires=requires))
+            _cache_installed(self.cache / f"{addon_id}-{version}.zip", self.home, addon_id)
             entries.append(_kodi_entry(addon_id, f"special://home/addons/{addon_id}/", version))
         self.entries = entries
         # The E fixture changes same-version XML; do not let the earlier exact

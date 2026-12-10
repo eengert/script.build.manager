@@ -1044,12 +1044,24 @@ class OfficialBackendAcquisitionTests(OfficialBackendFixture):
         self.assertIn("unsafe name", result.error)
         self.assertEqual([], self.mirror.requests)
 
-    def test_archive_root_must_name_the_add_on(self):
+    def test_archive_root_may_differ_from_the_add_on_id_when_identity_and_content_are_exact(self):
+        # D-045 (supersedes "root does not match"): the folder name is metadata; addon.xml carries the identity.
         archive = _addon_zip(root="other.addon")
         self.mirror.publish(archive=archive, index_xml=_standard_index(archive))
         result = self.acquire()
+        self.assertEqual(CaptureStatus.COMPLETE, result.status)
+        self.assertEqual(archive, self.store.read_bytes(result.metadata.sha256))
+
+    def test_archive_with_two_top_folders_is_refused(self):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr(f"{ADDON}/addon.xml", _addon_xml())
+            z.writestr("other.addon/lib.py", b"x = 1\n")
+        archive = out.getvalue()
+        self.mirror.publish(archive=archive, index_xml=_standard_index(archive))
+        result = self.acquire()
         self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
-        self.assertIn("root does not match", result.error)
+        self.assertFalse(result.local_capture_eligible)
         self.assertNoRegistration()
 
     def test_archive_with_another_version_fails_exact_validation(self):

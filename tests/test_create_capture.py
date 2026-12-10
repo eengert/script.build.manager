@@ -847,7 +847,9 @@ class BundledCreateCaptureTests(unittest.TestCase):
         _write_addon(self.home, ROOT, imports=(('script.module.pil', '1.1.7', False),))
         _write_addon(self.application, 'script.module.pil', version='5.1.0', point='xbmc.python.module',
                      imports=(('xbmc.python', '3.0.0', False),))
-        (self.cache / 'plugin.demo-1.0.0.zip').write_bytes(_zip(ROOT))
+        # D-045: a cached package must equal the installed files to be used, so the fixture caches what is installed.
+        (self.cache / 'plugin.demo-1.0.0.zip').write_bytes(
+            _zip(ROOT, xml_bytes=(self.home / ROOT / 'addon.xml').read_bytes()))
         (self.cache / 'script.module.pil-5.1.0.zip').write_bytes(_zip('script.module.pil', '5.1.0'))
         inventory = KodiInventoryBackend(
             _kodi_rpc([

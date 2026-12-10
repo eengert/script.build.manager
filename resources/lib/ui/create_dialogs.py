@@ -125,6 +125,14 @@ class CreateDialogs:
             focus=202)
         return self.show(page) == 'confirm'
 
+    def exclusion_choice(self, body, title_id=32100):
+        """D-045: a platform-specific binary add-on cannot be packaged. Exclude it, or cancel the build.
+
+        Cancel Build is the default focus, and Escape and remote Back also answer ``cancel``."""
+        page = CreatePage(self.text(title_id), body=body,
+            actions=(('exclude', self.text(32929)), ('cancel', self.text(32928))), focus=202)
+        return 'exclude' if self.show(page) == 'exclude' else 'cancel'
+
     def consent(self, body, title_id=32100):
         """D-033 local-copy consent: package a local copy, exclude the package, or cancel the build.
 

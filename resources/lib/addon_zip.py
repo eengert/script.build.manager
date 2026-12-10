@@ -34,6 +34,23 @@ class _NoDTD(ET.TreeBuilder):
 
 def validated_root(data, expected_addon_id, expected_version=None):
     """Validate every member and CRC before returning verified root/identity."""
+    return _validated(data, expected_addon_id, expected_version, False)[0]
+
+
+def case_collision_only(data, expected_addon_id, expected_version=None):
+    """True only when the sole defect of an otherwise fully valid package is that entry names differ merely by
+    letter case (so it cannot be unpacked exactly on a case-insensitive volume).
+
+    Every other check of ``validated_root`` still applies in full: exact repeated names, Unicode-normalization
+    look-alikes, unsafe paths, links, size and CRC problems all return False. Nothing is unpacked or imported."""
+    try:
+        return _validated(data, expected_addon_id, expected_version, True)[1]
+    except AddonZipError:
+        return False
+
+
+def _validated(data, expected_addon_id, expected_version, tolerate_case):
+    collided = False
     try:
         if not isinstance(data, bytes) or not 0 < len(data) <= 100 * 1024**2:
             raise AddonZipError("package byte limit")
@@ -44,6 +61,7 @@ def validated_root(data, expected_addon_id, expected_version=None):
             if not 0 < len(infos) <= 20000 or sum(i.file_size for i in infos) > 512 * 1024**2:
                 raise AddonZipError("package entry/expanded byte limit")
             roots, entries, spellings, files, parents = set(), set(), {}, set(), set()
+            folded_seen, fold_spelling = set(), {}
             for item in infos:
                 name = item.filename
                 if (not name or item.orig_filename != name or name.endswith('//')
@@ -55,12 +73,24 @@ def validated_root(data, expected_addon_id, expected_version=None):
                     raise AddonZipError("unsafe package path")
                 roots.add(parts[0])
                 normalized = '/'.join(parts)
-                canonical = unicodedata.normalize('NFC', normalized).casefold()
+                nfc = unicodedata.normalize('NFC', normalized)
+                canonical = nfc if tolerate_case else nfc.casefold()
                 if canonical in entries:
                     raise AddonZipError("duplicate/colliding package entries")
                 entries.add(canonical)
+                if tolerate_case:
+                    folded = nfc.casefold()
+                    if folded in folded_seen:
+                        collided = True
+                    folded_seen.add(folded)
                 for n in range(1, len(parts) + 1):
-                    spelling = '/'.join(parts[:n]); key = unicodedata.normalize('NFC', spelling).casefold()
+                    spelling = '/'.join(parts[:n]); key = unicodedata.normalize('NFC', spelling)
+                    if tolerate_case:
+                        fold = key.casefold()
+                        if fold_spelling.setdefault(fold, key) != key:
+                            collided = True
+                    else:
+                        key = key.casefold()
                     if key in spellings and spellings[key] != spelling:
                         raise AddonZipError("ambiguous package path spelling")
                     spellings[key] = spelling
@@ -84,6 +114,8 @@ def validated_root(data, expected_addon_id, expected_version=None):
                 with z.open(item) as stream:
                     while stream.read(1024 * 1024):
                         pass
+            if tolerate_case and {f.casefold() for f in files} & {p.casefold() for p in parents}:
+                collided = True
             if len(roots) != 1 or files.intersection(parents):
                 raise AddonZipError("ambiguous package roots or file/directory collision")
             root = next(iter(roots))
@@ -99,7 +131,7 @@ def validated_root(data, expected_addon_id, expected_version=None):
                 raise AddonZipError("package addon.xml version invalid")
             if expected_version is not None and version != expected_version:
                 raise AddonZipError("package addon.xml version does not match")
-            return PackageRoot(root, expected_addon_id, version, xml)
+            return PackageRoot(root, expected_addon_id, version, xml), collided
     except AddonZipError:
         raise
     except Exception as exc:

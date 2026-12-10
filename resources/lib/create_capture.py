@@ -157,6 +157,8 @@ class CreateBuildResult:
     # D-033: add-ons whose exact original is demonstrably unavailable and that may be offered
     # for explicit local capture, and add-ons that were saved as local copies (weaker provenance).
     local_capture_candidates: tuple[tuple[str, str], ...] = ()
+    # D-045: platform-specific binary add-ons; never packaged, only offered for exclusion.
+    exclusion_only_candidates: tuple[tuple[str, str], ...] = ()
     local_capture_artifacts: tuple[tuple[str, str], ...] = ()
     # (add-on id, required dependency ids, optional dependency ids): lets the workflow work out what excluding a
     # package affects without any extra Kodi access.
@@ -360,7 +362,8 @@ class CreateBuildCaptureEngine:
             result = replace(result, addon_count=len(raw.addons), exact_artifact_count=exact,
                              dependency_parents=parents, repository_local_artifacts=repository_copies,
                              missing_artifact_count=len(gaps), local_capture_artifacts=local_copies,
-                             local_capture_candidates=captured.local_capture_candidates)
+                             local_capture_candidates=captured.local_capture_candidates,
+                             exclusion_only_candidates=tuple(getattr(captured, 'exclusion_only_candidates', ())))
             if not captured.complete or captured.errors:
                 # Fixed allowlisted phases only: never forward IDs or error text.
                 emit("create.capture.incomplete")

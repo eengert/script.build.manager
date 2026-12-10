@@ -705,7 +705,9 @@ class PlatformProvidedCaptureTests(unittest.TestCase):
                      imports=(("script.module.pil", "1.1.7", False),))
         _write_addon(self.application, "script.module.pil", version="5.1.0", point="xbmc.python.module",
                      imports=(("xbmc.python", "3.0.0", False),))
-        (self.cache / "plugin.redlight-2.6.8.zip").write_bytes(_zip("plugin.redlight", "2.6.8"))
+        # D-045: a cached package must equal the installed files to be used, so the fixture caches what is installed.
+        (self.cache / "plugin.redlight-2.6.8.zip").write_bytes(_zip(
+            "plugin.redlight", "2.6.8", xml_bytes=(self.home / "plugin.redlight" / "addon.xml").read_bytes()))
         self.entries = [
             _kodi_entry("plugin.redlight", "special://home/addons/plugin.redlight/", "2.6.8",
                         addon_type="xbmc.python.pluginsource"),

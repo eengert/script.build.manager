@@ -116,6 +116,40 @@ class AcquisitionPolicyTests(LocalCaptureFixture):
         self.assertEqual("repository", result.source)
 
 
+class CustomizedCopyFallbackTests(LocalCaptureFixture):
+    """D-045: a valid original that differs from the installed copy is never used, but the installed copy may be packaged."""
+
+    def customize(self):
+        self.mirror = FakeMirror()
+        self.mirror.publish(archive=self.archive, index_xml=_standard_index(self.archive))
+        (self.home / ADDON / "lib.py").write_bytes(b"VALUE = 2  # legitimate edit to source code\n")
+
+    def test_offered_without_approval_and_never_captured(self):
+        self.customize()
+        spy = mock.Mock(side_effect=AssertionError("local capture must not run"))
+        backend = self.backend()
+        with mock.patch.object(backend, "capture_installed_artifact", spy):
+            result = ArtifactAcquirer(self.store, backend, ()).acquire(ADDON, VERSION)
+        self.assertTrue(result.local_capture_eligible)
+        self.assertEqual("CONTENT_MISMATCH", result.reason)
+        self.refused_without_registration(result, "differs")
+
+    def test_approved_pair_packages_the_modified_source_code(self):
+        self.customize()
+        result = self.acquire_local()
+        self.assertEqual(CaptureStatus.COMPLETE, result.status)
+        self.assertEqual(LOCAL_CAPTURE_SOURCE, result.metadata.source)
+        with zipfile.ZipFile(io.BytesIO(self.store.read_bytes(result.metadata.sha256))) as archive:
+            self.assertIn(b"legitimate edit", archive.read(f"{ADDON}/lib.py"))
+        self.assertEqual(1, len(self.store.find_all(ADDON, VERSION)))      # the different original was never stored
+
+    def test_approval_for_another_version_authorises_nothing(self):
+        self.customize()
+        result = self.acquire_local(allowed=((ADDON, "0.0.1"),))
+        self.assertTrue(result.local_capture_eligible)
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
+
+
 class NoFallbackOnIntegrityFailureTests(LocalCaptureFixture):
     """Only a checksum-verified 'not listed' proves unavailability. Nothing else falls back."""
 
@@ -167,10 +201,11 @@ class NoFallbackOnIntegrityFailureTests(LocalCaptureFixture):
             (ADDON, VERSION, f"{ADDON}/{FILENAME}", 1), (ADDON, VERSION, f"{ADDON}/{FILENAME}", 2)]))
         self.assert_no_fallback()
 
-    def test_listed_version_whose_installed_content_differs(self):
-        self.publish_listed()
+    def test_a_checksum_failure_outranks_a_content_difference(self):
+        # D-045: a content difference may fall back, but never together with a genuine integrity failure.
+        self.publish_listed(sidecar=f"{'0' * 32}  {FILENAME}\n".encode())
         (self.home / ADDON / "lib.py").write_bytes(b"VALUE = 2\n")
-        self.assert_no_fallback("differs")
+        self.assert_no_fallback("checksum")
 
     def test_unsafe_installed_tree_is_a_plain_refusal(self):
         os.symlink("/etc/hosts", self.home / ADDON / "link.txt")

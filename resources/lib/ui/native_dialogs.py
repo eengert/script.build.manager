@@ -363,6 +363,7 @@ class NativeDialogs:
             try:
                 self.busy_start(32100)
                 workflow.confirm_local_capture = self.confirm_local_capture
+                workflow.confirm_exclusion_only = self.confirm_exclusion_only
                 workflow.confirm_exclusions = self.confirm_exclusions
                 return workflow.execute(preview)
             finally:
@@ -372,6 +373,7 @@ class NativeDialogs:
             return _AlreadyRunning()       # another operation owns the modal; nothing ran
         try:
             workflow.confirm_local_capture = self.confirm_local_capture_visible
+            workflow.confirm_exclusion_only = self.confirm_exclusion_only_visible
             workflow.confirm_exclusions = self.confirm_exclusions_visible
             return workflow.execute(preview, progress=create_progress_handler(self.progress, self.text),
                                     should_cancel=self.create_cancel_requested,
@@ -395,6 +397,21 @@ class NativeDialogs:
             return self.confirm_local_capture(candidates)
         except CreateCancelled:
             cancelled = True          # never reopen the progress dialog just to close it again
+            raise
+        finally:
+            if not cancelled:
+                self.progress.resume(saved)
+
+    def confirm_exclusion_only_visible(self, candidates):
+        """Same visibility rules as the local-copy consent: progress hidden for the question, then restored."""
+        self._refuse_if_cancel_pending()
+        saved = self.progress.suspend()
+        cancelled = False
+        try:
+            self._refuse_if_cancel_pending()
+            return self.confirm_exclusion_only(candidates)
+        except CreateCancelled:
+            cancelled = True
             raise
         finally:
             if not cancelled:
@@ -436,6 +453,18 @@ class NativeDialogs:
         if excluded:
             return LocalCaptureDecision(tuple(approved), tuple(excluded))
         return tuple(approved)
+
+    def confirm_exclusion_only(self, candidates):
+        """D-045: platform-specific binary add-ons are never packaged. Returns the pairs the user chose to leave out;
+        Cancel Build, Escape and remote Back stop the whole Create."""
+        excluded = []
+        for addon_id, version in candidates:
+            answer = self.create_dialogs.exclusion_choice(self.text(32968) % (addon_id, version))
+            self.settle(200)
+            if answer != 'exclude':
+                raise CreateCancelled()
+            excluded.append((addon_id, version))
+        return tuple(excluded)
 
     def confirm_exclusions(self, excluded_ids, dependent_ids):
         """Explain what excluding a package also leaves out; True only on an explicit Exclude."""

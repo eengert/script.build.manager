@@ -202,16 +202,22 @@ class OriginRepositoryTests(Fixture):
         self.assertFalse(result.local_capture_eligible)
         self.assertIn("checksum", result.error)
 
-    def test_a_listed_archive_that_differs_from_the_installed_content_is_never_accepted_or_replaced_locally(self):
+    def test_a_listed_archive_that_differs_from_the_installed_content_is_never_accepted_only_copied_with_consent(self):
+        # D-045 (supersedes the D-039 "never replaced locally" rule): the different original is never stored or used;
+        # without approval the installed copy is only offered, with approval it is captured and recorded as local.
         self.install_repository("repository.alpha", ALPHA)
         self.install("plugin.alpha", "1.0.0", origin="repository.alpha")
         other = _addon_zip("plugin.alpha", "1.0.0", files={"addon.xml": plain_xml("plugin.alpha", "1.0.0"), "lib.py": b"OTHER = 2\n"})
         self.publish(ALPHA, [("plugin.alpha", "1.0.0", other)], sidecar=False)
+        offered = self.acquire("plugin.alpha", "1.0.0")
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, offered.status)
+        self.assertIn("differs from the archive", offered.error)
+        self.assertTrue(offered.local_capture_eligible)
+        self.assertEqual("CONTENT_MISMATCH", offered.reason)
         result = self.acquire("plugin.alpha", "1.0.0", approvals=(("plugin.alpha", "1.0.0"),))
-        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
-        self.assertIn("differs from the archive", result.error)
-        self.assertFalse(result.local_capture_eligible)
-        self.assertEqual([], os.listdir(self.store_root / "artifacts") if (self.store_root / "artifacts").exists() else [])
+        self.assertEqual(CaptureStatus.COMPLETE, result.status)
+        self.assertEqual("installed_local_capture", result.source)
+        self.assertNotEqual(hashlib.sha256(other).hexdigest(), result.metadata.sha256)
 
     def test_only_the_exact_version_is_used_never_a_newer_one(self):
         self.install_repository("repository.alpha", ALPHA)
@@ -620,11 +626,13 @@ class FileSourceTests(Fixture):
         self.install("plugin.loose", "1.0.0")
         other = _addon_zip("plugin.loose", "1.0.0", files={"addon.xml": plain_xml("plugin.loose", "1.0.0"), "lib.py": b"EVIL = 1\n"})
         self.mirror.route("files.example.org", "/pub/plugin.loose-1.0.0.zip", body=other)
+        offered = self.acquire("plugin.loose", "1.0.0", self.backend(sources=("https://files.example.org/pub/",)))
+        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, offered.status)      # never accepted as the original
+        self.assertTrue(offered.local_capture_eligible)                          # D-045: only a consented local copy
+        self.assertIn("differs", offered.error)
         result = self.acquire("plugin.loose", "1.0.0", self.backend(sources=("https://files.example.org/pub/",)),
-                              approvals=(("plugin.loose", "1.0.0"),))
-        self.assertEqual(CaptureStatus.INCOMPLETE_ARTIFACT, result.status)
-        self.assertFalse(result.local_capture_eligible)
-        self.assertIn("differs", result.error)
+                              approvals=(("plugin.loose", "1.0.0"),), fresh=True)
+        self.assertEqual("installed_local_capture", result.source)
 
     def test_unusable_source_strings_are_ignored(self):
         self.install("plugin.loose", "1.0.0")

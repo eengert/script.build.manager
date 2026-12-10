@@ -247,6 +247,23 @@ class ArtifactStore:
             return metadata
         return None
 
+    def find_all(self, addon_id: str, version: str) -> Tuple[ArtifactMetadata, ...]:
+        """Every validated stored artifact for an exact ID/version pair, in digest order (D-045).
+
+        A local copy and an original of the same version can both exist; a caller that must not pick one blindly
+        looks at all of them."""
+        found = []
+        for metadata_path in sorted(self.artifacts_dir.glob("*.json")):
+            try:
+                metadata = self._read_metadata(metadata_path)
+                if metadata.addon_id != addon_id or metadata.version != version:
+                    continue
+                self._verify_readback(self.artifact_path(metadata.sha256), metadata)
+            except (OSError, ArtifactStoreError):
+                continue
+            found.append(metadata)
+        return tuple(found)
+
     def read_bytes(self, sha256: str) -> bytes:
         path = self.artifact_path(sha256)
         try:

@@ -27,6 +27,10 @@ Eric accepted the eight beta criteria for the **initial personal macOS beta** an
 
 Initial personal macOS beta qualification is **ACCEPTED**. Published version 0.1.0 at Eengert Repository commit `b80dd28bed7b3a0c4db1854b4090f3c991ec3655`. Direct HTTPS installation in Kodi remains untested and moves to Eric's personal beta testing. All D-035 limitations (deferred, not passed) and every safety requirement are preserved.
 
+### Build Manager 0.1.4 compatibility policy implemented locally (D-045, 2026-12-10)
+
+Approved by Eric after the real-world beta findings: alternate archive roots, consented local copies for differing or case-colliding originals (automatic for repository-only add-ons), exclusion-only handling of platform binary add-ons, and no stale stored/cached package over a differing installed copy. Unreleased; no version bump, publication or push. Native exercise of the new prompts is outstanding.
+
 ### Build Manager 0.1.3 published (D-043, 2026-12-10)
 
 Live at distribution commit `f766d8f0`, ZIP SHA-256 `bdf02e966ddb441b16b0d9666ec5c4236350844d11c3ca370c91423dc6c50f49`. Native exercise of the new failure dialog is still outstanding.
