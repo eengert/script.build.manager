@@ -1504,3 +1504,7 @@ msgstr ""
 msgctxt "#32965"
 msgid "a built-in dependency version is incompatible"
 msgstr ""
+
+msgctxt "#32966"
+msgid "No choice to leave it out was presented in this run."
+msgstr ""

@@ -254,6 +254,7 @@ class CreateBuildWorkflow:
         def checkpoint():
             if should_cancel is not None and should_cancel():
                 raise CaptureCancelled()
+        presented = set()         # exact (id, version) pairs actually handed to the consent step in THIS operation
         reset = getattr(self.inventory, 'reset_source_cache', None)
         if callable(reset):
             reset()               # one Create operation: source lookups are remembered within it, never across
@@ -265,6 +266,7 @@ class CreateBuildWorkflow:
                     and self.confirm_local_capture is not None):
                 checkpoint()                                    # a pending Cancel wins before any consent is shown
                 answer = self.confirm_local_capture(candidates)
+                presented.update(tuple(pair) for pair in candidates)    # recorded only once the step ran to its answer
                 checkpoint()                                    # ...and after it, before any more work
                 if isinstance(answer, LocalCaptureDecision):
                     approved_raw, excluded_raw = answer.approved, answer.excluded
@@ -310,7 +312,7 @@ class CreateBuildWorkflow:
             category = 32723 if 'ACTIVE_SKIN_UNAVAILABLE' in gaps else 32730 if 'SOFTWARE_INCOMPLETE' in gaps else 32731 if gaps & {
                 'PUBLIC_SETTING_UNREADABLE', 'PUBLIC_FILE_UNREADABLE', 'PRIVATE_SETTING_UNREADABLE',
                 'PRIVATE_RESOURCE_UNREADABLE'} else 32732
-            return CreateTerminal(category, failures=_failure_report(request, result),
+            return CreateTerminal(category, failures=_failure_report(request, result, presented),
                                   failure_total=_failure_total(result))
         if result.public_bundle is None or bool(result.private_overlay) != request.captures_private:
             return CreateTerminal(32732)
@@ -412,27 +414,31 @@ _FAILURE_ROW_LIMIT = 50
 _AFFECTED_LIMIT = 6
 
 
-def _failure_report(request, result):
+def _failure_report(request, result, presented=()):
     """Per-add-on failure rows ``(id, version, reason, detail, offer, graph, affected)``; never raises.
 
-    ``offer`` says whether this run actually offered to leave the package out ('offered': a demonstrably absent
-    original at the consent step) or not ('not_offered': Create has no exclusion for this kind of problem).
-    ``graph`` is the dependency-graph feasibility, worked out only for an offered package: 'possible', 'dependents'
-    (``affected`` would also be dropped), 'blocked' (the current skin needs it or nothing would be left) or 'unknown'.
+    ``offer`` keeps three things apart: 'presented' (this operation actually handed the exact id/version pair to the
+    consent step, where it can be approved or left out), 'eligible' (its original is proven absent, so Create could
+    offer it, but no choice was presented in this operation, e.g. no consent handler or a changed version after the
+    first pass) and 'not_eligible' (Create has no exclusion for this kind of problem). ``graph`` is the dependency-graph
+    feasibility, worked out only for a presented pair: 'possible', 'dependents' (``affected`` would also be dropped),
+    'blocked' (the current skin needs it or nothing would be left) or 'unknown'. Offer history is never inferred from
+    the result; it is the caller's per-operation record.
     Every identifier and version is validated here, whatever the producer supplied. Rows are bounded; the true count
     is ``_failure_total``."""
     rows = []
     try:
-        offered = {(safe_addon_id(i), safe_version(v)) for i, v in getattr(result, 'local_capture_candidates', ())}
+        eligible = {(safe_addon_id(i), safe_version(v)) for i, v in getattr(result, 'local_capture_candidates', ())}
+        shown = {(safe_addon_id(i), safe_version(v)): (i, v) for i, v in presented}
         for entry in tuple(getattr(result, 'artifact_failures', ()))[:_FAILURE_ROW_LIMIT]:
             addon_id, version, reason, detail = normalize_failure(*entry)
             graph, affected = 'n/a', ()
-            offer = 'offered' if (addon_id, version) in offered else 'not_offered'
-            if offer == 'offered':
+            offer = ('presented' if (addon_id, version) in shown
+                     else 'eligible' if (addon_id, version) in eligible else 'not_eligible')
+            if offer == 'presented':
                 graph = 'unknown'
                 try:
-                    plan = _exclusion_plan(request, result, tuple(i for i, v in getattr(result, 'local_capture_candidates', ())
-                                                                   if (safe_addon_id(i), safe_version(v)) == (addon_id, version)))
+                    plan = _exclusion_plan(request, result, (shown[(addon_id, version)][0],))
                     if plan is None:
                         graph = 'blocked'
                     elif plan[2]:

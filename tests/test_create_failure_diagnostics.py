@@ -263,16 +263,38 @@ class WorkflowReportTests(unittest.TestCase):
         parents = [("plugin.free", (), ()), ("plugin.parent", ("plugin.base",), ()), ("plugin.base", (), ()),
                    ("skin.demo", (), ()), ("plugin.net", (), ())]
         offered = [("plugin.free", "1.0.0"), ("plugin.base", "2.0.0"), ("skin.demo", "3.0.0")]
-        rows = {r[0]: r for r in _failure_report(request, self.result(failures, parents, offered))}
-        self.assertEqual(("offered", "possible", ()), rows["plugin.free"][4:])
-        self.assertEqual(("offered", "dependents", ("plugin.parent",)), rows["plugin.base"][4:])
-        self.assertEqual(("offered", "blocked", ()), rows["skin.demo"][4:])
-        self.assertEqual(("not_offered", "n/a", ()), rows["plugin.net"][4:])      # graph-possible, but Create never offers it
+        rows = {r[0]: r for r in _failure_report(request, self.result(failures, parents, offered), offered)}
+        self.assertEqual(("presented", "possible", ()), rows["plugin.free"][4:])
+        self.assertEqual(("presented", "dependents", ("plugin.parent",)), rows["plugin.base"][4:])
+        self.assertEqual(("presented", "blocked", ()), rows["skin.demo"][4:])
+        self.assertEqual(("not_eligible", "n/a", ()), rows["plugin.net"][4:])      # graph-possible, but Create never offers it
+
+    def test_eligibility_presentation_and_feasibility_are_separate(self):
+        request = self.request(("plugin.a", "plugin.keep"))
+        failures = [("plugin.a", "1.0.0", "NOT_IN_OFFICIAL_INDEX", ""), ("plugin.b", "1.0.0", "NOT_IN_OFFICIAL_INDEX", "")]
+        parents = [("plugin.a", (), ()), ("plugin.b", (), ()), ("plugin.keep", (), ())]
+        result = self.result(failures, parents, [("plugin.a", "1.0.0"), ("plugin.b", "1.0.0")])
+        rows = {r[0]: r[4:] for r in _failure_report(request, result, [("plugin.a", "1.0.0")])}
+        self.assertEqual(("presented", "possible", ()), rows["plugin.a"])
+        self.assertEqual(("eligible", "n/a", ()), rows["plugin.b"])           # eligible, never presented: no graph claim
+        rows = {r[0]: r[4] for r in _failure_report(request, result, ())}
+        self.assertEqual({"plugin.a": "eligible", "plugin.b": "eligible"}, rows)
+
+    def test_a_different_version_than_the_one_presented_is_not_presented(self):
+        request = self.request(("plugin.a",))
+        result = self.result([("plugin.a", "1.0.1", "NOT_IN_OFFICIAL_INDEX", "")], [("plugin.a", (), ())],
+                             [("plugin.a", "1.0.1")])
+        self.assertEqual("eligible", _failure_report(request, result, [("plugin.a", "1.0.0")])[0][4])
+
+    def test_a_presented_pair_that_later_fails_differently_stays_presented(self):
+        request = self.request(("plugin.a",))
+        result = self.result([("plugin.a", "1.0.0", "LOCAL_CAPTURE_REFUSED", "")], [("plugin.a", (), ())], [])
+        self.assertEqual("presented", _failure_report(request, result, [("plugin.a", "1.0.0")])[0][4])
 
     def test_nothing_is_offered_without_candidates(self):
         rows = _failure_report(self.request(("plugin.free",)),
                                self.result([("plugin.free", "1.0.0", "NETWORK", "")], [("plugin.free", (), ())]))
-        self.assertEqual("not_offered", rows[0][4])
+        self.assertEqual("not_eligible", rows[0][4])
 
     def test_malformed_producer_values_are_normalized_in_rows_and_dependents(self):
         request = self.request(("plugin.parent", "plugin x"))
@@ -292,7 +314,7 @@ class WorkflowReportTests(unittest.TestCase):
     def test_a_broken_report_never_raises(self):
         self.assertEqual((), _failure_report(None, None))
         rows = _failure_report(None, SimpleNamespace(artifact_failures=(("plugin.a", "1", "NETWORK", ""),)))
-        self.assertEqual("not_offered", rows[0][4])
+        self.assertEqual("not_eligible", rows[0][4])
         self.assertEqual(0, _failure_total(None))
 
 
@@ -307,10 +329,10 @@ class DialogTextTests(unittest.TestCase):
 
     def test_lines_name_each_add_on_version_reason_and_exclusion_state(self):
         dialogs, table = self.dialogs()
-        rows = [("plugin.a", "1.0.0", "CONTENT_MISMATCH", "", "not_offered", "n/a", ()),
-                ("plugin.b", "2.0.0", "NOT_IN_OFFICIAL_INDEX", "", "offered", "dependents", ("plugin.c",)),
-                ("skin.d", "3.0.0", "NOT_INSTALLED", "", "offered", "blocked", ()),
-                ("plugin.e", "4.0.0", "NOT_IN_OFFICIAL_INDEX", "", "offered", "possible", ())]
+        rows = [("plugin.a", "1.0.0", "CONTENT_MISMATCH", "", "not_eligible", "n/a", ()),
+                ("plugin.b", "2.0.0", "NOT_IN_OFFICIAL_INDEX", "", "presented", "dependents", ("plugin.c",)),
+                ("skin.d", "3.0.0", "NOT_INSTALLED", "", "presented", "blocked", ()),
+                ("plugin.e", "4.0.0", "NOT_IN_OFFICIAL_INDEX", "", "presented", "possible", ())]
         text = dialogs.failure_lines(rows)
         for expected in ("plugin.a 1.0.0", table[32946], "plugin.b 2.0.0", "plugin.c", "skin.d 3.0.0", table[32953],
                          table[32960], table[32958], table[32956]):
@@ -318,9 +340,16 @@ class DialogTextTests(unittest.TestCase):
         self.assertEqual(1, text.count(table[32960]))          # only the not-offered one
         self.assertNotIn("can be left out of a build", text)   # no implied available action
 
+    def test_an_eligible_but_unpresented_package_makes_no_offer_claim(self):
+        dialogs, table = self.dialogs()
+        text = dialogs.failure_lines([("plugin.a", "1.0.0", "NOT_IN_OFFICIAL_INDEX", "", "eligible", "n/a", ())])
+        self.assertIn(table[32966], text)
+        for forbidden in (32956, 32957, 32958, 32960):
+            self.assertNotIn(table[forbidden].split("%")[0], text)
+
     def test_55_failures_with_six_listed_report_49_more(self):
         dialogs, table = self.dialogs()
-        rows = [(f"plugin.n{i}", "1.0.0", "NETWORK", "", "not_offered", "n/a", ()) for i in range(50)]
+        rows = [(f"plugin.n{i}", "1.0.0", "NETWORK", "", "not_eligible", "n/a", ()) for i in range(50)]
         text = dialogs.failure_lines(rows, 55)
         self.assertIn("plugin.n5 ", text)
         self.assertNotIn("plugin.n6 ", text)
@@ -330,7 +359,7 @@ class DialogTextTests(unittest.TestCase):
 
     def test_malformed_rows_are_normalized_at_the_dialog(self):
         dialogs, table = self.dialogs()
-        text = dialogs.failure_lines([(f"bad {SECRET}", f"1 {SECRET}", "WEIRD", f"leak {SECRET}", "offered",
+        text = dialogs.failure_lines([(f"bad {SECRET}", f"1 {SECRET}", "WEIRD", f"leak {SECRET}", "presented",
                                        "dependents", (f"x {SECRET}",))])
         self.assertNotIn(SECRET, text)
         self.assertIn(table[32955], text)
@@ -368,11 +397,57 @@ class WorkflowEndToEndTests(unittest.TestCase):
         rows = {row[0]: row for row in terminal.failures}
         self.assertEqual("1.0.0", rows["plugin.demo"][1])
         self.assertEqual("NOT_IN_OFFICIAL_INDEX", rows["plugin.demo"][2])
-        self.assertEqual("offered", rows["plugin.demo"][4])
+        self.assertEqual("presented", rows["plugin.demo"][4])
         self.assertEqual(1, terminal.failure_total)
         mine = [m for m in logs if "addon_failure" in m and "addon=plugin.demo " in m]
         self.assertEqual(1, len(mine))
         self.assertIn("version=1.0.0 reason=NOT_IN_OFFICIAL_INDEX", mine[0])
+
+    def test_no_consent_handler_means_eligible_not_presented(self):
+        terminal, _ = self.run_create()
+        self.assertEqual("eligible", {r[0]: r for r in terminal.failures}["plugin.demo"][4])
+
+    def test_consent_presented_normally_marks_the_pair_presented_with_a_graph_verdict(self):
+        seen = []
+        self.base.workflow.confirm_local_capture = lambda candidates: seen.append(tuple(candidates)) or ()
+        terminal, _ = self.run_create()
+        row = {r[0]: r for r in terminal.failures}["plugin.demo"]
+        self.assertEqual([(("plugin.demo", "1.0.0"),)], seen)
+        self.assertEqual("presented", row[4])
+        self.assertIn(row[5], {"possible", "dependents", "blocked"})
+
+    def test_a_handler_that_raises_or_cancels_yields_no_failure_rows_and_no_offer_history(self):
+        from resources.lib.create_workflow import CreateCancelled
+
+        def boom(candidates):
+            raise RuntimeError(SECRET)
+        self.base.workflow.confirm_local_capture = boom
+        terminal, _ = self.run_create()
+        self.assertEqual((32732, ()), (terminal.string_id, terminal.failures))
+        def cancel(candidates):
+            raise CreateCancelled()
+        self.base.workflow.confirm_local_capture = cancel
+        terminal, _ = self.run_create()
+        self.assertEqual((32923, ()), (terminal.string_id, terminal.failures))
+        # nothing leaks into the next operation: with no handler the pair is only eligible
+        self.base.workflow.confirm_local_capture = None
+        terminal, _ = self.run_create()
+        self.assertEqual("eligible", {r[0]: r for r in terminal.failures}["plugin.demo"][4])
+
+    def test_second_pass_refusal_keeps_the_first_pass_presentation_and_nothing_carries_over(self):
+        from resources.lib.local_capture import LocalCaptureRefusal
+        backend = self.base.inventory
+
+        def refuse(addon_id, version):
+            raise LocalCaptureRefusal("installed add-on contains bytecode without shipped source")
+        backend.capture_installed_artifact = refuse
+        self.base.workflow.confirm_local_capture = lambda candidates: tuple(candidates)
+        terminal, _ = self.run_create()
+        row = {r[0]: r for r in terminal.failures}["plugin.demo"]
+        self.assertEqual(("LOCAL_CAPTURE_REFUSED", "presented"), (row[2], row[4]))
+        self.base.workflow.confirm_local_capture = None                          # the next operation starts clean
+        terminal, _ = self.run_create()
+        self.assertEqual("eligible", {r[0]: r for r in terminal.failures}["plugin.demo"][4])
 
     def test_the_dialog_path_lists_the_failure_and_the_overflow_count(self):
         self.base.workflow.confirm_local_capture = lambda candidates: ()
