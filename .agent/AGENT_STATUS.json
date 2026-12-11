@@ -1,6 +1,6 @@
 {
   "agent": "codex",
-  "active_agent": "claude",
+  "active_agent": "codex",
   "status": "idle",
   "task": "BM-ITEM4-AF3-NATIVE-BETA",
   "head": "da9da5988d9a67333d3e0b68fbac7cb99551ae28",
@@ -1580,8 +1580,8 @@
     }
   },
   "reason": null,
-  "last_commit": "3fe6f8f",
+  "last_commit": "e1ea4e7",
   "matrix_sha": "66b0fd8a123ef778b23ba42703937b07eefc4e6f",
   "next_agent": null,
-  "updated_at": "2026-11-23T20:19:53Z"
+  "updated_at": "2026-12-11T21:52:31Z"
 }
