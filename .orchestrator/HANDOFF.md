@@ -1,5 +1,9 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-10)
 
+## December 11 checkpoint — D-051: 0.1.6 PUBLISHED (authoritative)
+
+- Build Manager 0.1.6 is live: distribution `main` `e13177b06d00a0361d971feac353cd4a4faee9b5` (from `4744640`), ZIP SHA-256 `8ff901d6d69bc103a3b511e87e6ac141e622d48c7bc144c518126379ac16749d` verified from GitHub Pages. Outstanding: Eric's beta of Red Light on 0.1.6 (expect a local-copy consent instead of the generic refusal); native checks of the 0.1.4 prompts and the transfer-folder picker; retained operation `c0444651…` archival.
+
 ## December 11 checkpoint — D-049: 0.1.5 PUBLISHED (authoritative)
 
 - Build Manager 0.1.5 is live: distribution `main` `47446402b285eb43fd8654e5a6de46891f7b9a8b` (from `462287d`), ZIP SHA-256 `c0285c3538b92b988dad6e679ad77317cc9ff892db2375d2555ccbcc41362fa1` verified from GitHub Pages. Outstanding: native check of the Build Transfer Folder picker on Apple TV; earlier 0.1.4 native-exercise items unchanged.
