@@ -1,5 +1,6 @@
 """Native Export Build / Import Build actions and the post-Create export offer, against the real service and a
 simulated remote folder. The presentation layer only ever sees fixed strings, ids and exact names."""
+import os
 import re
 import unittest
 from pathlib import Path
@@ -48,7 +49,7 @@ class MenuTests(UiFixture):
     def test_export_then_import_through_the_main_menu(self):
         ui, dialog = self.ui(self.service, [6, 0, -1])
         ui.run()
-        self.assertEqual(1, len([p for p in self.fs.files if p.endswith(".buildmanager.zip")]))
+        self.assertEqual(1, len([n for n in os.listdir(self.folder) if n.endswith(".buildmanager.zip")]))
         heading, message = dialog.oks[0]
         stem = package_filename(self.entry.display_name, self.entry.build_version)[:-len(".buildmanager.zip")]
         self.assertRegex(message, re.escape(stem) + r" \([0-9a-f]{12}\)\.buildmanager\.zip")
@@ -72,10 +73,10 @@ class MenuTests(UiFixture):
             ui, dialog = self.ui(self.service, choices)
             ui.run()
             self.assertEqual(STRINGS[32974], dialog.oks[0][1])
-        self.assertEqual({}, self.fs.files)
+        self.assertEqual([], os.listdir(self.folder))
 
     def test_unreachable_folder_is_explained(self):
-        self.folder_value = "smb://nas/offline"
+        self.folder_value = str(self.tmp / "offline")
         ui, dialog = self.ui(self.service, [6, 0, -1])
         ui.run()
         self.assertEqual(STRINGS[32979], dialog.oks[0][1])
@@ -90,7 +91,9 @@ class MenuTests(UiFixture):
 
     def test_a_damaged_package_is_refused_with_nothing_imported(self):
         path = self.export().path
-        self.fs.files[path] = self.fs.files[path][: len(self.fs.files[path]) // 2]
+        data = self.read(path)
+        with open(path, "wb") as stream:
+            stream.write(data[: len(data) // 2])
         ui, dialog = self.ui(self.target, [7, 0, -1])
         ui.run()
         self.assertEqual(STRINGS[32985], dialog.oks[0][1])
@@ -125,6 +128,67 @@ class MenuTests(UiFixture):
         self.assertEqual(STRINGS[32990], dialog.oks[0][1])
 
 
+class SmbNfsExportTests(UiFixture):
+    """The saved folder is an smb:// or nfs:// share reached through Kodi: it can be imported from, never exported to."""
+
+    def setUp(self):
+        super().setUp()
+        from tests.kodi_vfs_fake import KodiFs
+        self.share = KodiFs(("smb://nas/builds",))
+        self.folder_value = "smb://nas/builds"
+        self.service = TransferService(self.source.library, self.source.artifacts, self.share,
+                                       lambda: self.folder_value, self.tmp / "work")
+        self.asked = []
+
+    def run_ui(self, confirm, picked, choices=(6, 0, -1)):
+        create_dialogs = SimpleNamespace(confirmation=lambda body, **kw: self.asked.append((body, kw)) or confirm)
+        browsed = []
+        ui, dialog = self.ui(self.service, list(choices), create_dialogs=create_dialogs,
+                             browse_folder=lambda heading: browsed.append(heading) or picked)
+        ui.run()
+        return dialog, browsed
+
+    def test_the_limitation_is_explained_and_nothing_touches_the_share(self):
+        dialog, browsed = self.run_ui(False, "")
+        self.assertEqual(STRINGS[32992], self.asked[0][0])
+        self.assertEqual((32970, 32993, 32988), (self.asked[0][1]["title_id"], self.asked[0][1]["affirmative_id"],
+                                                 self.asked[0][1]["negative_id"]))
+        self.assertEqual([], browsed)
+        self.assertEqual([], dialog.oks)
+        self.assertEqual({}, self.share.files)
+        self.assertEqual([], self.share.mutations)
+        self.assertEqual("smb://nas/builds", self.folder_value)
+
+    def test_a_local_folder_can_be_chosen_for_this_export_only(self):
+        dialog, browsed = self.run_ui(True, self.folder)
+        self.assertEqual([STRINGS[32994]], browsed)
+        self.assertEqual(1, len([n for n in os.listdir(self.folder) if n.endswith(".buildmanager.zip")]))
+        self.assertEqual(STRINGS[32995] % (self.entry.display_name, self.entry.build_version,
+                                           [n for n in os.listdir(self.folder)][0]), dialog.oks[0][1])
+        self.assertEqual("smb://nas/builds", self.folder_value)             # the saved setting is not changed
+        self.assertEqual({}, self.share.files)
+
+    def test_backing_out_of_the_local_chooser_does_nothing(self):
+        dialog, _ = self.run_ui(True, "")
+        self.assertEqual([], dialog.oks)
+        self.assertEqual([], os.listdir(self.folder))
+
+    def test_choosing_another_network_folder_is_refused_plainly(self):
+        dialog, _ = self.run_ui(True, "nfs://10.0.0.5/export/builds")
+        self.assertEqual(STRINGS[32996], dialog.oks[0][1])
+        self.assertEqual(1, len(self.asked))                                 # asked once; no loop
+        self.assertEqual([], os.listdir(self.folder))
+
+    def test_import_from_the_same_share_still_works(self):
+        data = self.package_bytes()
+        self.share.files["smb://nas/builds/Build 1.0.0.buildmanager.zip"] = data
+        target = TransferService(self.library_b, self.store_b, self.share, lambda: self.folder_value, self.tmp / "work")
+        ui, dialog = self.ui(target, [7, 0, -1])
+        ui.run()
+        self.assertEqual(1, len(self.library_b.list_builds()))
+        self.assertIn("It has not been installed or applied", dialog.oks[0][1])
+
+
 class OfferTests(UiFixture):
     def offer(self, answer, service=None):
         dialog = Dialog()
@@ -139,12 +203,12 @@ class OfferTests(UiFixture):
         asked, dialog = self.offer(True, self.service)
         self.assertEqual(1, len(asked))
         self.assertEqual((32970, 32970, 32988), (asked[0][1]["title_id"], asked[0][1]["affirmative_id"], asked[0][1]["negative_id"]))
-        self.assertEqual(1, len([p for p in self.fs.files if p.endswith(".buildmanager.zip")]))
+        self.assertEqual(1, len([n for n in os.listdir(self.folder) if n.endswith(".buildmanager.zip")]))
         self.assertIn("exported", dialog.oks[0][1])
 
     def test_declining_does_nothing(self):
         asked, dialog = self.offer(False, self.service)
-        self.assertEqual({}, self.fs.files)
+        self.assertEqual([], os.listdir(self.folder))
         self.assertEqual([], dialog.oks)
 
     def test_no_entry_or_no_provider_asks_nothing(self):

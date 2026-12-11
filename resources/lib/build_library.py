@@ -445,6 +445,45 @@ def _validate_bundle_structure(bundle):
     return manifest, frozen, loader
 
 
+def _assemble_bundle(raw, frozen_raw, read_file):
+    """The public bundle for prepared manifest/frozen JSON objects; package files come from ``read_file(relative)``."""
+    manifest = validate_manifest(raw)
+    frozen = FrozenBuildManifest.from_dict(frozen_raw)
+    required = set(frozen.configuration_packages)
+    for profile in manifest.device_profiles:
+        desired = resolve_manifest(manifest, profile)
+        if desired.config:
+            required.update(desired.config.packages)
+    packages = {}
+    if len(required) > PACKAGE_LIMIT:
+        raise _error()
+    total = 0
+    for pid in sorted(required):
+        validate_package_id(pid)
+        descriptor = read_file(pid + "/package.json")
+        if descriptor is None:
+            raise _error()
+        total += len(descriptor)
+        if total > BUNDLE_LIMIT // 2:
+            raise _error()
+        descriptor = _json(descriptor)
+        sources = {}
+
+        def read_source(name, pid=pid):
+            nonlocal total
+            data = read_file(pid + "/" + name)
+            if data is None:
+                raise _error()
+            total += len(data)
+            if total > BUNDLE_LIMIT // 2:
+                raise _error()
+            sources[name] = base64.b64encode(data).decode("ascii")
+            return data
+        _parse_descriptor(descriptor, package_id=pid, package_dir="", source_reader=read_source)
+        packages[pid] = {"descriptor": descriptor, "sources": sources}
+    return {"schema_version": 1, "manifest": raw, "frozen": frozen_raw, "packages": packages}
+
+
 class BuildLibrary:
     """Production data API. Explicit roots are for isolated callers/tests only."""
 
@@ -591,42 +630,44 @@ class BuildLibrary:
         """Read prepared public material once into one in-memory bundle (not yet validated as a whole)."""
         raw = _json(_read_path(manifest_path, FILE_LIMIT))
         frozen_raw = _json(_read_path(frozen_path, FILE_LIMIT))
-        manifest = validate_manifest(raw)
-        frozen = FrozenBuildManifest.from_dict(frozen_raw)
-        required = set(frozen.configuration_packages)
-        for profile in manifest.device_profiles:
-            desired = resolve_manifest(manifest, profile)
-            if desired.config:
-                required.update(desired.config.packages)
-        packages = {}
-        if len(required) > PACKAGE_LIMIT:
-            raise _error()
-        total = 0
-        if required:
-            with _directory(packages_root) as source_fd:
-                for pid in sorted(required):
-                    validate_package_id(pid)
-                    descriptor = _read_at(source_fd, pid + "/package.json", FILE_LIMIT)
-                    if descriptor is None:
-                        raise _error()
-                    total += len(descriptor)
-                    if total > BUNDLE_LIMIT // 2:
-                        raise _error()
-                    descriptor = _json(descriptor)
-                    sources = {}
-                    def read_source(name):
-                        nonlocal total
-                        data = _read_at(source_fd, pid + "/" + name, FILE_LIMIT)
-                        if data is None:
-                            raise _error()
-                        total += len(data)
-                        if total > BUNDLE_LIMIT // 2:
-                            raise _error()
-                        sources[name] = base64.b64encode(data).decode("ascii")
-                        return data
-                    _parse_descriptor(descriptor, package_id=pid, package_dir="", source_reader=read_source)
-                    packages[pid] = {"descriptor": descriptor, "sources": sources}
-        return {"schema_version": 1, "manifest": raw, "frozen": frozen_raw, "packages": packages}
+        with ExitStack() as stack:
+            opened = []
+
+            def read_file(relative):
+                if not opened:                                  # the packages root is opened only if anything is read
+                    opened.append(stack.enter_context(_directory(packages_root)))
+                return _read_at(opened[0], relative, FILE_LIMIT)
+            return _assemble_bundle(raw, frozen_raw, read_file)
+
+    @staticmethod
+    def assemble_public_bundle(manifest_bytes, frozen_bytes, read_file):
+        """One in-memory PUBLIC bundle from prepared bytes, touching no file (build transfer import).
+
+        ``read_file(relative)`` returns the bytes of ``<package id>/package.json`` or ``<package id>/<source name>``
+        (each at most ``FILE_LIMIT``) or None when absent. Not yet validated as a whole: see ``validate_public_bundle``."""
+        try:
+            return _assemble_bundle(_json(manifest_bytes), _json(frozen_bytes), read_file)
+        except (LibraryConflict, LibraryCompatibilityError):
+            raise
+        except Exception:
+            raise _error() from None
+
+    def validate_public_bundle(self, bundle):
+        """Validate one bundle object completely and return the ``LibraryEntry`` registering it would produce.
+
+        Exactly the validation and keying ``register_bundle`` performs, but nothing is read from or written to any
+        library: the caller can prove a build valid before it touches the real library or artifact store."""
+        try:
+            manifest, _, _ = _validate_bundle(bundle)
+            data = _encode(bundle)
+            if len(data) > BUNDLE_LIMIT:
+                raise _error()
+            return LibraryEntry(hashlib.sha256(data).hexdigest(), manifest.build.id, manifest.build.version,
+                                manifest.build.name, tuple(sorted(manifest.device_profiles)))
+        except (LibraryConflict, LibraryCompatibilityError):
+            raise
+        except Exception:
+            raise _error() from None
 
     def register_bundle(self, bundle):
         """Register one complete PUBLIC bundle object, validating exactly that object.

@@ -14,9 +14,24 @@ import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 
+from resources.lib.zip_guard import ZipMetadataError, inspect_zip
+
+MAX_PACKAGE_ENTRIES = 20000
+MAX_DIRECTORY_BYTES = 8 * 1024**2      # central-directory bytes a package may declare (D-052: checked before ZipFile)
+
 
 class AddonZipError(ValueError):
     pass
+
+
+def _open_archive(data):
+    """``zipfile.ZipFile`` over package bytes, but only after the archive's own end record and central directory
+    were checked against bounds: ``ZipFile`` itself allocates and loops according to what the archive claims."""
+    try:
+        inspect_zip(data, max_entries=MAX_PACKAGE_ENTRIES, max_directory_bytes=MAX_DIRECTORY_BYTES)
+    except ZipMetadataError:
+        raise AddonZipError("package ZIP metadata refused") from None
+    return zipfile.ZipFile(io.BytesIO(data))
 
 
 @dataclass(frozen=True)
@@ -77,7 +92,7 @@ def _validated(data, expected_addon_id, expected_version, tolerate_case):
             raise AddonZipError("package byte limit")
         if not isinstance(expected_addon_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}', expected_addon_id):
             raise AddonZipError("invalid expected package identity")
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
+        with _open_archive(data) as z:
             infos = z.infolist()
             if not 0 < len(infos) <= 20000 or sum(i.file_size for i in infos) > 512 * 1024**2:
                 raise AddonZipError("package entry/expanded byte limit")
@@ -210,7 +225,7 @@ def extract_package(data, addon_id, target, expected_version=None):
     package = validated_root(data, addon_id, expected_version)
     fd = _directory(target, create=True)
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
+        with _open_archive(data) as z:
             _write(z, package, fd)
     finally:
         os.close(fd)
@@ -283,7 +298,7 @@ def publish_package(data, addon_id, target, expected_version=None):
         fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
             identity = os.fstat(fd)
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
+            with _open_archive(data) as z:
                 _write(z, package, fd)
             # Pin the staged inode through publication, so a replaced stage
             # entry cannot be mistaken for the directory we just populated.

@@ -636,3 +636,4 @@ Task result addendum (WF-ITEM8-CONSOLIDATED-20261017): full host 3799/3801, only
 | claude | claude-sonnet-5-5 (effort low) | unavailable | BM-014-D045-REVIEW-CORRECTIONS | correction | hard | unavailable | unavailable | unavailable | ready for review | focused modules passed |
 
 | claude | claude-sonnet-5-5 (effort medium) | start=unknown | end=5-hour 27%, weekly 35% | delta=unknown | BM-D052-CORRECTION | correction | hard | ready for independent re-review | 18/28 new regression tests fail on baseline; adversarial suite added |
+| claude | claude-sonnet-5-5 (effort high) | start=5-hour 29%, weekly 35% | end=5-hour 45%, weekly 38% | delta=5-hour +16, weekly +3 | BM-D052-REMAINING-CORRECTIONS | correction | hard | ready for independent re-review | 3 blockers reproduced on 3b6a92b; new remaining suite 54 tests; 4181 related tests OK |

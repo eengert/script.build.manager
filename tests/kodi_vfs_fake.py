@@ -9,8 +9,13 @@ Verified against Kodi 21.x / master sources (see docs/BUILD_TRANSFER_VFS.md). Th
 * ``exists`` then act is never atomic.
 
 ``hooks`` lets a test run another actor at a precise point between two operations.
+
+Because of those semantics Build Manager never writes through the VFS: the production adapter has no write, rename or
+delete, and ``export_publisher`` refuses ``smb://``/``nfs://`` (``destination_unsupported``) and publishes local paths
+with real exclusive primitives. This fake keeps its Kodi-faithful ``write_owned``/``rename``/``delete`` only so that a
+test can prove they are NEVER invoked (``mutations``).
 """
-from resources.lib.build_transfer import TransferFs
+from resources.lib.build_transfer import LocalPublisher, TransferError, TransferFs, _local_target
 
 
 class KodiFs(TransferFs):
@@ -21,6 +26,7 @@ class KodiFs(TransferFs):
         self.after = {}                 # operation name -> callable(fs, result, *args) run after it
         self.ops = []                   # (operation, path[, path2])
         self.writes = []                # every path opened for write
+        self.mutations = []             # every write/rename/delete attempted: transfer must never cause any
         self.written_over = []          # paths opened for write while a file already existed there (silent clobber)
         self.fail_after = None
         self.truncate_to = None
@@ -75,8 +81,18 @@ class KodiFs(TransferFs):
         for i in range(0, len(view), 65536):
             yield bytes(view[i:i + 65536])
 
+    def export_publisher(self, folder):
+        """What ``XbmcVfsFs.export_publisher`` does: a URL is refused, a plain local path gets the real publisher."""
+        kind, local = _local_target(folder)
+        if kind == "network":
+            raise TransferError("destination_unsupported")
+        if kind != "local":
+            raise TransferError("destination_unavailable")
+        return LocalPublisher(local)
+
     def write_owned(self, path, chunks):
         """``xbmcvfs.File(path, "w")``: creates or silently truncates; the file is visible while being written."""
+        self.mutations.append(("write", path))
         self._run("write", path)
         self.writes.append(path)
         if path in self.files:
@@ -97,6 +113,7 @@ class KodiFs(TransferFs):
     write_new = write_owned             # the baseline's name for the same Kodi operation
 
     def rename(self, source, destination):
+        self.mutations.append(("rename", source, destination))
         self._run("rename", source, destination)
         if not self.rename_ok or source not in self.files:
             return False
@@ -104,6 +121,7 @@ class KodiFs(TransferFs):
         return self._after("rename", True, source, destination)
 
     def delete(self, path):
+        self.mutations.append(("delete", path))
         self._run("delete", path)
         if not self.delete_ok:
             return False

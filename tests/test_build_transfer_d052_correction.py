@@ -1,7 +1,9 @@
 """D-052 correction: one reproduction per independent-review blocker, written against the BASELINE first (each fails
 there) and kept as regression tests. Offline: no Kodi, no network, no real profile.
 
-1 export ownership   2 temporary storage   3 validated snapshot   4 artifact metadata   5 import recovery   6 memory
+3 validated snapshot   4 artifact metadata   5 import recovery   6 memory
+(1 export ownership and 2 temporary storage were reviewed again and are covered, with real filesystem primitives, in
+tests/test_build_transfer_d052_remaining.py; 3 ZIP memory boundary likewise.)
 """
 import gc
 import hashlib
@@ -21,19 +23,18 @@ from resources.lib.artifacts import ArtifactStore, ArtifactStoreError
 from resources.lib.build_library import BuildLibrary, LibraryError
 from resources.lib import build_transfer as bt
 from resources.lib.build_transfer import (
-    MANIFEST_NAME, SUFFIX, TransferError, XbmcVfsFs, export_build, import_package, list_packages, package_filename,
+    MANIFEST_NAME, SUFFIX, LocalFs, TransferError, XbmcVfsFs, export_build, import_package, list_packages,
+    package_filename,
 )
 from tests import test_create_workflow as cw
 from tests.kodi_vfs_fake import FakeXbmcvfs, KodiFs
-from tests.test_build_transfer import Fixture
+from tests.test_build_transfer import Fixture, SmbFixture
 
 TOKEN = re.compile(r" \([0-9a-f]{12}\)")
 
 
-class KodiFixture(Fixture):
-    def setUp(self):
-        super().setUp()
-        self.fs = KodiFs()
+class KodiFixture(SmbFixture):
+    """Exports go to a real local folder (the only place they can go); imports read from a simulated SMB share."""
 
     def foreign_build_package(self):
         """A complete, valid package of a different build that has the same name and version (hence the same name)."""
@@ -42,167 +43,10 @@ class KodiFixture(Fixture):
         self.addCleanup(other.doCleanups)
         other.clock.return_value = "2026-10-07T00:00:00Z"
         self.assertEqual(32736, other.execute().string_id)
-        scratch = KodiFs()
+        (self.tmp / "foreign-dest").mkdir(exist_ok=True)
         result = export_build(other.library, other.artifacts, other.library.list_builds()[0].entry_id,
-                              "smb://nas/builds", scratch, self.tmp / "work")
-        return bytes(scratch.files[result.path])
-
-
-# ---- 1. export ownership --------------------------------------------------------------------------------------------
-
-class ExportOwnershipTests(KodiFixture):
-    def test_a_foreign_file_that_appears_before_publication_is_never_replaced(self):
-        readable = self.folder + "/" + package_filename(self.entry.display_name, self.entry.build_version)
-        foreign = self.foreign_build_package()
-
-        def competitor(fs, source, destination):
-            fs.files.setdefault(readable, foreign)        # someone copies a different package in by hand, right now
-
-        self.fs.hooks["rename"] = competitor
-        result = self.export()
-        self.assertEqual(foreign, self.fs.files[readable])                          # untouched, byte for byte
-        self.assertNotEqual(readable, result.path)
-        self.assertTrue(self.fs.files[result.path])
-        self.assertEqual([], self.fs.written_over)                                  # nothing was ever clobbered
-
-    def test_a_foreign_file_that_appears_before_the_final_name_is_used_is_never_replaced(self):
-        """The competitor chooses the same readable name while our staging copy is being written."""
-        readable = self.folder + "/" + package_filename(self.entry.display_name, self.entry.build_version)
-        foreign = self.foreign_build_package()
-        self.fs.hooks["write"] = lambda fs, path: fs.files.setdefault(readable, foreign)
-        result = self.export()
-        self.assertEqual(foreign, self.fs.files[readable])
-        self.assertEqual([], self.fs.written_over)
-        self.assertEqual(self.package_listing_count(), 2)
-        self.assertTrue(self.fs.files[result.path])
-
-    def package_listing_count(self):
-        return len(list_packages(self.folder, self.fs))
-
-    def test_two_exports_racing_for_one_destination_both_survive_intact(self):
-        other_entry = self.entry
-        results = []
-
-        def second(fs, path):
-            if not results and not fs.hooks.get("busy"):
-                fs.hooks["busy"] = True
-                results.append(export_build(self.source.library, self.source.artifacts, other_entry.entry_id,
-                                            self.folder, fs, self.tmp / "work"))
-
-        self.fs.hooks["write"] = second
-        first = self.export()
-        self.assertEqual([], self.fs.written_over)
-        names = list_packages(self.folder, self.fs)
-        self.assertGreaterEqual(len(names), 1)
-        self.assertTrue(all(self.fs.files[self.folder + "/" + n] for n in names))
-        self.assertIn(first.filename, names)
-        self.assertEqual([], [p for p in self.fs.files if p.endswith(".partial")])
-        for name in names:                                                           # every listed file is whole
-            self.do_import_clean(self.folder + "/" + name)
-
-    def do_import_clean(self, path):
-        library = BuildLibrary(self.tmp / ("lib-" + hashlib.sha1(path.encode()).hexdigest()[:8]))
-        store = ArtifactStore(self.tmp / ("store-" + hashlib.sha1(path.encode()).hexdigest()[:8]))
-        return import_package(path, self.fs, library, store, self.tmp / "work")
-
-    def test_a_replaced_final_file_is_never_deleted_by_the_failure_path(self):
-        foreign = b"somebody else's replacement"
-
-        def replace_after(fs, result, source, destination):
-            fs.files[destination] = foreign               # another actor replaces the published file right after rename
-
-        self.fs.after["rename"] = replace_after
-        with self.assertRaises(TransferError):
-            self.export()
-        published = [p for p in self.fs.files if p.endswith(SUFFIX)]
-        self.assertEqual([foreign], [self.fs.files[p] for p in published])           # not deleted
-
-    def test_a_foreign_partial_file_is_never_touched(self):
-        target = self.folder + "/" + package_filename(self.entry.display_name, self.entry.build_version)
-        self.fs.files[target + ".partial"] = b"in progress somewhere else"
-        self.export()
-        self.assertEqual(b"in progress somewhere else", self.fs.files[target + ".partial"])
-
-    def test_production_adapter_only_writes_names_nobody_else_can_have_chosen(self):
-        vfs = FakeXbmcvfs(self.fs)
-        adapter = XbmcVfsFs(vfs)
-        result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id, self.folder, adapter,
-                              self.tmp / "work")
-        self.assertTrue(vfs.opened_for_write)
-        for path in vfs.opened_for_write:
-            self.assertRegex(path, TOKEN.pattern, "written names must carry an unguessable per-export token")
-        self.assertEqual([], self.fs.written_over)
-        self.assertRegex(result.filename, TOKEN.pattern)
-
-    def test_tokens_differ_between_exports_and_repeat_exports_are_still_recognised_as_identical(self):
-        first = self.export()
-        again = self.export()
-        self.assertEqual("written", first.status)
-        self.assertEqual(("identical", first.path), (again.status, again.path))
-        self.assertEqual(1, self.package_listing_count())
-
-
-# ---- 2. temporary storage ---------------------------------------------------------------------------------------------
-
-class TemporaryStorageTests(KodiFixture):
-    def runtime_root(self):
-        root = self.tmp / "install-root"
-        (root / "transfer-tmp").mkdir(parents=True)
-        return root
-
-    def test_service_creation_never_sweeps_other_operations_directories(self):
-        root = self.runtime_root()
-        live = root / "transfer-tmp" / "bm-import-LIVEOPERATION"
-        live.mkdir()
-        (live / "package.zip").write_bytes(b"another running operation")
-        addon = mock.Mock()
-        with mock.patch("resources.lib.frozen_install.default_frozen_install_root", return_value=str(root)), \
-                mock.patch("resources.lib.build_library.default_build_library", return_value=self.library_b), \
-                mock.patch.dict("sys.modules", {"xbmcvfs": FakeXbmcvfs(KodiFs())}):
-            bt.runtime_transfer_service(addon)
-        self.assertEqual(b"another running operation", (live / "package.zip").read_bytes())
-
-    def test_an_operation_cleans_up_only_its_own_directory(self):
-        work = self.tmp / "work"
-        neighbour = work / "bm-export-NEIGHBOUR"
-        neighbour.mkdir()
-        (neighbour / "package.zip").write_bytes(b"not ours")
-        self.export()
-        self.assertEqual(b"not ours", (neighbour / "package.zip").read_bytes())
-        self.assertEqual(["bm-export-NEIGHBOUR"], os.listdir(work))
-
-    def test_a_symlinked_temp_root_is_refused_before_any_work(self):
-        victim = self.tmp / "victim"
-        victim.mkdir()
-        (victim / "precious").write_bytes(b"keep")
-        link = self.tmp / "linked-work"
-        os.symlink(victim, link)
-        with self.assertRaises(TransferError):
-            export_build(self.source.library, self.source.artifacts, self.entry.entry_id, self.folder, self.fs, link)
-        self.assertEqual(["precious"], os.listdir(victim))
-        self.assertEqual({}, self.fs.files)
-
-    def test_the_operation_directory_is_never_followed_if_swapped_for_a_link(self):
-        victim = self.tmp / "victim2"
-        victim.mkdir()
-        (victim / "precious").write_bytes(b"keep")
-        work = self.tmp / "work"
-
-        def swap(fs, path):
-            for entry in list(work.iterdir()):
-                if entry.name.startswith("bm-export-"):
-                    for child in entry.iterdir():
-                        child.unlink()
-                    entry.rmdir()
-                    os.symlink(victim, entry)
-
-        self.fs.hooks["write"] = swap
-        with self.assertRaises(TransferError):
-            self.export()
-        self.assertEqual(["precious"], os.listdir(victim))                           # never followed, never emptied
-        self.assertEqual(b"keep", (victim / "precious").read_bytes())
-        for leftover in work.iterdir():
-            leftover.unlink()
+                              str(self.tmp / "foreign-dest"), self.local_fs, self.tmp / "work")
+        return self.local_fs_read(result.path)
 
 
 # ---- 3. validated snapshot -------------------------------------------------------------------------------------------------
@@ -446,8 +290,9 @@ class MemoryTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         (self.tmp / "work").mkdir()
-        self.fs = KodiFs()
-        self.folder = "smb://nas/builds"
+        (self.tmp / "dest").mkdir()
+        self.fs = LocalFs()
+        self.folder = str(self.tmp / "dest")
 
     def export(self):
         return export_build(self.source.library, self.source.artifacts, self.entry.entry_id, self.folder, self.fs,
@@ -462,7 +307,7 @@ class MemoryTests(unittest.TestCase):
                 self.export()
         self.assertEqual("too_large", caught.exception.code)
         self.assertEqual([], reads)                                                  # limits are enforced before buffering
-        self.assertEqual({}, self.fs.files)
+        self.assertEqual([], os.listdir(self.folder))
 
     def test_export_holds_at_most_one_artifact_at_a_time(self):
         gc.collect()

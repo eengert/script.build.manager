@@ -1,9 +1,10 @@
-# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-10)
+# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-11)
 
 ## December 11 checkpoint — D-052: 0.1.7 BUILD EXPORT/IMPORT IMPLEMENTED LOCALLY (not released)
 
 - Eric's real 0.1.6 Create Build (58 add-ons plus skin) succeeded. Export Build / Import Build, post-Create export offer and the `build_transfer` service are committed locally; awaiting Supervisor review. The Kodi VFS adapter (`XbmcVfsFs`) is verified only against simulations.
-- **D-052 correction (independent review NOT PASS; six blockers corrected locally, see DECISIONS.md and `docs/BUILD_TRANSFER_VFS.md`):** token-owned export names, no temp sweeps, single-read validated snapshot, bound artifact metadata, recoverable import, bounded memory. Awaiting re-review. Not exercised on real SMB/NFS.
+- **D-052 correction (independent review NOT PASS; six blockers corrected locally, see DECISIONS.md and `docs/BUILD_TRANSFER_VFS.md`):** single-read validated snapshot, bound artifact metadata and recoverable import (these three were independently ACCEPTED and are unchanged), plus the first-pass export-ownership, temp-sweep and memory work, which the re-review found insufficient.
+- **D-052 remaining corrections (re-review NOT PASS on three blockers; corrected locally, unreleased, awaiting re-review):** (1) export only where exclusivity is proved: local folders (incl. OS-mounted shares) via descriptor-held folder, `O_EXCL` staging, probed no-replace `link`/`RENAME_EXCL`/`RENAME_NOREPLACE`; direct `smb://`/`nfs://` export is NOT enabled (Kodi VFS `mkdir` reports EEXIST as success, `File(.., "w")` truncates, rename replaces) and is refused with `destination_unsupported`, the UI offers a one-time local export and never changes the saved setting; SMB/NFS import unchanged; (2) descriptor-anchored temp directories (`transfer_work.OwnedWork`), import validated in memory, uncertain directories preserved; (3) ZIP central-directory/entry-count bounds and explicit ZIP64 refusal before `zipfile` (`zip_guard`), in the package and in nested add-on ZIPs. Not exercised on real SMB/NFS, FAT or in Kodi. Decision for Eric/Supervisor: SMB/NFS export now needs a local export plus manual placement on the share.
 
 ## December 11 checkpoint — D-051: 0.1.6 PUBLISHED (authoritative)
 

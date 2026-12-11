@@ -22,113 +22,6 @@ from tests.kodi_vfs_fake import KodiFs
 from tests.test_build_transfer_d052_correction import Crash, KodiFixture
 
 
-def whole_packages(fs, folder):
-    """Every published package in the folder, each checked to be complete and importable-looking."""
-    result = {}
-    for name in list_packages(folder, fs):
-        data = bytes(fs.files[folder + "/" + name])
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            assert z.testzip() is None
-        result[name] = data
-    return result
-
-
-class ExportFaultInjection(KodiFixture):
-    def test_a_fault_at_every_single_filesystem_operation_is_safe(self):
-        foreign = {self.folder + "/other.txt": b"keep me", self.folder + "/x.buildmanager.zip.partial": b"nor me"}
-        baseline = KodiFs()
-        baseline.files.update(foreign)
-        self.fs = baseline
-        good = bytes(baseline.files[self.export().path])
-        total = baseline.op_count
-        self.assertGreater(total, 8)
-        survivors = 0
-        for fault in range(1, total + 2):
-            with self.subTest(fault=fault):
-                fs = KodiFs()
-                fs.files.update(foreign)
-                fs.fault_at = fault
-                try:
-                    result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id,
-                                          self.folder, fs, self.tmp / "work")
-                except TransferError as exc:
-                    self.assertIn(exc.code, {"write_failed", "destination_unavailable"})
-                    result = None
-                fs.fault_at = None                                  # inspection below must not be faulted
-                for path, data in foreign.items():
-                    self.assertEqual(data, fs.files[path], "a foreign file was changed")
-                leftovers = [p for p in fs.files if p.endswith(".partial") and p not in foreign]
-                published = whole_packages(fs, self.folder)         # anything visible as a package is complete
-                if result is not None:
-                    survivors += 1
-                    self.assertIn(result.filename, published)
-                else:
-                    # A failure after the rename (for example the confirming read-back) can leave the package that was
-                    # verified byte for byte immediately before it was published; it is never a partial or other bytes.
-                    self.assertTrue(all(d == good for d in published.values()))
-                self.assertEqual([], leftovers)
-                self.assertEqual([], fs.written_over)
-                self.assertEqual([], os.listdir(self.tmp / "work"))
-        self.assertGreater(survivors, 0)
-
-    def test_a_rename_that_worked_but_reported_failure_is_still_a_success(self):
-        real = self.fs.rename
-
-        def lying(source, destination):
-            real(source, destination)
-            return False
-
-        self.fs.rename = lying
-        result = self.export()
-        self.assertEqual("written", result.status)
-        self.assertEqual([], [p for p in self.fs.files if p.endswith(".partial")])
-        self.assertEqual(1, len(list_packages(self.folder, self.fs)))
-
-    def test_a_delete_that_fails_never_turns_a_failed_export_into_a_success(self):
-        self.fs.truncate_to = 1000
-        self.fs.delete_ok = False
-        with self.assertRaises(TransferError) as caught:
-            self.export()
-        self.assertEqual("write_failed", caught.exception.code)
-        self.assertEqual([], list_packages(self.folder, self.fs))           # the stray staging file is invisible
-
-    def test_a_killed_export_leaves_only_its_own_invisible_partial(self):
-        self.fs.hooks["rename"] = lambda fs, source, destination: (_ for _ in ()).throw(Crash())
-        with self.assertRaises(Crash):
-            self.export()
-        self.assertEqual([], list_packages(self.folder, self.fs))
-        self.assertEqual(1, len(self.fs.files))
-        self.fs.hooks.clear()
-        shutil.rmtree(self.tmp / "work", ignore_errors=True)
-        (self.tmp / "work").mkdir()
-        self.assertEqual("written", self.export().status)                  # and the next export just works
-
-
-class ConcurrentExports(KodiFixture):
-    def test_two_threads_exporting_the_same_build_at_once(self):
-        barrier = threading.Barrier(2, timeout=20)
-        self.fs.hooks["write"] = lambda fs, path: barrier.wait()
-        results, errors = [], []
-
-        def run():
-            try:
-                results.append(export_build(self.source.library, self.source.artifacts, self.entry.entry_id,
-                                            self.folder, self.fs, self.tmp / "work"))
-            except Exception as exc:                                       # noqa: BLE001
-                errors.append(exc)
-
-        threads = [threading.Thread(target=run) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(30)
-        self.assertEqual([], errors)
-        self.assertEqual(2, len(results))
-        self.assertEqual({r.filename for r in results}, set(whole_packages(self.fs, self.folder)))
-        self.assertEqual([], self.fs.written_over)
-        self.assertEqual([], [p for p in self.fs.files if p.endswith(".partial")])
-
-
 class DiskXbmcvfs:
     """``xbmcvfs`` over a real directory tree, with Kodi's real semantics: ``File(.., "w")`` truncates, rename replaces."""
 
@@ -204,6 +97,8 @@ class DiskXbmcvfs:
 
 
 class ProductionAdapterOnRealFiles(KodiFixture):
+    """The production adapter reads (and imports) through Kodi VFS; it has no write, rename or delete at all."""
+
     def setUp(self):
         super().setUp()
         self.share = self.tmp / "share"
@@ -211,69 +106,34 @@ class ProductionAdapterOnRealFiles(KodiFixture):
         self.vfs = DiskXbmcvfs({"smb://nas/builds": str(self.share)})
         self.adapter = XbmcVfsFs(self.vfs)
 
-    def exported(self):
-        return export_build(self.source.library, self.source.artifacts, self.entry.entry_id, self.folder, self.adapter,
-                            self.tmp / "work")
-
-    def test_round_trip_through_the_production_adapter_on_a_real_directory(self):
-        result = self.exported()
-        self.assertEqual([result.filename], sorted(os.listdir(self.share)))
-        imported = import_package(result.path, self.adapter, self.library_b, self.store_b, self.tmp / "work")
+    def test_import_through_the_production_adapter_on_a_real_directory(self):
+        data = self.package_bytes()
+        (self.share / "Build 1.0.0.buildmanager.zip").write_bytes(data)
+        self.assertEqual(["Build 1.0.0.buildmanager.zip"], list_packages("smb://nas/builds", self.adapter))
+        imported = import_package("smb://nas/builds/Build 1.0.0.buildmanager.zip", self.adapter, self.library_b,
+                                  self.store_b, self.tmp / "work")
         self.assertEqual("imported", imported.status)
-        self.assertEqual(("identical", result.path), (self.exported().status, result.path))
+        self.assertEqual(data, (self.share / "Build 1.0.0.buildmanager.zip").read_bytes())      # source untouched
 
-    def test_a_foreign_file_with_the_readable_name_survives_on_a_real_directory(self):
-        readable = bt.package_filename(self.entry.display_name, self.entry.build_version)
-        (self.share / readable).write_bytes(b"foreign")
-        self.exported()
-        self.assertEqual(b"foreign", (self.share / readable).read_bytes())
-        self.assertEqual(2, len(os.listdir(self.share)))
+    def test_the_adapter_cannot_write_at_all(self):
+        for name in ("write_owned", "rename", "delete"):
+            self.assertFalse(hasattr(self.adapter, name), name)
 
-    def test_a_failed_open_for_write_is_caught_not_trusted(self):
-        class Refusing(DiskXbmcvfs):
-            def File(self, path, mode="r"):
-                if mode == "w":
-                    self.mapping = {"smb://nas/builds": str(self.share / "does-not-exist")}
-                return super().File(path, mode)
-        vfs = Refusing({"smb://nas/builds": str(self.share)})
-        vfs.share = self.share
+    def test_export_through_the_adapter_refuses_the_share_and_never_touches_it(self):
+        (self.share / "precious.buildmanager.zip").write_bytes(b"keep")
         with self.assertRaises(TransferError) as caught:
-            export_build(self.source.library, self.source.artifacts, self.entry.entry_id, self.folder,
-                         XbmcVfsFs(vfs), self.tmp / "work")
-        self.assertEqual("write_failed", caught.exception.code)
-        self.assertEqual([], os.listdir(self.share))
+            export_build(self.source.library, self.source.artifacts, self.entry.entry_id, "smb://nas/builds",
+                         self.adapter, self.tmp / "work")
+        self.assertEqual("destination_unsupported", caught.exception.code)
+        self.assertEqual(["precious.buildmanager.zip"], os.listdir(self.share))
+        self.assertEqual(b"keep", (self.share / "precious.buildmanager.zip").read_bytes())
+        self.assertEqual([], os.listdir(self.tmp / "work"))
 
-    def test_two_real_threads_exporting_to_one_real_directory(self):
-        barrier = threading.Barrier(2, timeout=20)
-        real_file = self.vfs.File
-
-        def gated(path, mode="r"):
-            if mode == "w":
-                try:
-                    barrier.wait()
-                except threading.BrokenBarrierError:
-                    pass
-            return real_file(path, mode)
-
-        self.vfs.File = gated
-        errors, results = [], []
-
-        def run():
-            try:
-                results.append(self.exported())
-            except Exception as exc:                                       # noqa: BLE001
-                errors.append(exc)
-
-        threads = [threading.Thread(target=run) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(30)
-        self.assertEqual([], errors)
-        names = sorted(os.listdir(self.share))
-        self.assertEqual(2, len(names))
-        self.assertTrue(all(n.endswith(SUFFIX) for n in names))
-        self.assertEqual(1, len({hashlib.sha256((self.share / n).read_bytes()).hexdigest() for n in names}))
+    def test_export_through_the_adapter_to_a_local_path_uses_the_exclusive_publisher(self):
+        result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id, self.local_folder,
+                              self.adapter, self.tmp / "work")
+        self.assertEqual("written", result.status)
+        self.assertEqual([result.filename], os.listdir(self.local_folder))
 
 
 class ImportKillsAndRaces(KodiFixture):
@@ -326,16 +186,10 @@ class ImportKillsAndRaces(KodiFixture):
         real = bl._atomic
         calls = {"n": 0}
 
-        def killer(fd, name, data):
-            if name == "registry.json" and self.library_b.root in repr(os.readlink(f"/dev/fd/{fd}") if os.path.exists("/dev/fd") else ""):
-                raise Crash()
-            return real(fd, name, data)
-
-        # Kill the real library's registry write (the scratch library registers first, under another root).
-        def targeted(fd, name, data):
+        def targeted(fd, name, data):                                        # kill the real library's registry write
             if name == "registry.json":
                 calls["n"] += 1
-                if calls["n"] == 2:                                          # 1 = scratch library, 2 = the real one
+                if calls["n"] == 1:
                     raise Crash()
             return real(fd, name, data)
 

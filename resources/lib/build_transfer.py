@@ -6,15 +6,18 @@ inputs ``BuildLibrary.register`` takes) and ``artifacts/<sha256>.zip`` (every ex
 to). Nothing private can be in it: it is made only from the already validated public bundle and the content-addressed
 artifact store, never from the private overlay store, settings or credentials.
 
-Import never trusts a package. It is copied to a local temporary file, every member is bounded and hash-checked,
-extraction goes only to a fresh owned staging directory, a scratch library proves the whole build validates, every
-artifact record is bound to the frozen manifest, and only then are artifacts stored and the build registered, in that
-order. Nothing is installed, selected or applied.
+Import never trusts a package. It is copied to a local file inside an operation-private directory held by descriptor,
+the ZIP's own end record and central directory are bounded BEFORE ``zipfile`` sees it (ZIP64 is refused), every member
+is bounded and hash-checked, configuration is held in memory and add-on packages go only to descriptor-anchored
+staging files, the whole build is proven valid in memory, every artifact record is bound to the frozen manifest, and
+only then are artifacts stored and the build registered, in that order. Nothing is installed, selected or applied.
 
-Destination folders (local, SMB, NFS) are reached only through an injected file-system object (Kodi VFS in production).
-Kodi's VFS offers no exclusive create and no no-replace rename (docs/BUILD_TRANSFER_VFS.md), so nothing here ever
-relies on either: every name this module writes carries a fresh unguessable token, hence is owned by construction, and
-only names that carry the operation's own token are ever replaced-onto or deleted.
+Export writes only where exclusivity can be proved (D-052 remaining corrections, docs/BUILD_TRANSFER_VFS.md): a local
+folder, including a share the operating system itself mounted, is held by descriptor, written with ``O_EXCL`` and
+published by a no-replace operation that a probe has proved in that very folder (``local_publish``). Kodi's VFS (the
+``smb://`` and ``nfs://`` sources) offers no exclusive create, no exclusive directory reservation and no no-replace
+rename, so export to such a destination is refused (``destination_unsupported``) rather than risked; import from it
+is unchanged. Nothing in this module ever overwrites, truncates or deletes a file it did not create.
 
 Resource bounds: aggregate limits are enforced from declared sizes before any artifact is buffered, and at most one
 artifact (itself capped) is held in memory at a time, in both directions.
@@ -22,26 +25,29 @@ artifact (itself capped) is held in memory at a time, in both directions.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
+import io
 import json
 import os
 import re
-import secrets
-import shutil
 import stat
-import tempfile
-import time
 import unicodedata
 import zipfile
 import zlib
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
 from resources.lib.artifacts import ArtifactStore, ArtifactError, validate_addon_zip
-from resources.lib.build_library import BuildLibrary, LibraryConflict, LibraryError
+from resources.lib.build_library import BUNDLE_LIMIT, FILE_LIMIT, BuildLibrary, LibraryConflict, LibraryError
 from resources.lib.frozen import FrozenBuildManifest
 from resources.lib.local_capture import LOCAL_CAPTURE_SOURCES
+from resources.lib.local_publish import LocalFolder, PublishedButUnverified, PublishFailed, PublishUnsupported
+from resources.lib.transfer_work import OwnedWork, WorkError
+from resources.lib.zip_guard import ZipMetadataError, inspect_zip
 
 FORMAT = "script.build.manager/build-package"
 FORMAT_VERSION = 1
@@ -56,6 +62,8 @@ MAX_ARTIFACT_BYTES = 100 * 1024 * 1024       # the ceiling validate_addon_zip it
 MAX_IDENTICAL_SCAN = 25
 MAX_TOTAL_BYTES = 2048 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_DIRECTORY_BYTES = 2 * 1024 * 1024        # central-directory bytes a package may declare (4000 members need ~0.5 MiB)
+MAX_CONFIG_MEMBER_BYTES = FILE_LIMIT         # build definition / configuration members are held in memory
 MAX_DEPTH = 8
 MAX_RATIO = 500
 CHUNK = 1024 * 1024
@@ -70,7 +78,7 @@ class TransferError(Exception):
 
     CODES = frozenset({
         "not_found", "incomplete_build", "invalid_package", "conflict", "destination_missing",
-        "destination_unavailable", "write_failed", "read_failed", "too_large", "internal",
+        "destination_unavailable", "destination_unsupported", "write_failed", "read_failed", "too_large", "internal",
     })
 
     def __init__(self, code):
@@ -101,59 +109,34 @@ def package_filename(name, version):
 
 # ---- owned temporary storage ------------------------------------------------------------------------------------------
 
-class _OwnedWork:
-    """One operation's private working directory, and nothing else.
+@contextmanager
+def _work(tmp_root, prefix):
+    """One operation's private, descriptor-anchored directory (``transfer_work.OwnedWork``); refusals are ``internal``.
 
-    ``tmp_root`` must be a real directory (never a link). The directory is created fresh with ``mkdtemp`` and its
-    identity is recorded; on exit it is removed only if it is still exactly that directory, directly inside
-    ``tmp_root``. Nothing else under ``tmp_root`` (another operation's directory, leftovers of a crashed run) is ever
-    listed, swept or removed."""
-
-    def __init__(self, tmp_root, prefix):
-        self.root, self.prefix, self.path, self._identity = os.fspath(tmp_root), prefix, None, None
-
-    def __enter__(self):
-        try:
-            info = os.lstat(self.root)
-        except OSError:
-            raise TransferError("internal") from None
-        if not os.path.isabs(self.root) or not stat.S_ISDIR(info.st_mode):      # lstat: a link is refused here
-            raise TransferError("internal")
-        try:
-            path = tempfile.mkdtemp(prefix=self.prefix, dir=self.root)
-            made = os.lstat(path)
-        except OSError:
-            raise TransferError("internal") from None
-        self.path, self._identity = path, (made.st_dev, made.st_ino)
-        if not stat.S_ISDIR(made.st_mode) or os.path.dirname(path) != self.root.rstrip("/"):
-            self._remove()
-            raise TransferError("internal")
-        return path
-
-    def __exit__(self, *_exc):
-        self._remove()
-        return False
-
-    def _remove(self):
-        if self.path is None:
-            return
-        try:
-            info = os.lstat(self.path)
-        except OSError:
-            return
-        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == self._identity:
-            shutil.rmtree(self.path, ignore_errors=True)
-        # else: whatever is there now is not the directory this operation made; it is left untouched
+    ``tmp_root`` must be an absolute path to a real directory (a link is refused). Nothing but what this operation
+    created is ever removed, and anything not provably its own is preserved; there is no sweep of other directories."""
+    owned = OwnedWork(tmp_root, prefix)
+    try:
+        entered = owned.__enter__()
+    except WorkError:
+        raise TransferError("internal") from None
+    try:
+        yield entered
+    except WorkError:
+        raise TransferError("internal") from None
+    finally:
+        owned.cleanup()
 
 
 # ---- file system abstraction ---------------------------------------------------------------------------------------
 
 class TransferFs:
-    """What transfer needs from a folder, local or remote. Paths are plain strings; Kodi VFS in production.
+    """What transfer needs to READ and LIST a folder, local or remote. Paths are plain strings.
 
-    The contract is deliberately the weakest one Kodi VFS really provides (docs/BUILD_TRANSFER_VFS.md): ``write_owned``
-    creates OR silently truncates, ``rename`` may replace an existing destination, nothing is atomic across calls and
-    a partially written file is visible to others. Callers therefore only ever pass names they own by construction."""
+    Nothing here writes. Kodi VFS offers no exclusive create, no exclusive directory reservation and no no-replace
+    rename (docs/BUILD_TRANSFER_VFS.md), so writing is a separate, stricter contract: ``export_publisher`` returns an
+    object that can publish exclusively, or raises ``TransferError`` (``destination_unsupported`` for destinations that
+    cannot prove it). Listings and reads are only ever hints and never decide what is overwritten or deleted."""
 
     def join(self, folder, name):
         return folder.rstrip("/") + "/" + name
@@ -163,17 +146,69 @@ class TransferFs:
     def listdir(self, path): raise NotImplementedError          # -> (directories, files)
     def size(self, path): raise NotImplementedError             # -> int or None when unknown
     def read_chunks(self, path): raise NotImplementedError      # iterator of bytes
-    def write_owned(self, path, chunks): raise NotImplementedError   # create-or-truncate ``path``; raises OSError
-    def rename(self, source, destination): raise NotImplementedError  # -> bool; may replace ``destination``
-    def delete(self, path): raise NotImplementedError           # -> bool
+    def export_publisher(self, folder): raise NotImplementedError   # -> context manager with ``publish``
+
+
+_UNAVAILABLE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ESTALE, errno.ETIMEDOUT, errno.EHOSTDOWN, errno.ENETDOWN,
+                          errno.ENETUNREACH, errno.ENXIO, errno.ELOOP, errno.ENAMETOOLONG})
+
+
+class LocalPublisher:
+    """Exclusive, no-replace export into one local folder (``local_publish``), with transfer error codes.
+
+    ``with publisher:`` opens the folder by descriptor and PROVES, with throw-away files, that publication in that folder
+    cannot replace an existing name; a folder that cannot prove it raises ``destination_unsupported`` and nothing of the
+    export has been built or written."""
+
+    def __init__(self, path):
+        self.path, self._folder = path, None
+
+    def __enter__(self):
+        folder = LocalFolder(self.path)
+        try:
+            folder.__enter__()
+        except PublishUnsupported:
+            raise TransferError("destination_unsupported") from None
+        except OSError as exc:
+            raise TransferError("destination_unavailable" if exc.errno in _UNAVAILABLE else "write_failed") from None
+        self._folder = folder
+        return self
+
+    def __exit__(self, *_exc):
+        if self._folder is not None:
+            self._folder.__exit__(None, None, None)
+            self._folder = None
+        return False
+
+    def publish(self, stem, source, digest, size):
+        try:
+            return self._folder.publish(stem, SUFFIX, source, digest, size)
+        except (PublishFailed, PublishedButUnverified, OSError):
+            raise TransferError("write_failed") from None
+
+
+def _local_target(folder, vfs=None):
+    """``("local", path)`` for a plain absolute path (or ``special://`` that translates to one), ``("network", None)``
+    for any other URL (``smb://``, ``nfs://``...), ``("invalid", None)`` otherwise."""
+    text = folder.strip()
+    if text.lower().startswith("special://"):
+        try:
+            text = vfs.translatePath(text) if vfs is not None else ""
+        except Exception:
+            return "invalid", None
+        if not isinstance(text, str) or "://" in text or not os.path.isabs(text):
+            return "invalid", None
+        return "local", text
+    if "://" in text:
+        return "network", None
+    return ("local", text) if os.path.isabs(text) else ("invalid", None)
 
 
 class XbmcVfsFs(TransferFs):
-    """Production adapter over ``xbmcvfs``: special://, smb://, nfs:// and plain local paths alike.
+    """Production adapter over ``xbmcvfs``: reads and lists ``special://``, ``smb://``, ``nfs://`` and plain paths.
 
-    Only what Kodi really offers is used: ``File(path, "w")`` (which truncates an existing file, never fails
-    exclusively, and does not raise when the open itself fails: a failed open shows as a failed write and is caught
-    by the caller's read-back), ``rename`` and ``delete``."""
+    It has no write, rename or delete at all. Export goes through ``export_publisher``: only a local folder qualifies,
+    through ``local_publish``; ``smb://``/``nfs://`` are ``destination_unsupported``."""
 
     def __init__(self, vfs=None):
         if vfs is None:
@@ -208,22 +243,49 @@ class XbmcVfsFs(TransferFs):
         finally:
             handle.close()
 
-    def write_owned(self, path, chunks):
-        handle = self.vfs.File(path, "w")
-        ok = True
+    def export_publisher(self, folder):
+        kind, local = _local_target(folder, self.vfs)
+        if kind == "network":
+            raise TransferError("destination_unsupported")
+        if kind != "local":
+            raise TransferError("destination_unavailable")
+        return LocalPublisher(local)
+
+
+class LocalFs(TransferFs):
+    """Plain operating-system paths (a real directory, or a share the OS mounted), read and written with real
+    primitives: used wherever Kodi's VFS is not needed, and by the tests."""
+
+    def isdir(self, path):
+        return os.path.isdir(path)
+
+    def exists(self, path):
+        return os.path.lexists(path)
+
+    def listdir(self, path):
+        directories, files = [], []
+        for name in os.listdir(path):
+            (directories if os.path.isdir(os.path.join(path, name)) else files).append(name)
+        return directories, files
+
+    def size(self, path):
         try:
-            for chunk in chunks:
-                ok = handle.write(bytearray(chunk)) is not False and ok
-        finally:
-            handle.close()
-        if not ok:
-            raise OSError("write failed")
+            return os.stat(path).st_size
+        except OSError:
+            return None
 
-    def rename(self, source, destination):
-        return bool(self.vfs.rename(source, destination))
+    def read_chunks(self, path):
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(CHUNK), b""):
+                yield chunk
 
-    def delete(self, path):
-        return bool(self.vfs.delete(path))
+    def export_publisher(self, folder):
+        kind, local = _local_target(folder)
+        if kind == "network":
+            raise TransferError("destination_unsupported")
+        if kind != "local":
+            raise TransferError("destination_unavailable")
+        return LocalPublisher(local)
 
 
 # ---- export ------------------------------------------------------------------------------------------------------
@@ -272,8 +334,9 @@ class PackageInfo:
     size: int
 
 
-def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, out_path: str) -> PackageInfo:
-    """Write the export package for one registered build to ``out_path`` (a new local file).
+def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, out) -> PackageInfo:
+    """Write the export package for one registered build to ``out``: a new local path, or an open, empty, seekable
+    binary stream (the descriptor-anchored working file in production; the caller keeps ownership of a stream).
 
     Raises ``TransferError`` (``not_found``, ``incomplete_build``, ``too_large``, ``write_failed``). Deterministic: the
     same build and artifacts give identical bytes.
@@ -281,6 +344,13 @@ def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, ou
     One validated snapshot: the build is read once (key verified, fully validated) and everything exported is taken
     from that object. Artifact metadata is bound and aggregate limits are enforced from declared sizes BEFORE any
     artifact is read; artifacts are then streamed one at a time (each read, digest-verified, validated, written, dropped)."""
+    if isinstance(out, (str, os.PathLike)):
+        try:
+            stream = open(out, "x+b")
+        except OSError:
+            raise TransferError("write_failed") from None
+        with stream:
+            return write_package(library, store, entry_id, stream)
     try:
         bundle = library.public_bundle(entry_id)
         if _sha(_canonical(bundle)) != entry_id:                    # the snapshot itself, not the file it came from
@@ -337,7 +407,7 @@ def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, ou
                        "filename": meta.filename, "source": meta.source} for sha, (_n, meta) in sorted(planned.items())],
     }
     try:
-        with zipfile.ZipFile(out_path, "x") as archive:
+        with zipfile.ZipFile(out, "w") as archive:
             _add(archive, MANIFEST_NAME, _canonical(index))
             for name, data in sorted(entries.items()):
                 _add(archive, name, data)
@@ -356,18 +426,24 @@ def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, ou
         raise TransferError("incomplete_build") from None
     except OSError:
         raise TransferError("write_failed") from None
-    digest, size = _file_sha(out_path), os.path.getsize(out_path)
+    try:
+        digest, size = _stream_sha(out)
+    except OSError:
+        raise TransferError("write_failed") from None
     if size > MAX_PACKAGE_BYTES:
         raise TransferError("too_large")
     return PackageInfo(identity[2], identity[1], local_copies, digest, size)
 
 
-def _file_sha(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(CHUNK), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _stream_sha(stream):
+    """SHA-256 and size of everything in ``stream`` (read from the start); the position is left at the end."""
+    stream.flush()
+    stream.seek(0)
+    digest, total = hashlib.sha256(), 0
+    for chunk in iter(lambda: stream.read(CHUNK), b""):
+        digest.update(chunk)
+        total += len(chunk)
+    return digest.hexdigest(), total
 
 
 def _fs_sha(fs, path):
@@ -376,18 +452,6 @@ def _fs_sha(fs, path):
         digest.update(chunk)
         total += len(chunk)
     return digest.hexdigest(), total
-
-
-def _verified_local_chunks(path, digest, size):
-    """Stream the measured local package; a file that is not exactly what was measured aborts the upload."""
-    hasher, total = hashlib.sha256(), 0
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(CHUNK), b""):
-            hasher.update(chunk)
-            total += len(chunk)
-            yield chunk
-    if (hasher.hexdigest(), total) != (digest, size):
-        raise OSError("local package changed after it was measured")
 
 
 @dataclass(frozen=True)
@@ -403,10 +467,6 @@ class ExportResult:
 def _listed_name(item):
     text = item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item)
     return text.rstrip("/").rsplit("/", 1)[-1]
-
-
-class _Unverified(Exception):
-    """The published file is not what was verified immediately before it was published."""
 
 
 def _find_identical(fs, folder, stem, digest, size):
@@ -431,78 +491,38 @@ def _find_identical(fs, folder, stem, digest, size):
 
 
 def export_build(library, store, entry_id, folder, fs: TransferFs, tmp_root) -> ExportResult:
-    """Export one build into ``folder``; never touches a file this call did not create.
+    """Export one build into ``folder``; never overwrites, truncates or deletes a file this call did not create.
 
-    Kodi VFS has no exclusive create and no no-replace rename, so check-then-write and check-then-rename cannot be
-    made safe. Instead both names this call writes (``<stem> (<token>).buildmanager.zip.partial`` and its final name)
-    carry a fresh random 48-bit token: nobody else can have chosen them, so creating, replacing-onto and deleting them
-    is safe by construction. An identical earlier export is found by a read-only scan and reported as such. The copy
-    is written under the ``.partial`` name, read back and compared, then renamed; a package never appears half
-    written. A published file that no longer matches what was verified is never deleted (it may not be ours any more)."""
+    The destination must be able to PROVE exclusivity (``fs.export_publisher``, see ``local_publish``): a local folder
+    held by descriptor in which a probe has shown that publication refuses an existing name. ``smb://``/``nfs://``
+    destinations (Kodi VFS: no exclusive create, no exclusive directory reservation, no no-replace rename) and folders
+    that cannot prove it raise ``destination_unsupported`` BEFORE any package is built or any byte is written.
+
+    The package is built in an operation-private, descriptor-anchored working file, then copied into a staging file
+    created with ``O_EXCL`` in the destination, verified through the descriptor that wrote it, and published by a
+    no-replace operation, so a name somebody else holds is never touched (another is tried). An identical earlier
+    export is found by a read-only scan and reported as such."""
     if not isinstance(folder, str) or not folder.strip():
         raise TransferError("destination_missing")
+    folder = folder.strip()
     try:
-        if not fs.isdir(folder):
-            raise TransferError("destination_unavailable")
+        publisher = fs.export_publisher(folder)
     except TransferError:
         raise
     except Exception:
         raise TransferError("destination_unavailable") from None
-    with _OwnedWork(tmp_root, "bm-export-") as work:
-        local = os.path.join(work, "package.zip")
-        package = write_package(library, store, entry_id, local)
-        stem = package_filename(package.name, package.version)[:-len(SUFFIX)]
-        earlier = _find_identical(fs, folder, stem, package.sha256, package.size)
-        if earlier is not None:
-            return ExportResult(earlier[0], earlier[1], "identical", package.name, package.version,
+    with publisher:
+        with _work(tmp_root, "bm-export-") as work:
+            with work.create_file(("package.zip",)) as stream:
+                package = write_package(library, store, entry_id, stream)
+                stem = package_filename(package.name, package.version)[:-len(SUFFIX)]
+                earlier = _find_identical(fs, folder, stem, package.sha256, package.size)
+                if earlier is not None:
+                    return ExportResult(earlier[0], earlier[1], "identical", package.name, package.version,
+                                        package.local_copies)
+                name = publisher.publish(stem, stream, package.sha256, package.size)
+            return ExportResult(name, fs.join(folder, name), "written", package.name, package.version,
                                 package.local_copies)
-        for _attempt in range(5):
-            candidate = f"{stem} ({secrets.token_hex(6)}){SUFFIX}"
-            final = fs.join(folder, candidate)
-            partial = final + PARTIAL_SUFFIX
-            try:
-                taken = fs.exists(final) or fs.exists(partial)
-            except Exception:
-                raise TransferError("destination_unavailable") from None
-            if not taken:
-                break
-        else:
-            raise TransferError("conflict")
-        published = False
-        try:
-            fs.write_owned(partial, _verified_local_chunks(local, package.sha256, package.size))
-            if _fs_sha(fs, partial) != (package.sha256, package.size):
-                raise OSError("verification failed")
-            renamed = fs.rename(partial, final)
-            if not renamed and not _is_ours(fs, final, package):        # an unclear rename is settled by looking
-                raise OSError("publish failed")
-            published = True
-            if _fs_sha(fs, final) != (package.sha256, package.size):
-                raise _Unverified()
-        except _Unverified:
-            raise TransferError("write_failed") from None               # left alone: it may no longer be our file
-        except Exception:
-            if not published:
-                _discard(fs, partial)
-            raise TransferError("write_failed") from None
-        _discard(fs, partial)                                           # a rename that reported failure but worked
-        return ExportResult(candidate, final, "written", package.name, package.version, package.local_copies)
-
-
-def _is_ours(fs, path, package):
-    try:
-        return fs.exists(path) and _fs_sha(fs, path) == (package.sha256, package.size)
-    except Exception:
-        return False
-
-
-def _discard(fs, partial):
-    """Remove this operation's own staging name (it carries this operation's token), if it is still there."""
-    try:
-        if fs.exists(partial):
-            fs.delete(partial)
-    except Exception:
-        pass
 
 
 def list_packages(folder, fs: TransferFs):
@@ -540,8 +560,11 @@ def _allowed_location(parts):
     return len(parts) == 2 and parts[0] == "artifacts" and re.fullmatch(r"[0-9a-f]{64}\.zip", parts[1]) is not None
 
 
-def _fetch_local(fs, path, tmp_dir):
-    """Copy a package to a local temp file, bounded; a read that ends early is a failed transfer."""
+def _fetch_local(fs, path, work):
+    """Copy a package into an anchored working file, bounded; returns it open for reading from the start.
+
+    A read that ends early is a failed transfer. The returned stream is the very descriptor the bytes were written
+    through, so nothing can substitute another file between the copy and the validation."""
     declared = None
     try:
         declared = fs.size(path)
@@ -549,43 +572,61 @@ def _fetch_local(fs, path, tmp_dir):
         declared = None
     if declared is not None and declared > MAX_PACKAGE_BYTES:
         raise TransferError("too_large")
-    target = os.path.join(tmp_dir, "package.zip")
     total = 0
+    out = work.create_file(("package.zip",))
     try:
-        with open(target, "xb") as out:
-            for chunk in fs.read_chunks(path):
-                total += len(chunk)
-                if total > MAX_PACKAGE_BYTES:
-                    raise TransferError("too_large")
-                out.write(chunk)
+        for chunk in fs.read_chunks(path):
+            total += len(chunk)
+            if total > MAX_PACKAGE_BYTES:
+                raise TransferError("too_large")
+            out.write(chunk)
+        out.flush()
     except TransferError:
+        out.close()
         raise
     except Exception:
+        out.close()
         raise TransferError("read_failed") from None
     if total == 0 or (declared is not None and declared != total):
+        out.close()
         raise TransferError("read_failed")
-    return target
+    try:
+        if os.fstat(out.fileno()).st_size != total:
+            raise OSError("short copy")
+        out.seek(0)
+    except OSError:
+        out.close()
+        raise TransferError("read_failed") from None
+    return out
 
 
 @dataclass
 class _Staged:
-    root: str
     index: dict
-    manifest_path: str
-    frozen_path: str
-    packages_root: str
-    artifacts: list           # (sha, path)
+    manifest: bytes
+    frozen: bytes
+    package_files: dict       # "<package id>/<relative name>" -> bytes (held in memory: bounded configuration)
+    artifacts: list           # sha256 digests of the add-on packages staged in the working directory
 
 
-def _stage(package_path, work):
-    """Validate the ZIP structurally and by hash, then extract it into a fresh staging directory."""
+def _stage(package, work):
+    """Validate the ZIP structurally and by hash. Configuration is kept in memory; add-on packages are written only
+    to exclusively created, descriptor-anchored staging files.
+
+    The archive's own end record and central directory are bounded BEFORE ``zipfile`` sees it (it would otherwise
+    allocate and loop as the archive claims), and ZIP64 is refused."""
     try:
-        archive = zipfile.ZipFile(package_path)
+        summary = inspect_zip(package, max_entries=MAX_MEMBERS, max_directory_bytes=MAX_DIRECTORY_BYTES)
+    except ZipMetadataError:
+        raise TransferError("invalid_package") from None
+    try:
+        package.seek(0)
+        archive = zipfile.ZipFile(package)
     except (zipfile.BadZipFile, OSError, ValueError):
         raise TransferError("invalid_package") from None
     with archive:
         infos = archive.infolist()
-        if not 0 < len(infos) <= MAX_MEMBERS:
+        if not 0 < len(infos) <= MAX_MEMBERS or len(infos) != summary.entries:
             raise TransferError("invalid_package")
         seen, total, plan = set(), 0, []
         for info in infos:
@@ -604,6 +645,8 @@ def _stage(package_path, work):
                 raise TransferError("too_large")
             if parts[0] == "artifacts" and info.file_size > MAX_ARTIFACT_BYTES:
                 raise TransferError("too_large")
+            if parts[0] != "artifacts" and info.file_size > MAX_CONFIG_MEMBER_BYTES:
+                raise TransferError("too_large")                # held in memory: bounded like the library's own files
             total += info.file_size
             if total > MAX_TOTAL_BYTES:
                 raise TransferError("too_large")
@@ -613,7 +656,7 @@ def _stage(package_path, work):
             raise TransferError("invalid_package")
         try:
             index = json.loads(archive.read(index_info), object_pairs_hook=_no_duplicates)
-        except (ValueError, zipfile.BadZipFile):
+        except (ValueError, zipfile.BadZipFile, zlib.error):
             raise TransferError("invalid_package") from None
         _check_index(index)
         members = index["members"]
@@ -625,41 +668,46 @@ def _stage(package_path, work):
             raise TransferError("too_large")                    # the index's own claim is bounded before extraction
         if any(members[i.filename]["size"] != i.file_size for i, p in plan if p != (MANIFEST_NAME,)):
             raise TransferError("invalid_package")              # header and index must agree before anything is read
-        root = os.path.join(work, "staged")
-        os.mkdir(root, 0o700)
-        artifacts = []
+        config_total = sum(i.file_size for i, p in plan if p[0] == "build")
+        if config_total > BUNDLE_LIMIT:
+            raise TransferError("too_large")
+        manifest = frozen = None
+        package_files, artifacts = {}, []
         for info, parts in plan:
             if parts == (MANIFEST_NAME,):
                 continue
             expected = members[info.filename]
-            destination = os.path.join(root, *parts)
-            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            is_artifact = parts[0] == "artifacts"
+            sink = work.create_file(parts) if is_artifact else io.BytesIO()
             digest, size = hashlib.sha256(), 0
             try:
-                with archive.open(info) as source, open(destination, "xb") as out:
+                with archive.open(info) as source, sink:
                     for chunk in iter(lambda: source.read(CHUNK), b""):
                         size += len(chunk)
                         if size > expected["size"]:
                             raise TransferError("invalid_package")
                         digest.update(chunk)
-                        out.write(chunk)
+                        sink.write(chunk)
+                    data = None if is_artifact else sink.getvalue()
             except TransferError:
                 raise
             except (zipfile.BadZipFile, OSError, zlib.error):
                 raise TransferError("invalid_package") from None
             if size != expected["size"] or digest.hexdigest() != expected["sha256"]:
                 raise TransferError("invalid_package")
-            if parts[0] == "artifacts":
+            if is_artifact:
                 if parts[1][:-4] != expected["sha256"]:
                     raise TransferError("invalid_package")
-                artifacts.append((parts[1][:-4], destination))
-    build = os.path.join(root, "build")
-    if not os.path.isfile(os.path.join(build, "manifest.json")) or not os.path.isfile(os.path.join(build, "frozen.json")):
+                artifacts.append(parts[1][:-4])
+            elif parts == ("build", "manifest.json"):
+                manifest = data
+            elif parts == ("build", "frozen.json"):
+                frozen = data
+            else:
+                package_files["/".join(parts[2:])] = data
+    if manifest is None or frozen is None:
         raise TransferError("invalid_package")
-    packages = os.path.join(build, "packages")
-    os.makedirs(packages, exist_ok=True)
-    return _Staged(root, index, os.path.join(build, "manifest.json"), os.path.join(build, "frozen.json"),
-                   packages, artifacts)
+    return _Staged(index, manifest, frozen, package_files, artifacts)
 
 
 def _no_duplicates(pairs):
@@ -744,11 +792,11 @@ def _bind_artifacts(frozen, index):
     return wanted
 
 
-def _read_artifact(path, node):
+def _read_artifact(work, sha, node):
     """One staged artifact, bounded, exactly the size and digest the frozen manifest promises, and a valid package."""
     meta = node.artifact
     try:
-        with open(path, "rb") as stream:
+        with work.open_file(("artifacts", f"{sha}.zip")) as stream:
             data = stream.read(meta.size)                       # exactly the promised size, never more
             surplus = stream.read(1)
     except OSError:
@@ -765,23 +813,27 @@ def _read_artifact(path, node):
 def import_package(path, fs: TransferFs, library: BuildLibrary, store: ArtifactStore, tmp_root) -> ImportResult:
     """Validate a package completely, then store its artifacts and register its build. Never installs or selects.
 
-    Order: bounded local copy -> structural/hash staging -> scratch-library validation -> metadata binding ->
-    every artifact validated (one at a time) -> conflict check -> artifacts stored (one at a time) -> the validated
-    bundle registered. Nothing in the real store or library is touched before every check has passed. A kill or error
-    after storage is recovered by simply importing again: artifact storage and registration are idempotent."""
-    with _OwnedWork(tmp_root, "bm-import-") as work:
-        local = _fetch_local(fs, path, work)
+    Order: bounded copy into an anchored working file -> bounded ZIP metadata -> structural/hash staging (configuration
+    in memory, artifacts in anchored staging files) -> whole-build validation in memory -> metadata binding -> every
+    artifact validated (one at a time) -> conflict check -> artifacts stored (one at a time) -> the validated bundle
+    registered. Nothing in the real store or library is touched before every check has passed. A kill or error after
+    storage is recovered by simply importing again: artifact storage and registration are idempotent. Reading works
+    from any folder Kodi's VFS can read (local, SMB, NFS)."""
+    with _work(tmp_root, "bm-import-") as work:
+        package = _fetch_local(fs, path, work)
         try:
-            staged = _stage(local, work)
+            with package:
+                staged = _stage(package, work)
         except TransferError:
+            raise
+        except WorkError:
             raise
         except Exception:
             raise TransferError("invalid_package") from None
-        # The whole build must validate in a scratch library before the real one or the real store is touched.
-        scratch = BuildLibrary(os.path.join(work, "scratch-library"))
+        # The whole build must validate, entirely in memory, before the real library or the real store is touched.
         try:
-            entry = scratch.register(staged.manifest_path, staged.frozen_path, staged.packages_root)
-            bundle = scratch.public_bundle(entry.entry_id)          # the one validated snapshot used from here on
+            bundle = BuildLibrary.assemble_public_bundle(staged.manifest, staged.frozen, staged.package_files.get)
+            entry = library.validate_public_bundle(bundle)      # the one validated bundle used from here on
         except LibraryError:
             raise TransferError("invalid_package") from None
         index = staged.index
@@ -793,23 +845,21 @@ def import_package(path, fs: TransferFs, library: BuildLibrary, store: ArtifactS
         for pid, material in bundle["packages"].items():
             expected_files.add(f"{pid}/package.json")
             expected_files.update(f"{pid}/{name}" for name in material["sources"])
-        staged_files = {os.path.relpath(os.path.join(d, f), staged.packages_root).replace(os.sep, "/")
-                        for d, _dirs, files in os.walk(staged.packages_root) for f in files}
-        if staged_files != expected_files:
+        if set(staged.package_files) != expected_files:
             raise TransferError("invalid_package")             # nothing unreferenced may ride along
         wanted = _bind_artifacts(frozen, index)
-        if wanted.keys() != {sha for sha, _ in staged.artifacts}:
+        if wanted.keys() != set(staged.artifacts):
             raise TransferError("invalid_package")
-        for sha, artifact_path in staged.artifacts:             # validate everything first, one artifact at a time
-            data = _read_artifact(artifact_path, wanted[sha])
+        for sha in sorted(staged.artifacts):                    # validate everything first, one artifact at a time
+            data = _read_artifact(work, sha, wanted[sha])
             del data
         listing = library.list_builds()
         already = entry.entry_id in {e.entry_id for e in listing}
         if not already and any((e.build_id, e.build_version) == (entry.build_id, entry.build_version) for e in listing):
             raise TransferError("conflict")                      # before anything is stored: a refusal changes nothing
-        for sha, artifact_path in staged.artifacts:              # content-addressed, immutable, idempotent
+        for sha in sorted(staged.artifacts):                     # content-addressed, immutable, idempotent
             node = wanted[sha]
-            data = _read_artifact(artifact_path, node)
+            data = _read_artifact(work, sha, node)
             try:
                 stored = store.import_zip(data, expected_addon_id=node.addon_id, expected_version=node.version,
                                           source=node.artifact.source)
@@ -872,8 +922,11 @@ class TransferService:
     def builds(self):
         return self.library.list_builds()
 
-    def export(self, entry_id) -> ExportResult:
-        return export_build(self.library, self.store, entry_id, self.folder(), self.fs, self.tmp_root)
+    def export(self, entry_id, folder=None) -> ExportResult:
+        """Export into the saved Build Transfer Folder, or into ``folder`` for this one export only (the saved
+        setting is never changed here)."""
+        target = folder.strip() if isinstance(folder, str) and folder.strip() else self.folder()
+        return export_build(self.library, self.store, entry_id, target, self.fs, self.tmp_root)
 
     def packages(self):
         folder = self.folder()
@@ -891,7 +944,8 @@ class TransferService:
 
 
 def runtime_transfer_service(addon):
-    """Production wiring: the active profile's library and artifact store, Kodi VFS, the configured transfer folder.
+    """Production wiring: the active profile's library and artifact store, Kodi VFS (reads, listing, import), the
+    configured transfer folder; exports go only through ``local_publish`` (local folders).
 
     No startup sweep: leftovers of a crashed operation are inert files under ``transfer-tmp`` that nothing reads, and
     deleting directories this process did not create could destroy another running operation's working data."""

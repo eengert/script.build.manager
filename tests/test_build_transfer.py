@@ -1,5 +1,6 @@
 """Build export/import: complete round trips between isolated libraries, VFS simulations (local, SMB, NFS), corruption,
 conflicts, interrupted transfers and privacy boundaries. Offline; no Kodi, no network, no real profile."""
+import dataclasses
 import hashlib
 import io
 import json
@@ -10,18 +11,19 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from resources.lib.artifacts import ArtifactStore
 from resources.lib.build_library import BuildLibrary
 from resources.lib.build_transfer import (
-    MANIFEST_NAME, SUFFIX, ExportResult, TransferError, TransferFs, export_build, import_package, list_packages,
-    package_filename, write_package,
+    MANIFEST_NAME, SUFFIX, ExportResult, LocalFs, TransferError, TransferFs, export_build, import_package,
+    list_packages, package_filename, write_package,
 )
 from tests import test_create_workflow as cw
 from tests.kodi_vfs_fake import KodiFs
 
 
-FakeFs = KodiFs        # the simulated folder follows what Kodi VFS really provides (tests/kodi_vfs_fake.py)
+FakeFs = KodiFs        # a simulated SMB/NFS folder as Kodi VFS provides it (tests/kodi_vfs_fake.py): read/list only
 
 
 class Fixture(unittest.TestCase):
@@ -40,20 +42,31 @@ class Fixture(unittest.TestCase):
         (self.tmp / "work").mkdir()
         self.library_b = BuildLibrary(self.tmp / "library-b")
         self.store_b = ArtifactStore(self.tmp / "store-b")
-        self.fs = FakeFs()
-        self.folder = "smb://nas/builds"
+        (self.tmp / "dest").mkdir()
+        self.fs = LocalFs()                      # real files, real exclusive-create and no-replace primitives
+        self.folder = str(self.tmp / "dest")
 
     def export(self, fs=None, folder=None, source=None):
         source = source or self.source
         return export_build(source.library, source.artifacts, source.library.list_builds()[0].entry_id,
                             self.folder if folder is None else folder, fs or self.fs, self.tmp / "work")
 
+    def put(self, name, data):
+        """Place bytes in the transfer folder as a file somebody else put there; returns its path."""
+        path = self.folder + "/" + name
+        with open(path, "wb") as stream:
+            stream.write(data)
+        return path
+
+    def read(self, path):
+        with open(path, "rb") as stream:
+            return stream.read()
+
     def do_import(self, path, fs=None):
         return import_package(path, fs or self.fs, self.library_b, self.store_b, self.tmp / "work")
 
     def package_bytes(self):
-        result = self.export()
-        return self.fs.files[result.path]
+        return self.read(self.export().path)
 
     def rewrite(self, mutate, *, reindex=True):
         """A modified copy of the exported package; ``mutate(members) -> members`` works on {name: bytes}."""
@@ -69,14 +82,47 @@ class Fixture(unittest.TestCase):
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             for name, data in members.items():
                 z.writestr(name, data)
-        path = "smb://nas/builds/modified.buildmanager.zip"
-        self.fs.files[path] = out.getvalue()
-        return path
+        return self.put("modified.buildmanager.zip", out.getvalue())
 
     def assert_nothing_imported(self):
         self.assertEqual((), self.library_b.list_builds())
         self.assertEqual([], list((self.tmp / "store-b" / "artifacts").glob("*")))
         self.assertEqual([], os.listdir(self.tmp / "work"))             # staging is always cleaned up
+
+
+class SmbFixture(Fixture):
+    """The folder to IMPORT from is a simulated SMB/NFS share read through Kodi VFS (``KodiFs``). Nothing can be
+    exported over the VFS (see docs/BUILD_TRANSFER_VFS.md), so a package is exported to a real local folder and its bytes
+    are copied into the share by hand, exactly as a person would."""
+
+    def setUp(self):
+        super().setUp()
+        self.local_fs, self.local_folder = self.fs, self.folder
+        self.fs = KodiFs()
+        self.folder = "smb://nas/builds"
+
+    def export(self, fs=None, folder=None, source=None):
+        if fs is not None or folder is not None:
+            return super().export(fs, folder, source)
+        source = source or self.source
+        real = export_build(source.library, source.artifacts, source.library.list_builds()[0].entry_id,
+                            self.local_folder, self.local_fs, self.tmp / "work")
+        path = self.folder + "/" + real.filename
+        self.fs.files[path] = self.local_fs_read(real.path)
+        return dataclasses.replace(real, path=path)
+
+    @staticmethod
+    def local_fs_read(path):
+        with open(path, "rb") as stream:
+            return stream.read()
+
+    def put(self, name, data):
+        path = self.folder + "/" + name
+        self.fs.files[path] = bytes(data)
+        return path
+
+    def read(self, path):
+        return bytes(self.fs.files[path])
 
 
 class NamingTests(unittest.TestCase):
@@ -91,6 +137,9 @@ class NamingTests(unittest.TestCase):
 
 
 class ExportTests(Fixture):
+    def listing(self):
+        return sorted(os.listdir(self.folder))
+
     def test_writes_a_readable_package_to_the_folder(self):
         result = self.export()
         self.assertEqual("written", result.status)
@@ -98,7 +147,7 @@ class ExportTests(Fixture):
         self.assertRegex(result.filename, "^" + re.escape(stem) + r" \([0-9a-f]{12}\)" + re.escape(SUFFIX) + "$")
         self.assertEqual(self.folder + "/" + result.filename, result.path)
         self.assertEqual([result.filename], list_packages(self.folder, self.fs))
-        self.assertEqual([], [p for p in self.fs.files if p.endswith(".partial")])
+        self.assertEqual([result.filename], self.listing())                    # no partial file, no probe file left
 
     def test_layout_is_exactly_the_allowlist(self):
         data = self.package_bytes()
@@ -114,54 +163,78 @@ class ExportTests(Fixture):
 
     def test_export_is_deterministic(self):
         first = self.package_bytes()
-        other = FakeFs()
-        self.export(fs=other)
-        self.assertEqual(first, next(iter(other.files.values())))
+        (self.tmp / "dest2").mkdir()
+        other = self.export(folder=str(self.tmp / "dest2"))
+        self.assertEqual(first, self.read(other.path))
 
     def test_repeating_an_identical_export_writes_nothing(self):
         first = self.export()
-        writes = len(self.fs.writes)
+        before = os.stat(first.path)
         again = self.export()
         self.assertEqual(("identical", first.filename), (again.status, again.filename))
-        self.assertEqual(writes, len(self.fs.writes))
+        self.assertEqual([first.filename], self.listing())
+        after = os.stat(first.path)
+        self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
 
     def test_local_copies_are_counted_for_disclosure(self):
         self.assertEqual(0, self.export().local_copies)
 
     def test_a_different_file_with_the_same_readable_name_is_never_overwritten(self):
-        target = self.folder + "/" + package_filename(self.entry.display_name, self.entry.build_version)
-        self.fs.files[target] = b"somebody else's file"
+        target = self.put(package_filename(self.entry.display_name, self.entry.build_version),
+                          b"somebody else's file")
         result = self.export()
         self.assertEqual("written", result.status)
         self.assertNotEqual(target, result.path)
-        self.assertEqual(b"somebody else's file", self.fs.files[target])
-        self.assertEqual([], self.fs.written_over)
+        self.assertEqual(b"somebody else's file", self.read(target))
 
     def test_destination_problems(self):
         for folder, code in (("", "destination_missing"), ("   ", "destination_missing"),
-                             ("smb://nas/missing", "destination_unavailable")):
+                             (str(self.tmp / "missing"), "destination_unavailable"),
+                             ("relative/dir", "destination_unavailable"),
+                             ("smb://nas/missing", "destination_unsupported"),
+                             ("nfs://10.0.0.5/export/builds", "destination_unsupported")):
             with self.subTest(folder=folder), self.assertRaises(TransferError) as caught:
                 self.export(folder=folder)
             self.assertEqual(code, caught.exception.code)
+        self.assertEqual([], os.listdir(self.tmp / "work"))
 
     def test_interrupted_writes_leave_nothing_behind(self):
-        for setup in (lambda fs: setattr(fs, "fail_after", 500),
-                      lambda fs: setattr(fs, "corrupt_writes", True),
-                      lambda fs: setattr(fs, "truncate_to", 1000),
-                      lambda fs: setattr(fs, "rename_ok", False)):
-            with self.subTest():
-                self.fs = FakeFs()
-                setup(self.fs)
+        class FaultyOs:
+            """``os`` as seen by local_publish only, with one operation misbehaving."""
+            def __init__(self, **overrides):
+                self.overrides = overrides
+
+            def __getattr__(self, name):
+                return self.overrides.get(name, getattr(os, name))
+
+        def failing_write(fd, data):
+            raise OSError(28, "No space left on device")
+
+        def corrupting_write(fd, data):
+            data = bytearray(data)
+            data[len(data) // 2] ^= 0xFF
+            return os.write(fd, bytes(data))
+
+        def short_read(fd, count):
+            return os.read(fd, count)[:-1]
+
+        entry_id = self.entry.entry_id
+        for label, faulty in (("write fails", FaultyOs(write=failing_write)),
+                              ("bytes damaged on the way", FaultyOs(write=corrupting_write)),
+                              ("read-back comes up short", FaultyOs(read=short_read))):
+            with self.subTest(label), mock.patch("resources.lib.local_publish.os", faulty):
                 with self.assertRaises(TransferError) as caught:
-                    self.export()
+                    export_build(self.source.library, self.source.artifacts, entry_id, self.folder, self.fs,
+                                 self.tmp / "work")
                 self.assertEqual("write_failed", caught.exception.code)
-                self.assertEqual({}, self.fs.files)
-                self.assertEqual([], os.listdir(self.tmp / "work"))
+            self.assertEqual([], self.listing())
+            self.assertEqual([], os.listdir(self.tmp / "work"))
 
     def test_an_unknown_build_is_refused(self):
         with self.assertRaises(TransferError) as caught:
             export_build(self.source.library, self.source.artifacts, "0" * 64, self.folder, self.fs, self.tmp / "work")
         self.assertEqual("not_found", caught.exception.code)
+        self.assertEqual([], self.listing())
 
     def test_a_build_with_a_missing_artifact_is_incomplete(self):
         for path in (self.source.base / "artifacts" / "artifacts").glob("*.zip"):
@@ -169,20 +242,27 @@ class ExportTests(Fixture):
         with self.assertRaises(TransferError) as caught:
             self.export()
         self.assertEqual("incomplete_build", caught.exception.code)
-        self.assertEqual({}, self.fs.files)
+        self.assertEqual([], self.listing())
 
 
 class RoundTripTests(Fixture):
-    def test_round_trip_through_smb_nfs_and_local_style_folders(self):
+    def test_round_trip_through_a_local_folder(self):
+        result = self.export()
+        imported = self.do_import(result.path)
+        self.assertEqual("imported", imported.status)
+        self.assertEqual(self.entry.entry_id, imported.entry_id)
+
+    def test_import_still_reads_direct_smb_nfs_and_special_folders(self):
+        data = self.package_bytes()
         for folder in ("smb://nas/share/Builds", "nfs://10.0.0.5/export/builds", "special://home/transfer"):
             with self.subTest(folder=folder):
-                self.setUp()
-                self.fs = FakeFs((folder,))
-                result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id, folder, self.fs,
-                                      self.tmp / "work")
-                imported = self.do_import(result.path)
-                self.assertEqual("imported", imported.status)
-                self.assertEqual(self.entry.entry_id, imported.entry_id)
+                self.library_b = BuildLibrary(self.tmp / ("library-" + folder.split(":")[0]))
+                self.store_b = ArtifactStore(self.tmp / ("store-" + folder.split(":")[0]))
+                share = KodiFs((folder,))
+                share.files[folder + "/Build 1.0.0" + SUFFIX] = data
+                self.assertEqual(["Build 1.0.0" + SUFFIX], list_packages(folder, share))
+                imported = self.do_import(folder + "/Build 1.0.0" + SUFFIX, fs=share)
+                self.assertEqual(("imported", self.entry.entry_id), (imported.status, imported.entry_id))
 
     def test_imported_build_equals_the_original_and_is_complete(self):
         imported = self.do_import(self.export().path)
@@ -265,7 +345,7 @@ class PrivacyTests(Fixture):
         self.assert_nothing_imported()
 
 
-class CorruptionTests(Fixture):
+class CorruptionTests(SmbFixture):
     def refused(self, path, code="invalid_package"):
         with self.assertRaises(TransferError) as caught:
             self.do_import(path)
@@ -416,7 +496,7 @@ class CorruptionTests(Fixture):
         self.refused(self.rewrite(mutate, reindex=False))
 
 
-class ListingTests(Fixture):
+class ListingTests(SmbFixture):
     def test_only_finished_packages_are_listed(self):
         self.fs.files.update({
             self.folder + "/A 1.0.0" + SUFFIX: b"x", self.folder + "/B 1.0.0" + SUFFIX + ".partial": b"x",
