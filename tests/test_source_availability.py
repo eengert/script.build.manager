@@ -52,7 +52,8 @@ class GetterTests(unittest.TestCase):
                    "https://x.example.org/%2e%2e/addons.xml", "https://x.example.org/%252e/addons.xml",
                    "https://x.example.org/a\\b/addons.xml", "https://x.example.org/addons.xml?token=1",
                    "https://x.example.org/addons.xml#frag", "https://x.example.org/./addons.xml", "https://",
-                   "https://x.example.org//addons.xml", "https:///addons.xml", "", "   ", "x" * 5000)
+                   "https://x.example.org//addons.xml", "https:///addons.xml", "", "   ", "x" * 5000,
+                   "//", "///", "///login", "////", "//?x", "// ", "//#f", "/\\/x", "//:443/x")
         for location in hostile:
             with self.subTest(location=location[:60]):
                 self.setUp()
@@ -139,6 +140,23 @@ class AcquisitionTests(Fixture):
                 self.assertIn(result.reason, ("SOURCE_REFUSED", "NETWORK"))
                 self.assertNotEqual(fc.D_REFUSED, result.detail)                 # and the detail is specific
                 self.assertNotIn("evil.example.net", self.contacted())
+
+    def test_malformed_authority_locations_never_authorise_a_fallback_from_any_source(self):
+        folder = self.base / "drop"
+        folder.mkdir()
+        for target in ("//", "///login", "////"):
+            with self.subTest(target=target):
+                self.setUp()
+                self.ordinary(target)
+                result = self.acquire(self.ID, self.VER, approvals=((self.ID, self.VER),))
+                self.assertEqual((CaptureStatus.INCOMPLETE_ARTIFACT, False), (result.status, result.local_capture_eligible))
+                self.setUp()                                          # the same through a File Manager source
+                self.install(self.ID, self.VER)
+                for path in (f"/pub/{self.ID}-{self.VER}.zip", f"/pub/{self.ID}/{self.ID}-{self.VER}.zip"):
+                    self.mirror.redirect("files.example.org", path, target)
+                result = self.acquire(self.ID, self.VER, self.backend(sources=("https://files.example.org/pub/",)),
+                                      approvals=((self.ID, self.VER),))
+                self.assertEqual((CaptureStatus.INCOMPLETE_ARTIFACT, False), (result.status, result.local_capture_eligible))
 
     def test_403_keeps_its_existing_hard_handling(self):
         self.install("repository.redwizard", "1.2.2", xml=DESCRIPTOR)

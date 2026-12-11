@@ -334,6 +334,10 @@ def _redirect_target(current: str, location: object, tail: Tuple[str, ...], quer
     # A named scheme must be HTTPS with a host. Otherwise urljoin would silently rebase the hop onto the current host.
     if named.scheme and (named.scheme != "https" or not named.netloc):
         raise RepositoryArtifactRefusal("official repository redirect is invalid")
+    # A network-path reference ("//...") must carry a real authority; "//", "///x" and similar malformed forms are
+    # refused before urljoin can turn them into something that looks harmless.
+    if location.startswith("//") and not named.netloc:
+        raise RepositoryArtifactRefusal("official repository redirect is invalid")
     # Refuse traversal in the Location as sent, before urljoin can quietly normalise it away. A bare website root
     # ("https://host/") has no segments to check; it is judged below, after the authority checks.
     website_root = named.scheme in ("", "https") and named.path in ("", "/")
