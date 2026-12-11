@@ -22,6 +22,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs a choice, what is blocked, and whether an earlier review is still
   valid. It changes nothing and offers no Apply action.
 
+## [0.1.7] — 2026-12-11
+
+### Added
+- Export Build and Import Build (main menu rows after Help, so existing
+  positions are unchanged) and an optional offer to export after a successful
+  Create Build. A build is exported as one deterministic package,
+  `<build name> <version>.buildmanager.zip`, holding the public build
+  definition, configuration, skin assets and every exact add-on package.
+  Private settings, credentials and the private overlay are never included.
+- Export writes directly to the configured Build Transfer Folder, including
+  SMB and NFS shares, through Kodi's file system: a uniquely named temporary
+  file that Import ignores, a full size and SHA-256 check, then a rename. An
+  existing package is never intentionally replaced, and a file that may belong
+  to someone else is never deleted.
+- Import copies a package from the Build Transfer Folder and validates all of
+  it (names, sizes, checksums, structure, archive limits, exact add-on
+  packages) before anything is stored; it never installs, selects or applies
+  the build. A repeated or interrupted import is safe to retry.
+
+### Changed
+- Add-on ZIP validation now bounds an archive's directory metadata before it is
+  read, and refuses ZIP64 archives, so a hostile ZIP cannot use excessive memory.
+- Highly compressible members of an exported package are stored uncompressed so
+  that every package Export writes is one Import accepts. Export checks the
+  finished package against Import's limits before publishing it.
+
 ## [0.1.6] — 2026-12-11
 
 ### Changed
