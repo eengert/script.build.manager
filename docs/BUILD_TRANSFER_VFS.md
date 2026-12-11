@@ -20,7 +20,7 @@ intentional product decision, not an open review item, and must not be re-raised
 |---|---|---|
 | `smb://`, `nfs://` (and any other URL, or a `special://` path that does not translate to a local path) through Kodi VFS | yes | **yes, directly, best effort** (accepted risk below) |
 | Local folder (plain absolute path, or `special://` that translates to one) whose filesystem passes the per-folder probe | yes | **yes, with the stronger exclusive guarantee** |
-| Local folder that cannot prove exclusivity (FAT/exFAT, some FUSE/network mounts) | yes | yes, best effort (same as network) |
+| Local folder that cannot prove exclusivity (FAT/exFAT, some FUSE/network mounts, an OS-mounted share whose driver lacks no-replace primitives) | yes | yes, best effort (same accepted-risk path as network; no deletion) |
 
 No local destination, no extra server, no dependency and no manual step is required. The saved Build Transfer Folder
 setting works as configured, for import and export alike.
@@ -34,15 +34,18 @@ written. The name is 128 bits of fresh randomness, so this requires an actor tha
 
 **Mandatory, all destinations, all tested** (`tests/test_build_transfer_network_export.py`, `tests/test_build_transfer.py`):
 
-* names carry a fresh 128-bit random token and are never a name anybody else would choose; every write, rename and
-  delete names only such tokens;
+* names carry a fresh 128-bit random token and are never a name anybody else would choose; every write and rename names
+  only such tokens;
 * existing names are checked (best effort) and never intentionally replaced, including an existing package with the
-  readable name or a token collision (another token is drawn);
+  readable name or a token collision (another token is drawn); **the final name is checked again immediately before the
+  rename, and if it is occupied (or the rename is refused because it became occupied) another unique name is used**;
 * the staging name (`.partial`) is excluded from import discovery;
 * size and SHA-256 are verified after the write and again after publication; a rename that reported failure but worked is
   recognised by looking; a published file that no longer verifies is **left alone** and reported;
-* only this export's own staging name is ever deleted, and never on uncertainty (a failing delete never turns a failed
-  export into a success);
+* **the best-effort network path deletes nothing, ever.** Ownership of a staging file created through the VFS (a truncating
+  create) cannot be proved, and an incomplete `.partial` left behind is harmless (never listed, never imported) while
+  deleting another writer's file is not; a successful rename leaves nothing to clean up. A failed export may therefore
+  leave one invisible `.partial` file, which is not retried or reclaimed automatically;
 * failure is reported (`write_failed`, `destination_unavailable`, ...) and a retry works; a killed export leaves only its
   own invisible staging file;
 * an identical earlier export is recognised (read-only scan, size then SHA-256) so repeating an export duplicates nothing;
@@ -62,9 +65,10 @@ whatever races.
 | `exists` / `listdir` / `Stat` | Not atomic with anything; may be served from Kodi's directory cache. | A check is a hint, never a guarantee. |
 | No hard links, no `O_EXCL`, no locking, no `renameat2(RENAME_NOREPLACE)` | Not exposed. | A no-replace primitive cannot be built from the VFS. |
 
-The best-effort publisher (`BestEffortPublisher`) therefore never tries to be race-proof: it draws a 128-bit token, checks
-that neither the final nor the staging name exists, writes the staging file, verifies it by reading it back, renames it,
-verifies the final file, and removes only its own staging name.
+The best-effort publisher (`BestEffortPublisher`) therefore never tries to be race-proof: it draws a 128-bit token for the
+staging name and checks that it does not exist, writes the staging file, verifies it by reading it back, draws a final
+name, re-checks that it does not exist immediately before the rename, renames, and verifies the final file. It never
+deletes anything. The stronger local publisher below is untouched and still removes only inodes it created.
 
 ## The stronger guarantee for local folders
 

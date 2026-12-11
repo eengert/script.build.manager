@@ -51,7 +51,7 @@ class NetworkExportFaultTests(KodiFixture):
         baseline.files.update(foreign)
         good = bytes(baseline.files[self.export_to(baseline).path])
         total = baseline.op_count
-        self.assertGreater(total, 8)
+        self.assertGreater(total, 6)
         survivors = 0
         for fault in range(1, total + 2):
             with self.subTest(fault=fault):
@@ -67,6 +67,7 @@ class NetworkExportFaultTests(KodiFixture):
                 for path, data in foreign.items():
                     self.assertEqual(data, fs.files[path], "a foreign file was changed")
                 leftovers = [p for p in fs.files if p.endswith(".partial") and p not in foreign]
+                self.assertEqual([], [m for m in fs.mutations if m[0] == "delete"], "nothing is ever deleted")
                 published = whole_packages(fs, self.folder, skip=("Old 1.0.0.buildmanager.zip",))
                 if result is not None:
                     survivors += 1
@@ -75,22 +76,27 @@ class NetworkExportFaultTests(KodiFixture):
                     # A failure after the rename (the confirming read-back) can leave the package that was verified byte
                     # for byte immediately before it was published; never a partial or other bytes.
                     self.assertTrue(all(d == good for d in published.values()))
-                self.assertEqual([], leftovers)
+                for path in leftovers:                                  # only an own, unlisted, token-named staging file
+                    self.assertRegex(path, NAME)
                 self.assertEqual([], fs.written_over)
                 self.assertEqual([], os.listdir(self.tmp / "work"))
         self.assertGreater(survivors, 0)
 
-    def test_only_this_exports_own_staging_name_is_ever_deleted(self):
+    def test_nothing_is_ever_deleted_not_even_after_a_checksum_failure(self):
+        """Ownership of a VFS staging file cannot be proved, so an incomplete .partial is left rather than risk deleting
+        another writer's file."""
         foreign = {self.folder + "/mine.buildmanager.zip": b"not yours", self.folder + "/x.partial": b"not yours either"}
         self.fs.files.update(foreign)
-        self.fs.truncate_to = 1000                                  # checksum failure: the staging name is discarded
+        self.fs.truncate_to = 1000
         with self.assertRaises(TransferError):
             self.export()
-        deletions = [m[1] for m in self.fs.mutations if m[0] == "delete"]
-        self.assertEqual(1, len(deletions))
-        self.assertRegex(deletions[0], r"\([0-9a-f]{32}\)\.buildmanager\.zip\.partial$")
+        self.assertEqual([], [m for m in self.fs.mutations if m[0] == "delete"])
         for path, data in foreign.items():
             self.assertEqual(data, self.fs.files[path])
+        stray = [p for p in self.fs.files if p not in foreign]
+        self.assertEqual(1, len(stray))
+        self.assertRegex(stray[0], NAME)
+        self.assertEqual(["mine.buildmanager.zip"], list_packages(self.folder, self.fs))    # the stray one is invisible
 
     def test_a_rename_that_worked_but_reported_failure_is_still_a_success(self):
         real = self.fs.rename
@@ -105,15 +111,14 @@ class NetworkExportFaultTests(KodiFixture):
         self.assertEqual([], [p for p in self.fs.files if p.endswith(".partial")])
         self.assertEqual(1, len(list_packages(self.folder, self.fs)))
 
-    def test_a_delete_that_fails_never_turns_a_failed_export_into_a_success(self):
+    def test_a_failed_export_never_looks_like_a_success(self):
         self.fs.truncate_to = 1000
-        self.fs.delete_ok = False
         with self.assertRaises(TransferError) as caught:
             self.export()
         self.assertEqual("write_failed", caught.exception.code)
         self.assertEqual([], list_packages(self.folder, self.fs))           # the stray staging file is invisible
 
-    def test_checksum_and_size_failures_are_reported_and_leave_nothing_visible(self):
+    def test_checksum_and_size_failures_are_reported_and_publish_nothing(self):
         for label, setup in (("bytes damaged", lambda fs: setattr(fs, "corrupt_writes", True)),
                              ("truncated", lambda fs: setattr(fs, "truncate_to", 1000)),
                              ("connection lost", lambda fs: setattr(fs, "fail_after", 500))):
@@ -123,7 +128,9 @@ class NetworkExportFaultTests(KodiFixture):
                 with self.assertRaises(TransferError) as caught:
                     self.export_to(fs)
                 self.assertEqual("write_failed", caught.exception.code)
-                self.assertEqual({}, fs.files)
+                self.assertEqual([], list_packages(self.folder, fs))
+                self.assertEqual([], [m for m in fs.mutations if m[0] == "delete"])
+                self.assertTrue(all(NAME.search(p) and p.endswith(".partial") for p in fs.files))
 
     def test_a_package_that_stops_verifying_after_publication_is_left_alone(self):
         """Published, then something else changed it: it may not be ours any more, so it is reported and not deleted."""
@@ -252,7 +259,7 @@ class NetworkExportOnRealFilesTests(KodiFixture):
             self.exported()
         self.assertEqual("write_failed", caught.exception.code)
         self.assertEqual([], list_packages("smb://nas/builds", self.adapter))
-        self.assertEqual([], os.listdir(self.share))
+        self.assertTrue(all(n.endswith(".partial") and NAME.search(n) for n in os.listdir(self.share)))   # left, never deleted
 
     def test_two_real_threads_exporting_to_one_real_directory(self):
         barrier = threading.Barrier(2, timeout=20)

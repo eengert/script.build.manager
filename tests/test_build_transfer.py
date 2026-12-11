@@ -281,17 +281,67 @@ class NetworkExportTests(SmbFixture):
         self.assertEqual(b"somebody else's file", self.fs.files[target])
         self.assertEqual([], self.fs.written_over)
 
-    def test_a_name_that_is_already_taken_is_never_used(self):
-        stem = package_filename(self.entry.display_name, self.entry.build_version)[:-len(SUFFIX)]
-        self.fs.files[f"{self.folder}/{stem} ({'a' * 32}){SUFFIX}"] = b"existing"
-        self.fs.files[f"{self.folder}/{stem} ({'b' * 32}){SUFFIX}.partial"] = b"in progress elsewhere"
-        queue = ["a" * 32, "b" * 32]
-        with mock.patch("resources.lib.build_transfer.secrets.token_hex", lambda n: queue.pop(0) if queue else os.urandom(n).hex()):
+    def stem(self):
+        return package_filename(self.entry.display_name, self.entry.build_version)[:-len(SUFFIX)]
+
+    def tokens(self, *scripted):
+        queue = list(scripted)
+        return mock.patch("resources.lib.build_transfer.secrets.token_hex",
+                          lambda n: queue.pop(0) if queue and n == 16 else os.urandom(n).hex())
+
+    def test_taken_staging_and_final_names_are_never_used(self):
+        stem = self.stem()
+        self.fs.files[f"{self.folder}/{stem} ({'a' * 32}){SUFFIX}.partial"] = b"in progress elsewhere"
+        self.fs.files[f"{self.folder}/{stem} ({'b' * 32}){SUFFIX}"] = b"existing"
+        with self.tokens("a" * 32, "c" * 32, "b" * 32):             # staging taken -> c; final b taken -> random
             result = self.export()
         self.assertEqual("written", result.status)
-        self.assertEqual(b"existing", self.fs.files[f"{self.folder}/{stem} ({'a' * 32}){SUFFIX}"])
-        self.assertEqual(b"in progress elsewhere", self.fs.files[f"{self.folder}/{stem} ({'b' * 32}){SUFFIX}.partial"])
+        self.assertNotIn(result.filename, (f"{stem} ({'b' * 32}){SUFFIX}",))
+        self.assertEqual(b"in progress elsewhere", self.fs.files[f"{self.folder}/{stem} ({'a' * 32}){SUFFIX}.partial"])
+        self.assertEqual(b"existing", self.fs.files[f"{self.folder}/{stem} ({'b' * 32}){SUFFIX}"])
         self.assertEqual([], self.fs.written_over)
+
+    def test_the_final_name_is_rechecked_immediately_before_the_rename(self):
+        """An occupant that appears AFTER the staging file was written but BEFORE the rename is never replaced."""
+        stem = self.stem()
+        planned = f"{self.folder}/{stem} ({'a' * 32}){SUFFIX}"
+        placed = []
+
+        def occupant(fs, path):
+            if path == planned and not placed:
+                placed.append(1)
+                fs.files[planned] = b"FOREIGN"
+
+        self.fs.hooks["exists"] = occupant
+        with self.tokens("s" * 32, "a" * 32):
+            result = self.export()
+        self.assertEqual([1], placed)
+        self.assertEqual(b"FOREIGN", self.fs.files[planned])
+        self.assertNotEqual(planned, result.path)
+        renames = [m for m in self.fs.mutations if m[0] == "rename"]
+        self.assertEqual([result.path], [m[2] for m in renames])             # renamed once, to the other name
+        self.assertEqual([], self.fs.written_over)
+
+    def test_a_rename_refused_because_the_name_got_occupied_picks_another_name(self):
+        stem = self.stem()
+        planned = f"{self.folder}/{stem} ({'a' * 32}){SUFFIX}"
+        real = self.fs.rename
+        calls = []
+
+        def refusing(source, destination):
+            calls.append(destination)
+            if len(calls) == 1:
+                self.fs.files[destination] = b"FOREIGN"                      # taken in the instant before the rename
+                return False
+            return real(source, destination)
+
+        self.fs.rename = refusing
+        with self.tokens("s" * 32, "a" * 32):
+            result = self.export()
+        self.assertEqual(planned, calls[0])
+        self.assertEqual(b"FOREIGN", self.fs.files[planned])
+        self.assertEqual(2, len(calls))
+        self.assertEqual(calls[1], result.path)
 
     def test_destination_problems(self):
         for folder, code in (("", "destination_missing"), ("   ", "destination_missing"),
@@ -302,7 +352,7 @@ class NetworkExportTests(SmbFixture):
             self.assertEqual(code, caught.exception.code)
         self.assertEqual({}, self.fs.files)
 
-    def test_interrupted_writes_leave_nothing_behind(self):
+    def test_interrupted_writes_publish_nothing_and_delete_nothing(self):
         for setup in (lambda fs: setattr(fs, "fail_after", 500),
                       lambda fs: setattr(fs, "corrupt_writes", True),
                       lambda fs: setattr(fs, "truncate_to", 1000),
@@ -313,7 +363,10 @@ class NetworkExportTests(SmbFixture):
                 with self.assertRaises(TransferError) as caught:
                     self.export()
                 self.assertEqual("write_failed", caught.exception.code)
-                self.assertEqual({}, self.fs.files)
+                self.assertEqual([], list_packages(self.folder, self.fs))       # nothing is ever visible as a package
+                self.assertEqual([], [m for m in self.fs.mutations if m[0] == "delete"])
+                for path in self.fs.files:                                       # only an own, unlisted staging file
+                    self.assertRegex(path, r" \([0-9a-f]{32}\)\.buildmanager\.zip\.partial$")
                 self.assertEqual([], os.listdir(self.tmp / "work"))
 
     def test_a_failed_export_can_simply_be_retried(self):

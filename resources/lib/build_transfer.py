@@ -15,8 +15,8 @@ only then are artifacts stored and the build registered, in that order. Nothing 
 Export (D-052 remaining corrections, then Eric's network-export decision; docs/BUILD_TRANSFER_VFS.md): a local folder
 that can prove it gets descriptor-held, ``O_EXCL``, probed no-replace publication (``local_publish``). Everything else,
 above all direct ``smb://``/``nfs://`` through Kodi VFS, which has no exclusive create and no no-replace rename, is
-exported by the best-effort publisher with 128-bit random names, existence checks, full verification and no deletion
-of anything not provably this export's own. The residual race that remains for network destinations is an accepted
+exported by the best-effort publisher with 128-bit random names, existence checks (the final name again immediately
+before the rename), full verification and no deletion at all. The residual race that remains for network destinations is an accepted
 product risk, not an open review item.
 
 Resource bounds: aggregate limits are enforced from declared sizes before any artifact is buffered, and at most one
@@ -137,7 +137,7 @@ class TransferFs:
     The write contract is deliberately the weakest one Kodi VFS really provides (docs/BUILD_TRANSFER_VFS.md):
     ``write_owned`` creates OR silently truncates, ``rename`` may replace an existing destination, nothing is atomic
     across calls and a partially written file is visible to others. Callers therefore only write names they chose
-    with a fresh 128-bit random token, and delete only such names. Where a stronger primitive exists (a local folder)
+    with a fresh 128-bit random token, and nothing is ever deleted through it. Where a stronger primitive exists (a local folder)
     ``export_publisher`` returns it; otherwise it returns the best-effort VFS publisher."""
 
     def join(self, folder, name):
@@ -150,7 +150,6 @@ class TransferFs:
     def read_chunks(self, path): raise NotImplementedError      # iterator of bytes
     def write_owned(self, path, chunks): raise NotImplementedError   # create-or-truncate ``path``; raises OSError
     def rename(self, source, destination): raise NotImplementedError  # -> bool; may replace ``destination``
-    def delete(self, path): raise NotImplementedError           # -> bool
     def export_publisher(self, folder): raise NotImplementedError   # -> context manager with ``publish``
 
 
@@ -208,21 +207,24 @@ def _chunks_of(source, digest, size):
         raise OSError("local package changed after it was measured")
 
 
-class _Unverified(Exception):
-    """The published file is not what was verified immediately before it was published."""
-
-
 class BestEffortPublisher:
     """Export through whatever the file system object offers (Kodi VFS: ``smb://``, ``nfs://``, ``special://`` and
     local folders that cannot prove exclusivity).
 
     ACCEPTED RESIDUAL RISK (Eric's decision, D-052 network export): the VFS has no exclusive create and no no-replace
     rename, so a check cannot be made race-proof; another actor that creates exactly the 128-bit-random name this export
-    chose, in the instant between its existence check and its write or rename, could be overwritten. Everything else
-    stays mandatory: names carry a fresh 128-bit random token and are never a name anybody else would choose; existing
-    names are checked (best effort) and never intentionally replaced; the staging name is excluded from import
-    discovery; size and SHA-256 are verified after the write and again after publication; a published file that no
-    longer verifies is left alone; only this export's own staging name is ever deleted; failure is reported."""
+    chose, in the instant between its last existence check and its write or rename, could be overwritten. Everything else
+    stays mandatory: names carry fresh 128-bit random tokens; the staging name is checked before it is written and the
+    final name is checked again IMMEDIATELY before the rename (an occupied name is never used: another is drawn); existing
+    names are never intentionally replaced; the staging name is excluded from import discovery; size and SHA-256 are
+    verified after the write and again after publication; a published file that no longer verifies is left alone;
+    failure is reported.
+
+    NOTHING IS EVER DELETED here. A staging file created through the VFS (a truncating create) cannot be proved to be
+    this export's own, and an incomplete ``.partial`` file left behind is harmless (never listed, never imported) while
+    deleting another writer's file is not; a successful rename leaves nothing to clean up."""
+
+    ATTEMPTS = 5
 
     def __init__(self, fs, folder):
         self.fs, self.folder = fs, folder
@@ -240,53 +242,58 @@ class BestEffortPublisher:
     def __exit__(self, *_exc):
         return False
 
+    def _exists(self, path):
+        try:
+            return self.fs.exists(path)
+        except Exception:
+            raise TransferError("destination_unavailable") from None
+
+    def _free_name(self, stem, suffix):
+        """A fresh 128-bit-token name that does not exist right now (best effort), or ``conflict``."""
+        for _attempt in range(self.ATTEMPTS):
+            name = f"{stem} ({secrets.token_hex(16)}){suffix}"
+            if not self._exists(self.fs.join(self.folder, name)):
+                return name
+        raise TransferError("conflict")
+
     def publish(self, stem, source, digest, size):
         fs = self.fs
-        for _attempt in range(5):
-            candidate = f"{stem} ({secrets.token_hex(16)}){SUFFIX}"
-            final = fs.join(self.folder, candidate)
-            partial = final + PARTIAL_SUFFIX
-            try:
-                taken = fs.exists(final) or fs.exists(partial)
-            except Exception:
-                raise TransferError("destination_unavailable") from None
-            if not taken:
-                break
-        else:
-            raise TransferError("conflict")
-        published = False
+        staging = self.fs.join(self.folder, self._free_name(stem, SUFFIX + PARTIAL_SUFFIX))
         try:
-            fs.write_owned(partial, _chunks_of(source, digest, size))
-            if _fs_sha(fs, partial) != (digest, size):
+            fs.write_owned(staging, _chunks_of(source, digest, size))
+            if _fs_sha(fs, staging) != (digest, size):
                 raise OSError("verification failed")
-            renamed = fs.rename(partial, final)
-            if not renamed and not self._is_ours(final, digest, size):      # an unclear rename is settled by looking
-                raise OSError("publish failed")
-            published = True
-            if _fs_sha(fs, final) != (digest, size):
-                raise _Unverified()
-        except _Unverified:
-            raise TransferError("write_failed") from None                   # left alone: it may no longer be our file
         except Exception:
-            if not published:
-                self._discard(partial)
-            raise TransferError("write_failed") from None
-        self._discard(partial)                                              # a rename that reported failure but worked
-        return candidate
+            raise TransferError("write_failed") from None                   # the staging file is left as it is
+        for _attempt in range(self.ATTEMPTS):
+            name = f"{stem} ({secrets.token_hex(16)}){SUFFIX}"
+            final = fs.join(self.folder, name)
+            if self._exists(final):                                         # re-checked immediately before the rename
+                continue
+            try:
+                renamed = fs.rename(staging, final)
+            except Exception:
+                raise TransferError("write_failed") from None
+            if not renamed:
+                if self._is_ours(final, digest, size):                      # an unclear rename is settled by looking
+                    renamed = True
+                elif self._exists(final):                                   # occupied after all: use another name
+                    continue
+                else:
+                    raise TransferError("write_failed")
+            try:
+                if _fs_sha(fs, final) != (digest, size):
+                    raise OSError("verification failed")
+            except Exception:
+                raise TransferError("write_failed") from None               # left alone: it may no longer be our file
+            return name
+        raise TransferError("conflict")
 
     def _is_ours(self, path, digest, size):
         try:
             return self.fs.exists(path) and _fs_sha(self.fs, path) == (digest, size)
         except Exception:
             return False
-
-    def _discard(self, partial):
-        """Remove this operation's own staging name (it carries this operation's token), if it is still there."""
-        try:
-            if self.fs.exists(partial):
-                self.fs.delete(partial)
-        except Exception:
-            pass
 
 
 class _Choosing:
@@ -346,7 +353,7 @@ class XbmcVfsFs(TransferFs):
 
     Only what Kodi really offers is used: ``File(path, "w")`` (which truncates an existing file, never fails
     exclusively, and does not raise when the open itself fails: a failed open shows as a failed write and is caught
-    by the caller's read-back), ``rename`` and ``delete``."""
+    by the caller's read-back), ``rename``. Nothing is ever deleted through the VFS."""
 
     def __init__(self, vfs=None):
         if vfs is None:
@@ -395,9 +402,6 @@ class XbmcVfsFs(TransferFs):
     def rename(self, source, destination):
         return bool(self.vfs.rename(source, destination))
 
-    def delete(self, path):
-        return bool(self.vfs.delete(path))
-
     def export_publisher(self, folder):
         return choose_publisher(self, folder, self.vfs)
 
@@ -437,13 +441,6 @@ class LocalFs(TransferFs):
     def rename(self, source, destination):
         try:
             os.rename(source, destination)
-            return True
-        except OSError:
-            return False
-
-    def delete(self, path):
-        try:
-            os.unlink(path)
             return True
         except OSError:
             return False
@@ -663,7 +660,8 @@ def export_build(library, store, entry_id, folder, fs: TransferFs, tmp_root) -> 
     every other destination, notably ``smb://`` and ``nfs://`` through Kodi VFS, gets the best-effort publisher with
     its explicitly accepted residual concurrency risk (``BestEffortPublisher``). In both, names carry a fresh 128-bit
     random token, content is verified by size and SHA-256 before and after publication, a staging file is never
-    listed as a package, and only this export's own staging name is ever deleted. An identical earlier export is found
+    listed as a package, and the best-effort path deletes nothing (the strong local path removes only inodes it
+    created). An identical earlier export is found
     by a read-only scan and reported as such."""
     if not isinstance(folder, str) or not folder.strip():
         raise TransferError("destination_missing")
