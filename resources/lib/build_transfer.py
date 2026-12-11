@@ -462,9 +462,20 @@ def _sha(data):
 _FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 
 
+def _deflated_size(data):
+    """Bytes ``zipfile`` would store for ``data`` deflated (same compressor and level, so the figure is exact)."""
+    compressor = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
+    return len(compressor.compress(data)) + len(compressor.flush())
+
+
 def _add(archive, name, data, *, compress=True):
+    """Add one member, deterministically. A member that deflates beyond the importer's ratio limit (a valid but
+    extremely compressible asset, for example a mostly blank keymap) is STORED instead: the same ``MAX_RATIO`` rule the
+    importer applies to the finished archive (``_plan``) is applied here, to every member including the index."""
     info = zipfile.ZipInfo(name, date_time=_FIXED_TIME)
     info.external_attr = (stat.S_IFREG | 0o644) << 16
+    if compress and len(data) > max(1, _deflated_size(data)) * MAX_RATIO:
+        compress = False
     info.compress_type = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
     archive.writestr(info, data)
 
@@ -557,6 +568,8 @@ def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, ou
     if (configuration_bytes + artifact_bytes > MAX_TOTAL_BYTES or len(entries) + len(planned) + 1 > MAX_MEMBERS
             or artifact_bytes > MAX_PACKAGE_BYTES):
         raise TransferError("too_large")                            # nothing has been buffered yet
+    if configuration_bytes > BUNDLE_LIMIT or any(len(d) > MAX_CONFIG_MEMBER_BYTES for d in entries.values()):
+        raise TransferError("too_large")                            # the importer holds configuration in memory
     members = {name: {"size": len(data), "sha256": _sha(data)} for name, data in entries.items()}
     for sha, (_node, meta) in planned.items():
         members[f"artifacts/{sha}.zip"] = {"size": meta.size, "sha256": sha}
@@ -567,9 +580,12 @@ def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, ou
         "artifacts": [{"sha256": sha, "size": meta.size, "addon_id": meta.addon_id, "version": meta.version,
                        "filename": meta.filename, "source": meta.source} for sha, (_n, meta) in sorted(planned.items())],
     }
+    index_bytes = _canonical(index)
+    if len(index_bytes) > MAX_MANIFEST_BYTES:
+        raise TransferError("too_large")                            # the importer refuses a larger index
     try:
         with zipfile.ZipFile(out, "w") as archive:
-            _add(archive, MANIFEST_NAME, _canonical(index))
+            _add(archive, MANIFEST_NAME, index_bytes)
             for name, data in sorted(entries.items()):
                 _add(archive, name, data)
             for sha, (node, meta) in sorted(planned.items()):
@@ -593,6 +609,7 @@ def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, ou
         raise TransferError("write_failed") from None
     if size > MAX_PACKAGE_BYTES:
         raise TransferError("too_large")
+    _validate_package(out)                                          # the importer's own bounds, before anything is published
     return PackageInfo(identity[2], identity[1], local_copies, digest, size)
 
 
@@ -770,6 +787,78 @@ class _Staged:
     artifacts: list           # sha256 digests of the add-on packages staged in the working directory
 
 
+def _plan_archive(archive, summary):
+    """Every archive-level rule the importer applies BEFORE it reads any member's content: names, locations, modes,
+    compression, the size and ratio limits (``MAX_RATIO``, per member, including the package index), counts and totals,
+    and header/index agreement. Returns ``(plan, index)``. Export runs the very same function on the finished local ZIP
+    (``_validate_package``), so a package the importer would refuse is never published."""
+    infos = archive.infolist()
+    if not 0 < len(infos) <= MAX_MEMBERS or len(infos) != summary.entries:
+        raise TransferError("invalid_package")
+    seen, total, plan = set(), 0, []
+    for info in infos:
+        parts = _safe_member(info.filename)
+        if parts is None or not _allowed_location(parts) or info.is_dir():
+            raise TransferError("invalid_package")
+        key = unicodedata.normalize("NFC", info.filename).casefold()
+        if key in seen:
+            raise TransferError("invalid_package")
+        seen.add(key)
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if mode not in (0, stat.S_IFREG) or info.flag_bits & 1 or info.compress_type not in (
+                zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise TransferError("invalid_package")
+        if info.file_size > MAX_MEMBER_BYTES or info.file_size > max(1, info.compress_size) * MAX_RATIO:
+            raise TransferError("too_large")
+        if parts[0] == "artifacts" and info.file_size > MAX_ARTIFACT_BYTES:
+            raise TransferError("too_large")
+        if parts[0] != "artifacts" and info.file_size > MAX_CONFIG_MEMBER_BYTES:
+            raise TransferError("too_large")                # held in memory: bounded like the library's own files
+        total += info.file_size
+        if total > MAX_TOTAL_BYTES:
+            raise TransferError("too_large")
+        plan.append((info, parts))
+    index_info = next((i for i, p in plan if p == (MANIFEST_NAME,)), None)
+    if index_info is None or index_info.file_size > MAX_MANIFEST_BYTES:
+        raise TransferError("invalid_package")
+    try:
+        index = json.loads(archive.read(index_info), object_pairs_hook=_no_duplicates)
+    except (ValueError, zipfile.BadZipFile, zlib.error):
+        raise TransferError("invalid_package") from None
+    _check_index(index)
+    members = index["members"]
+    names = {i.filename for i, p in plan if p != (MANIFEST_NAME,)}
+    if names != set(members):
+        raise TransferError("invalid_package")
+    declared = sum(item["size"] for item in members.values())
+    if declared > MAX_TOTAL_BYTES:
+        raise TransferError("too_large")                    # the index's own claim is bounded before extraction
+    if any(members[i.filename]["size"] != i.file_size for i, p in plan if p != (MANIFEST_NAME,)):
+        raise TransferError("invalid_package")              # header and index must agree before anything is read
+    config_total = sum(i.file_size for i, p in plan if p[0] == "build")
+    if config_total > BUNDLE_LIMIT:
+        raise TransferError("too_large")
+    return plan, index
+
+
+def _validate_package(stream):
+    """Validate a finished local package against the import bounds (everything ``_stage`` checks before extracting).
+
+    A failure is a bug or an over-limit build, never something to publish: ``too_large`` stays ``too_large``, anything
+    else is ``internal``. Bounded memory: the index is read (at most ``MAX_MANIFEST_BYTES``), no other member is."""
+    try:
+        summary = inspect_zip(stream, max_entries=MAX_MEMBERS, max_directory_bytes=MAX_DIRECTORY_BYTES)
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as archive:
+            if len(archive.infolist()) != summary.entries:
+                raise TransferError("internal")
+            _plan_archive(archive, summary)
+    except TransferError as exc:
+        raise TransferError("too_large" if exc.code == "too_large" else "internal") from None
+    except Exception:
+        raise TransferError("internal") from None
+
+
 def _stage(package, work):
     """Validate the ZIP structurally and by hash. Configuration is kept in memory; add-on packages are written only
     to exclusively created, descriptor-anchored staging files.
@@ -786,52 +875,8 @@ def _stage(package, work):
     except (zipfile.BadZipFile, OSError, ValueError):
         raise TransferError("invalid_package") from None
     with archive:
-        infos = archive.infolist()
-        if not 0 < len(infos) <= MAX_MEMBERS or len(infos) != summary.entries:
-            raise TransferError("invalid_package")
-        seen, total, plan = set(), 0, []
-        for info in infos:
-            parts = _safe_member(info.filename)
-            if parts is None or not _allowed_location(parts) or info.is_dir():
-                raise TransferError("invalid_package")
-            key = unicodedata.normalize("NFC", info.filename).casefold()
-            if key in seen:
-                raise TransferError("invalid_package")
-            seen.add(key)
-            mode = stat.S_IFMT(info.external_attr >> 16)
-            if mode not in (0, stat.S_IFREG) or info.flag_bits & 1 or info.compress_type not in (
-                    zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                raise TransferError("invalid_package")
-            if info.file_size > MAX_MEMBER_BYTES or info.file_size > max(1, info.compress_size) * MAX_RATIO:
-                raise TransferError("too_large")
-            if parts[0] == "artifacts" and info.file_size > MAX_ARTIFACT_BYTES:
-                raise TransferError("too_large")
-            if parts[0] != "artifacts" and info.file_size > MAX_CONFIG_MEMBER_BYTES:
-                raise TransferError("too_large")                # held in memory: bounded like the library's own files
-            total += info.file_size
-            if total > MAX_TOTAL_BYTES:
-                raise TransferError("too_large")
-            plan.append((info, parts))
-        index_info = next((i for i, p in plan if p == (MANIFEST_NAME,)), None)
-        if index_info is None or index_info.file_size > MAX_MANIFEST_BYTES:
-            raise TransferError("invalid_package")
-        try:
-            index = json.loads(archive.read(index_info), object_pairs_hook=_no_duplicates)
-        except (ValueError, zipfile.BadZipFile, zlib.error):
-            raise TransferError("invalid_package") from None
-        _check_index(index)
+        plan, index = _plan_archive(archive, summary)
         members = index["members"]
-        names = {i.filename for i, p in plan if p != (MANIFEST_NAME,)}
-        if names != set(members):
-            raise TransferError("invalid_package")
-        declared = sum(item["size"] for item in members.values())
-        if declared > MAX_TOTAL_BYTES:
-            raise TransferError("too_large")                    # the index's own claim is bounded before extraction
-        if any(members[i.filename]["size"] != i.file_size for i, p in plan if p != (MANIFEST_NAME,)):
-            raise TransferError("invalid_package")              # header and index must agree before anything is read
-        config_total = sum(i.file_size for i, p in plan if p[0] == "build")
-        if config_total > BUNDLE_LIMIT:
-            raise TransferError("too_large")
         manifest = frozen = None
         package_files, artifacts = {}, []
         for info, parts in plan:
