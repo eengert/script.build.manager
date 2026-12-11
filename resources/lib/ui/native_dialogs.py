@@ -101,7 +101,7 @@ class NativeDialogs:
     def render(self, text):
         """Localized text with its constrained arguments; never raises."""
         template = self.text(text.string_id)
-        args = ([text.name] if text.name else []) + [self.text(r) for r in text.refs]
+        args = ([text.name] if text.name else []) + list(getattr(text, 'versions', ())) + [self.text(r) for r in text.refs]
         if text.count >= 0:
             args.append(text.count)
         if not args:

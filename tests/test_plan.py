@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from resources.lib import addons, artifacts, frozen_install
+from resources.lib.addon_replacement import InstalledDependent, ReplacementFacts
 from resources.lib.artifacts import ArtifactStore
 from resources.lib.frozen import (
     AddonCaptureNode, CaptureStatus, DependencyEdge, FrozenBuildManifest, ProvenanceStatus,
@@ -88,6 +89,8 @@ class PlanHarness(Harness):
         self.store_root = self.profile / "addon_data" / "script.build.manager" / "frozen-artifacts"
         self.desired = replace(self.desired, frozen_install_policies=())
         self.broken = set()
+        self.not_replaceable = set()
+        self.dependents = {}
         self.node_specs = {}
         self.zips = {}
         self.kodi.addons[REPOSITORY] = ("1.0.0", True)
@@ -161,9 +164,21 @@ class PlanHarness(Harness):
         version, enabled = self.kodi.addons[addon_id]
         return FrozenInstalledAddon(addon_id, version, enabled, addon_id in self.broken)
 
+    def replacement_facts(self, addon_id):
+        """What a real backend reports about an installed add-on (D-054): replaceable, with the harness's dependents."""
+        details = self.details(addon_id)
+        if details is None:
+            return None
+        return ReplacementFacts(
+            addon_id, details.version, details.enabled, details.broken,
+            replaceable=addon_id not in self.not_replaceable,
+            active_skin=addon_id == self.kodi.skin,
+            dependents=tuple(self.dependents.get(addon_id, ())))
+
     def plan_owners(self, **overrides):
         values = dict(status=self.owners(), artifact_store=ReadOnlyArtifactStore(self.store_root),
-                      addon_details=self.details, platform_backend=SyntheticBuiltinBackend())
+                      addon_details=self.details, platform_backend=SyntheticBuiltinBackend(),
+                      replacement_facts=self.replacement_facts)
         values.update(overrides)
         return PlanOwners(**values)
 
@@ -272,15 +287,78 @@ class PlanContent(PlanBase):
         self.assertEqual(self.row(plan, MODULE).action, SoftwareAction.ENABLE)
         self.assertEqual(self.row(plan, DEMO).action, SoftwareAction.DISABLE)
 
-    def test_13_wrong_installed_exact_version_is_blocked_under_current_capability(self):
+    def test_13_wrong_installed_exact_version_is_a_replacement_shown_with_both_versions(self):
         h = self.current()
         h.kodi.addons[MODULE] = ("2.0.1", True)
         plan = h.plan()
+        self.assertEqual(plan.state, PlanState.CHANGES_READY)
+        row = self.row(plan, MODULE)
+        self.assertEqual((row.action, row.version, row.installed_version),
+                         (SoftwareAction.REPLACE_EXACT, "2.0.0", "2.0.1"))
+        self.assertEqual(self.codes(plan), set())
+        self.assertIsNotNone(plan.review)
+        self.assertTrue(plan.can_proceed)
+
+    def test_13a_upgrade_and_downgrade_are_the_same_action(self):
+        for installed in ("1.9.0", "2.0.1", "2.0.0+other.1"):
+            with self.subTest(installed=installed):
+                h = self.current()
+                h.kodi.addons[MODULE] = (installed, True)
+                row = self.row(h.plan(), MODULE)
+                self.assertEqual((row.action, row.installed_version),
+                                 (SoftwareAction.REPLACE_EXACT, installed))
+
+    def test_13d_an_active_skin_replacement_expects_a_restart(self):
+        h = self.current()
+        h.kodi.addons[SKIN] = ("0.9.0", True)
+        h.kodi.skin = SKIN
+        plan = h.plan()
+        self.assertEqual(self.row(plan, SKIN).action, SoftwareAction.REPLACE_EXACT)
+        self.assertEqual(plan.restart.expectation, RestartExpectation.EXPECTED)
+
+    def test_13e_a_replacement_that_would_break_unmanaged_software_is_blocked_with_a_reason(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("3.0.0", True)               # saved version 2.0.0 is a downgrade
+        h.dependents[MODULE] = (InstalledDependent("plugin.unmanaged", True, "3.0.0"),)
+        plan = h.plan()
         self.assertEqual(plan.state, PlanState.BLOCKED)
-        self.assertEqual(self.row(plan, MODULE).action, SoftwareAction.DIFFERENT_VERSION)
-        self.assertEqual(self.codes(plan), {(BlockerCode.DIFFERENT_VERSION_INSTALLED, MODULE)})
+        self.assertEqual(self.row(plan, MODULE).action, SoftwareAction.BLOCKED)
+        self.assertEqual(self.codes(plan), {(BlockerCode.REPLACEMENT_BREAKS_DEPENDENT, MODULE)})
         self.assertIsNone(plan.review)
-        self.assertFalse(plan.can_proceed)
+
+    def test_13f_dependents_that_accept_the_saved_version_or_are_optional_or_managed_do_not_block(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("3.0.0", True)
+        h.dependents[MODULE] = (InstalledDependent("plugin.unmanaged", True, "2.0.0"),
+                                InstalledDependent("plugin.optional", True, "9.0.0", optional=True),
+                                InstalledDependent(DEMO, True, "9.0.0"))
+        plan = h.plan()
+        self.assertEqual(plan.state, PlanState.CHANGES_READY)
+        self.assertEqual(self.row(plan, MODULE).action, SoftwareAction.REPLACE_EXACT)
+
+    def test_13g_a_platform_or_non_mutable_addon_is_never_replaced(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("2.0.1", True)
+        h.not_replaceable.add(MODULE)
+        plan = h.plan()
+        self.assertEqual(plan.state, PlanState.BLOCKED)
+        self.assertEqual(self.codes(plan), {(BlockerCode.REPLACEMENT_NOT_PERMITTED, MODULE)})
+
+    def test_13h_without_facts_a_different_version_cannot_be_judged_so_the_plan_is_incomplete(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("2.0.1", True)
+        with h.instrumented():
+            plan = h.plan_service(replacement_facts=None).preview(h.plan_target())
+        self.assertEqual(plan.state, PlanState.INCOMPLETE)
+        self.assertEqual(self.row(plan, MODULE).action, SoftwareAction.UNAVAILABLE)
+
+    def test_13i_the_installed_version_binds_the_review(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("2.0.1", True)
+        target = h.plan_target()
+        review = h.plan(target).review
+        h.kodi.addons[MODULE] = ("2.0.2", True)
+        self.assertEqual(h.validate(target, review).freshness, ReviewFreshness.STALE)
 
     def test_13b_broken_installed_addon_is_blocked(self):
         h = self.current()
@@ -293,7 +371,7 @@ class PlanContent(PlanBase):
     def test_13c_a_blocked_plan_never_carries_a_review(self):
         h = self.current()
         del h.kodi.addons[REDLIGHT_ADDON_ID]                 # work to do ...
-        h.kodi.addons[MODULE] = ("2.0.1", True)               # ... and a blocker
+        h.broken.add(MODULE)                                  # ... and a blocker (a broken install is not repaired)
         plan = h.plan()
         self.assertEqual(plan.state, PlanState.BLOCKED)
         self.assertIsNone(plan.review)
@@ -583,9 +661,10 @@ class PriorResolutions(PlanBase):
         plan = h.plan(install_resolution=resolution)
         self.assertEqual(plan.state, PlanState.NO_CHANGES, plan.to_safe_dict())
         self.assertEqual(self.row(plan, MODULE).version, "2.0.1")
-        h.kodi.addons[MODULE] = ("2.0.0", True)
-        self.assertEqual(self.row(h.plan(install_resolution=resolution), MODULE).action,
-                         SoftwareAction.DIFFERENT_VERSION)
+        h.kodi.addons[MODULE] = ("2.0.0", True)        # the saved version is not the recorded one: replaced
+        replaced = self.row(h.plan(install_resolution=resolution), MODULE)
+        self.assertEqual((replaced.action, replaced.version, replaced.installed_version),
+                         (SoftwareAction.REPLACE_EXACT, "2.0.1", "2.0.0"))
         del h.kodi.addons[MODULE]
         again = h.plan(install_resolution=resolution)
         self.assertEqual((self.row(again, MODULE).action, self.row(again, MODULE).version),
@@ -1101,7 +1180,8 @@ class Contract(unittest.TestCase):
     def test_plan_types_have_no_field_that_can_carry_free_text(self):
         from dataclasses import fields
         import resources.lib.plan_model as model
-        allowed_text = {"addon_id", "display_name", "version", "skin_id", "current_skin_id", "checked_at"}
+        allowed_text = {"addon_id", "display_name", "version", "installed_version", "skin_id", "current_skin_id",
+                        "checked_at"}
         for cls in (model.SoftwareRow, model.PlanBlocker, model.SkinPlan, model.SettingsPlan,
                     model.PrivatePlan, model.RestartPlan, model.BuildPlan, model.ReviewCheck,
                     model.ReviewIdentity):

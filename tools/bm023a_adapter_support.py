@@ -145,7 +145,7 @@ STATUS_FROZEN_PHASES = frozenset({
 STATUS_LIFECYCLE_STAGES = frozenset({
     "none", "installing_software", "quiescence_awaiting_restart", "configuring",
     "configuration_awaiting_restart", "private_verified", "activation_released",
-    "final_activation_awaiting_restart",
+    "final_activation_awaiting_restart", "replacement_awaiting_restart",
 })
 STATUS_RESTART_PHASES = frozenset({"awaiting_restart", "resuming", "needs_attention"})
 STATUS_UPDATE_POLICIES = frozenset({"AUTOMATIC", "NOTIFY_ONLY", "NEVER_CHECK"})
@@ -814,6 +814,7 @@ def _safe_held_retry_result(result: Any) -> Dict[str, Any]:
             "none", "installing_software", "quiescence_awaiting_restart",
             "configuring", "configuration_awaiting_restart", "private_verified",
             "activation_released", "final_activation_awaiting_restart",
+            "replacement_awaiting_restart",
         }
         raw_phase = getattr(transaction, "phase", None)
         phase = getattr(raw_phase, "value", raw_phase)

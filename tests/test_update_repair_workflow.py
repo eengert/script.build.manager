@@ -20,6 +20,7 @@ from resources.lib.ui import repair_view as repair
 from resources.lib.ui.controller import Route
 from resources.lib.ui.native_dialogs import NativeDialogs
 from resources.lib.ui.create_dialogs import CreateDialogs
+from resources.lib import update_repair_workflow
 from resources.lib.update_repair_workflow import UpdateRepairWorkflow
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -332,6 +333,10 @@ class RepairWorkflowTests(unittest.TestCase):
         cases = (
             (BlockerCode.DIFFERENT_VERSION_INSTALLED, SoftwareAction.DIFFERENT_VERSION, repair.S_NOTE_DIFFERENT_VERSION),
             (BlockerCode.INSTALLED_ADDON_BROKEN, SoftwareAction.BROKEN, repair.S_NOTE_BROKEN),
+            # D-054: a replacement the build needs but must not make says so, and offers no Apply.
+            (BlockerCode.REPLACEMENT_NOT_PERMITTED, SoftwareAction.BLOCKED, repair.S_NOTE_REPLACEMENT_NOT_PERMITTED),
+            (BlockerCode.REPLACEMENT_BREAKS_DEPENDENT, SoftwareAction.BLOCKED,
+             repair.S_NOTE_REPLACEMENT_BREAKS_DEPENDENT),
         )
         for code, action, note in cases:
             with self.subTest(code=code):
@@ -343,6 +348,12 @@ class RepairWorkflowTests(unittest.TestCase):
                 shown = self.ui.repair_show.call_args
                 self.assertIn(note, shown.args[1])
                 self.assert_no_apply()
+
+    def test_a_replacement_is_an_ordinary_reviewed_change_and_is_applied_after_confirmation(self):
+        replacement = plan(rows=(SoftwareRow('plugin.demo', SoftwareAction.REPLACE_EXACT, 'Demo', '1.0.0',
+                                             installed_version='2.0.0'),))
+        self.assertEqual(update_repair_workflow._limit_notes(replacement), ())
+        self.assertTrue(replacement.can_proceed)
 
     def test_pending_attention_and_incomplete_states_never_offer_apply(self):
         states = (

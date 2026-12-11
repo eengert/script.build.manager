@@ -97,6 +97,39 @@ class ReviewPage(ReviewBase):
         ])
         self.assertEqual(dialog.selects, [])
 
+    def test_a_replacement_names_the_installed_and_the_saved_version_and_the_direction(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("1.9.0", True)                        # saved 2.0.0: upgrade
+        h.kodi.addons[DEMO] = ("1.5.0", True)                          # saved 1.0.0: downgrade
+        h.kodi.addons[REDLIGHT_ADDON_ID] = ("2.6.8+other", True)       # same release, other packaging: change
+        h.save_overlay()
+        service = self.named(h)
+        dialog = review(lambda choices: service.preview(h.plan_target()))
+        _heading, body = self.body(dialog)
+        self.assertIn("\u2022 Upgrade Demo Module from version 1.9.0 to the saved version 2.0.0", body)
+        self.assertIn("\u2022 Downgrade Demo Video from version 1.5.0 to the saved version 1.0.0", body)
+        self.assertIn("\u2022 Change Red Light from version 2.6.8+other to the saved version 2.6.8", body)
+        self.assertNotIn("different version installed", body)
+        self.assertEqual(dialog.selects, [])
+
+    def test_the_final_confirmation_summary_counts_a_replacement_as_a_change(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("1.9.0", True)
+        h.save_overlay()
+        plan = self.named(h).preview(h.plan_target())
+        summary = ReviewViewModel.from_plan(plan).confirmation_summary
+        self.assertEqual(summary.change_count, 1)
+        self.assertEqual(summary.single_change.versions, ("1.9.0", "2.0.0"))
+
+    def test_an_active_skin_replacement_shows_the_restart_line(self):
+        h = self.current()
+        h.kodi.addons[SKIN] = ("0.9.0", True)
+        h.kodi.skin = SKIN
+        h.save_overlay()
+        dialog = review(lambda choices: self.named(h).preview(h.plan_target()))
+        _heading, body = self.body(dialog)
+        self.assertIn("Restart\n\u2022 Kodi will need to be closed and reopened", body)
+
     def test_disabled_installed_repository_name_flows_into_plan_and_review_text(self):
         addon_id = "repository.eengert"
         h = self.current()
@@ -151,13 +184,14 @@ class ReviewPage(ReviewBase):
         h = self.current()
         h.set_graph(extra=[("plugin.example", "1.0.0", PLUGIN_TYPE, ())])
         h.kodi.addons["plugin.example"] = ("2.0.0", True)
+        h.not_replaceable.add("plugin.example")          # e.g. a platform-provided add-on
         h.save_overlay()
         dialog = review(lambda choices: self.named(h).preview(h.plan_target()))
         heading, body = self.body(dialog)
         self.assertEqual(heading, "Build Manager can't continue yet")
         content, _, checked = body.partition("\n\n")
-        self.assertEqual(content, "\u2022 plugin.example has a different version installed. "
-                                  "Build Manager can't safely replace it yet.")
+        self.assertEqual(content, "\u2022 plugin.example has a different version installed, "
+                                  "and Build Manager can't safely replace it.")
         self.assertRegex(checked, r"^Checked at \d\d:\d\d$")
 
     def test_nothing_to_change_and_not_fully_checked_are_both_plain(self):
@@ -374,7 +408,7 @@ class ViewModel(unittest.TestCase):
                          SettingsPlan(SettingsPlanKind.UNAVAILABLE), PrivatePlan(PrivatePlanKind.UNAVAILABLE),
                          RestartPlan(), tuple(blockers[:14]), ())
         model = ReviewViewModel.from_plan(plan)
-        self.assertEqual(len(model.sections[0].lines), plan_view.MAX_LISTED if len(blockers) > 15 else 14)
+        self.assertEqual(len(model.sections[0].lines), 14)
         for gap in CheckGap:
             if gap in plan_view.GAP_TEXT:
                 self.assertIn(plan_view.GAP_TEXT[gap], PLAN_TEXT_IDS)

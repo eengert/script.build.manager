@@ -19,9 +19,11 @@ installer would refuse or fail:
   software stage would leave behind;
 * settings, private data, and pending-operation state come from the same
   read-only views Build Status uses;
-* the exact installer cannot replace a different installed version or repair a
-  broken installation (G6 is not built), so those cases are reported as
-  ``BLOCKED`` here instead of failing after the updater guard is engaged.
+* a different installed version is a ``REPLACE_EXACT`` row (D-054): the exact saved package replaces it,
+  judged by the same ``assess_replacement`` rule the installer applies, so a replacement that would be
+  refused (Build Manager itself, a platform add-on, an unmanaged dependent that needs the installed version)
+  is ``BLOCKED`` here instead of failing after the updater guard is engaged. A *broken* installation is still
+  not repaired and is reported as ``BLOCKED``.
 
 Read-only is structural: this module imports no installer, reconciler, skin
 activator, updater-policy setter, or configuration/private-resource applier,
@@ -42,6 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from resources.lib.addon_replacement import assess_replacement
 from resources.lib.artifacts import ArtifactStore, validate_addon_zip
 from resources.lib.build_identity import (
     IdentityCode,
@@ -216,6 +219,9 @@ class PlanOwners:
     artifact_store: object                     # artifact_path / metadata_path / get_metadata / read_bytes
     addon_details: Callable[[str], Optional[FrozenInstalledAddon]]   # installed add-on incl. ``broken``
     platform_backend: object = None
+    # D-054: read-only facts for judging a version replacement (``ReplacementFacts``). Without it a differing
+    # installed version cannot be judged, so the plan says so instead of guessing.
+    replacement_facts: Optional[Callable] = None
 
 
 def _utc_now() -> str:
@@ -257,6 +263,7 @@ class _Software:
         self.install_order: Tuple = ()
         self.hold_ids: Tuple[str, ...] = ()
         self.valid = True
+        self.active_skin_replaced = False       # a replacement the user is looking at: restart before configuration
 
 
 class BuildPlanService:
@@ -503,7 +510,8 @@ class BuildPlanService:
         else:
             state = PlanState.NO_CHANGES
         restart = RestartPlan(
-            RestartExpectation.EXPECTED if software.hold_ids and (has_changes or has_decision)
+            RestartExpectation.EXPECTED
+            if (software.hold_ids and (has_changes or has_decision)) or software.active_skin_replaced
             else RestartExpectation.NOT_EXPECTED)
         plan = BuildPlan(
             state=state, checked_at=now, software=rows, skin=skin, settings=settings,
@@ -541,6 +549,8 @@ class BuildPlanService:
         artifacts: List[object] = []
         outcomes: List[object] = []
         broken: Dict[str, object] = {}          # add-on -> its ``broken`` flag, when it was read
+        replacements: List[object] = []         # identity material of each judged replacement
+        managed_ids = {n.addon_id for n in frozen.addons}
 
         try:
             summary = summarize_frozen_recoverability(frozen, o.artifact_store, policies)
@@ -555,8 +565,9 @@ class BuildPlanService:
             return sw
         recover = {row.addon_id: row for row in summary.addons}
 
-        def put(addon_id, action, version="", offered=()):
-            sw.rows[addon_id] = SoftwareRow(addon_id, action, self._name(addon_id), version, offered)
+        def put(addon_id, action, version="", offered=(), installed_version=""):
+            sw.rows[addon_id] = SoftwareRow(addon_id, action, self._name(addon_id), version, offered,
+                                            installed_version)
 
         def block(addon_id, action, code):
             blockers.append(PlanBlocker(code, addon_id, self._name(addon_id)))
@@ -649,7 +660,23 @@ class BuildPlanService:
             elif detail.broken:
                 block(aid, SoftwareAction.BROKEN, BlockerCode.INSTALLED_ADDON_BROKEN)
             elif installed.version != version:
-                block(aid, SoftwareAction.DIFFERENT_VERSION, BlockerCode.DIFFERENT_VERSION_INSTALLED)
+                try:
+                    facts = o.replacement_facts(aid) if o.replacement_facts is not None else None
+                except Exception as exc:
+                    self._log_failure("replacement", exc)
+                    facts = None
+                if facts is None or facts.version != installed.version:
+                    gaps.append(CheckGap.SOFTWARE_UNAVAILABLE)
+                    put(aid, SoftwareAction.UNAVAILABLE)
+                    continue
+                refusal = assess_replacement(aid, version, facts, managed_ids)
+                replacements.append([aid, installed.version, version, facts.active_skin, refusal,
+                                     sorted([d.addon_id, d.min_version, d.optional] for d in facts.dependents)])
+                if refusal is not None:
+                    block(aid, SoftwareAction.BLOCKED, BlockerCode(refusal))
+                else:
+                    put(aid, SoftwareAction.REPLACE_EXACT, version, installed_version=installed.version)
+                    sw.active_skin_replaced = sw.active_skin_replaced or facts.active_skin
             elif installed.enabled is not node.desired_enabled:
                 put(aid, SoftwareAction.ENABLE if node.desired_enabled else SoftwareAction.DISABLE,
                     version)
@@ -665,6 +692,7 @@ class BuildPlanService:
             "prepared": None if target.prepared_resolution is None else target.prepared_resolution.to_dict(),
             "choices": sorted([a, c.value] for a, c in choices.items()),
             "outcomes": sorted(outcomes),
+            "replacements": sorted(replacements, key=lambda item: item[0]),
         }
         managed = {n.addon_id for n in installable}
         managed.update(item.addon_id for item in desired.addons)
@@ -941,6 +969,7 @@ def default_plan_owners(*, log: Optional[Callable[[str], None]] = None) -> PlanO
         status=default_status_owners(log=log),
         artifact_store=ReadOnlyArtifactStore(default_frozen_install_root() / "frozen-artifacts"),
         addon_details=backend.get_addon_details,
+        replacement_facts=backend.replacement_facts,
     )
 
 

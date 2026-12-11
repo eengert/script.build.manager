@@ -75,8 +75,9 @@ installs only, before any mutation:
     semantics. The saved bytes are required and must match. The repository is never queried,
     and a newer package is never fetched;
   - skipped: still skipped, with the skip policy and no installed copy.
-- An installed managed add-on must already match its recorded version and be healthy. A
-  different installed version or a broken installed add-on is refused (G6 stays blocked).
+- An installed managed add-on that is broken is refused. One whose installed version differs from
+  its recorded version is replaced by the recorded exact package (D-054, `ADDON_REPLACEMENT.md`),
+  upgrade or downgrade, after the same safety judgement the review showed.
 - The transaction durably records the prior fingerprint. A retry or resume with a different
   prior outcome is a different operation and is refused, never treated as equivalent.
 
@@ -97,19 +98,28 @@ that boundary.
 Different revisions carry no prior outcome. They keep the ordinary decision, preparation, and
 fresh-review path.
 
-## Supported-scope limits (G6)
+## Version replacement (D-054, formerly G6)
+
+A managed add-on installed at a different version is a reviewed `Replace` row showing the installed
+and the saved version. Apply replaces it with the exact saved package, journalled and undoable until
+the whole operation is verified (see `ADDON_REPLACEMENT.md`). Replacing the active skin ends the
+operation at a restart boundary before configuration.
+
+## Supported-scope limits
 
 These are blocked before Apply and are never worked around:
 
-- A managed add-on with a different installed version (`DIFFERENT_VERSION_INSTALLED`). Update /
-  Repair cannot change installed versions yet.
+- A replacement that is not permitted (`REPLACEMENT_NOT_PERMITTED`: Build Manager itself, a
+  platform-provided or non-mutable add-on) or that would break unmanaged software that needs the
+  installed version (`REPLACEMENT_BREAKS_DEPENDENT`). The page says which and offers no Apply.
 - A broken installed managed add-on (`INSTALLED_ADDON_BROKEN`). Update / Repair cannot repair
   it yet.
+- (`DIFFERENT_VERSION_INSTALLED` is no longer produced.)
 
 ## Not in this workflow
 
-- Uninstalling, deleting, or overwriting an installed add-on's live directory.
-- Calling `install_exact` on a version change or broken repair.
+- Uninstalling an add-on, or deleting one outside the journalled replacement described above.
+- Calling `install_exact` on a version change or broken repair (replacement has its own path).
 - Silently using a repository version.
 - Writing `applied.json`, the applied association, or the saved selection directly.
 - Any live Kodi, Test.app, device, or push activity: this module is offline and fully

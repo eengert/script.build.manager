@@ -188,12 +188,21 @@ class PriorExactOutcomeTests(unittest.TestCase):
         self.assert_refused_before_mutation(result)
         self.assertNotIn(DEMO, self.f.backend.installed)
 
-    def test_a_different_installed_version_stays_blocked_before_mutation(self):
+    def test_a_different_installed_version_is_replaced_by_the_recorded_exact_package(self):
+        """D-054: Update / Repair puts an installed add-on back to exactly what the applied outcome recorded."""
         target, prior = self.installed_prior()
-        self.f.backend.installed[DEMO] = FrozenInstalledAddon(DEMO, "9.9.9", True, False)
-        self.assert_refused_before_mutation(
-            self.f.coordinator().install_target(target, interactive=False, prior_resolution=prior))
-        self.assertEqual(self.f.backend.installed[DEMO].version, "9.9.9")
+        record = next(r for r in prior.records if r.addon_id == DEMO)
+        saved = self.f.artifacts.read_bytes(record.artifact_sha256)
+        for drifted in ("9.9.9", "0.0.1"):                       # newer and older than the recorded version
+            self.f.backend.installed[DEMO] = FrozenInstalledAddon(DEMO, drifted, True, False)
+            with patch.object(self.f.backend, 'install_exact', side_effect=forbidden):
+                result = self.f.coordinator().install_target(target, interactive=False, prior_resolution=prior)
+            self.assertEqual(result.outcome, 'complete', (drifted, result.code, result.message))
+            self.assertEqual(self.f.backend.installed[DEMO].version, record.resolved_version)
+            self.assertEqual(self.f.backend.artifacts[DEMO], saved)                    # exactly the saved bytes
+            self.assertEqual(result.resolution_manifest.resolution_fingerprint, prior.resolution_fingerprint)
+            self.assertIsNone(self.f.store.inspect())
+        self.assertEqual(self.f.backend.replace_calls[-1], (DEMO, "0.0.1", record.resolved_version))
 
     def test_a_broken_installed_add_on_stays_blocked_before_mutation(self):
         target, prior = self.installed_prior()

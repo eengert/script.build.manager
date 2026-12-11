@@ -512,9 +512,23 @@ class FrozenInstallTest(unittest.TestCase):
         self.assertEqual(result.outcome, "complete")
         self.assertNotIn("repository.bm022.fixture", self.backend.install_calls)
 
-    def test_wrong_installed_version_fails_closed(self):
+    def test_wrong_installed_version_is_replaced_by_the_saved_one_but_never_by_install_exact(self):
+        """D-054: the installer replaces through its journalled path; ``install_exact`` itself still refuses."""
         self.backend.installed["repository.bm022.fixture"] = FrozenInstalledAddon(
             "repository.bm022.fixture", "2.0.0", True
+        )
+        with self.assertRaises(Exception):
+            self.backend.install_exact("repository.bm022.fixture", "1.0.0", b"x")
+        result = self._coordinator().install(
+            self._manifest(), manifest_path="/fixture.json", device_profile_id="test"
+        )
+        self.assertEqual(result.outcome, "complete", (result.code, result.message))
+        self.assertEqual(self.backend.installed["repository.bm022.fixture"].version, "1.0.0")
+        self.assertEqual(self.backend.replace_calls, [("repository.bm022.fixture", "2.0.0", "1.0.0")])
+
+    def test_broken_installed_version_still_fails_closed(self):
+        self.backend.installed["repository.bm022.fixture"] = FrozenInstalledAddon(
+            "repository.bm022.fixture", "1.0.0", True, True
         )
         result = self._coordinator().install(
             self._manifest(), manifest_path="/fixture.json", device_profile_id="test"
@@ -522,6 +536,7 @@ class FrozenInstallTest(unittest.TestCase):
         self.assertEqual(result.outcome, "needs_attention")
         self.assertEqual(self.store.inspect().phase, FrozenInstallPhase.NEEDS_ATTENTION)
         self.assertEqual(self.policy.policy, AddonUpdatePolicy.NEVER_CHECK)
+        self.assertEqual(self.backend.replace_calls, [])
 
     def test_hash_tampering_fails_before_install(self):
         manifest = self._manifest()

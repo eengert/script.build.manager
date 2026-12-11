@@ -24,7 +24,7 @@ S_REVISION_HEADING = 32908
 S_APPLIED_MARK = 32909            # marks the applied revision in the chooser
 S_HEALTHY_TITLE = 32910           # Current / Healthy
 S_HEALTHY_BODY = 32911
-S_NOTE_DIFFERENT_VERSION = 32912  # G6: a different installed version cannot be replaced yet
+S_NOTE_DIFFERENT_VERSION = 32912  # legacy (G6): no longer produced since D-054; kept for the identifier set
 S_NOTE_BROKEN = 32913             # G6: a broken installed add-on cannot be repaired yet
 S_APPLIED_DETAIL = 32915          # applied build details (help-style viewer)
 S_DESIRED_DETAIL = 32916          # desired revision details (help-style viewer)
@@ -38,10 +38,15 @@ S_COMPLETE_WITH_EXCEPTIONS = 32816  # verified, with accepted skips or reviewed 
 S_BACK = 32113
 S_HELP = 32112
 
+S_NOTE_REPLACEMENT_NOT_PERMITTED = 33049   # D-054: a version replacement this build needs is not allowed
+S_NOTE_REPLACEMENT_BREAKS_DEPENDENT = 33050
+
 # Each supported-scope limit that stops a reviewed plan from being applied.
 NOTE_FOR_BLOCKER = {
     BlockerCode.DIFFERENT_VERSION_INSTALLED: S_NOTE_DIFFERENT_VERSION,
     BlockerCode.INSTALLED_ADDON_BROKEN: S_NOTE_BROKEN,
+    BlockerCode.REPLACEMENT_NOT_PERMITTED: S_NOTE_REPLACEMENT_NOT_PERMITTED,
+    BlockerCode.REPLACEMENT_BREAKS_DEPENDENT: S_NOTE_REPLACEMENT_BREAKS_DEPENDENT,
 }
 
 

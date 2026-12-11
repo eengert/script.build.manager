@@ -72,7 +72,8 @@ class SoftwareAction(str, Enum):
     DISABLE = "disable"
     ACCEPTED_SKIP = "accepted_skip"
     DECISION = "decision"                        # saved package missing; the user chooses
-    DIFFERENT_VERSION = "different_version"      # blocked: replacing a version is not supported yet
+    REPLACE_EXACT = "replace_exact"              # the saved version replaces a different installed one (D-054)
+    DIFFERENT_VERSION = "different_version"      # blocked: kept for old evidence; the planner no longer emits it
     BROKEN = "broken"                            # blocked: repairing a broken install is not supported yet
     PACKAGE_MISSING = "package_missing"          # blocked: no way to obtain this add-on
     NOT_SAVED = "not_saved"                      # blocked: the build manages it but did not save it
@@ -82,7 +83,7 @@ class SoftwareAction(str, Enum):
 
 CHANGE_ACTIONS = frozenset({
     SoftwareAction.INSTALL_EXACT, SoftwareAction.INSTALL_REPOSITORY,
-    SoftwareAction.ENABLE, SoftwareAction.DISABLE,
+    SoftwareAction.ENABLE, SoftwareAction.DISABLE, SoftwareAction.REPLACE_EXACT,
 })
 BLOCKING_ACTIONS = frozenset({
     SoftwareAction.DIFFERENT_VERSION, SoftwareAction.BROKEN, SoftwareAction.PACKAGE_MISSING,
@@ -105,6 +106,8 @@ class BlockerCode(str, Enum):
     PRIVATE_DATA_UNUSABLE = "private_data_unusable"
     OPERATION_PENDING = "operation_pending"
     OPERATION_NEEDS_ATTENTION = "operation_needs_attention"
+    REPLACEMENT_NOT_PERMITTED = "replacement_not_permitted"
+    REPLACEMENT_BREAKS_DEPENDENT = "replacement_breaks_dependent"
 
 
 class BlockerCategory(str, Enum):
@@ -130,13 +133,16 @@ BLOCKER_CATEGORY = {
     BlockerCode.PRIVATE_DATA_UNUSABLE: BlockerCategory.PRIVATE_DATA,
     BlockerCode.OPERATION_PENDING: BlockerCategory.OPERATION,
     BlockerCode.OPERATION_NEEDS_ATTENTION: BlockerCategory.OPERATION,
+    BlockerCode.REPLACEMENT_NOT_PERMITTED: BlockerCategory.SOFTWARE,
+    BlockerCode.REPLACEMENT_BREAKS_DEPENDENT: BlockerCategory.SOFTWARE,
 }
 # Blockers that always concern one add-on.
 ADDON_BLOCKERS = frozenset({
     BlockerCode.DIFFERENT_VERSION_INSTALLED, BlockerCode.INSTALLED_ADDON_BROKEN,
     BlockerCode.PACKAGE_MISSING, BlockerCode.ADDON_NOT_IN_SAVED_SOFTWARE,
     BlockerCode.SKIPPED_ADDON_PRESENT, BlockerCode.CHOICE_NOT_PERMITTED,
-    BlockerCode.USER_CANCELLED,
+    BlockerCode.USER_CANCELLED, BlockerCode.REPLACEMENT_NOT_PERMITTED,
+    BlockerCode.REPLACEMENT_BREAKS_DEPENDENT,
 })
 _ACTION_BLOCKER = {
     SoftwareAction.DIFFERENT_VERSION: BlockerCode.DIFFERENT_VERSION_INSTALLED,
@@ -210,6 +216,24 @@ def _addon_id(value: object, label: str, *, allow_empty: bool = False) -> str:
     _require(isinstance(value, str) and _ADDON_ID.fullmatch(value) is not None,
              "unsupported %s" % label)
     return value
+
+
+def version_direction(installed: str, target: str) -> str:
+    """``"upgrade"``, ``"downgrade"`` or ``"change"`` for display only; replacing is the same action either way.
+
+    Only the leading dotted-numeric release is compared. Anything else (unparseable, or equal releases that differ
+    only in packaging) is a plain ``"change"``, never a claim about order.
+    """
+    def parse(value):
+        match = re.match(r"^(\d+(?:\.\d+)*)", value or "")
+        return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+    first, second = parse(installed), parse(target)
+    if first is None or second is None:
+        return "change"
+    length = max(len(first), len(second))
+    first, second = first + (0,) * (length - len(first)), second + (0,) * (length - len(second))
+    return "change" if first == second else ("upgrade" if second > first else "downgrade")
 
 
 def _digest(material: object) -> str:
@@ -287,13 +311,17 @@ class ReviewCheck:
 
 @dataclass(frozen=True)
 class SoftwareRow:
-    """One managed add-on. ``version`` is the saved version an install would use."""
+    """One managed add-on. ``version`` is the saved version an install would use.
+
+    ``installed_version`` is set only on a ``REPLACE_EXACT`` row: the different version Kodi has now.
+    """
 
     addon_id: str
     action: SoftwareAction
     display_name: str = ""
     version: str = ""
     choices: Tuple[DecisionChoice, ...] = ()
+    installed_version: str = ""
 
     def __post_init__(self) -> None:
         _addon_id(self.addon_id, "software row id")
@@ -313,6 +341,15 @@ class SoftwareRow:
             _require(not self.choices, "only a decision row offers choices")
         _require(self.action is not SoftwareAction.INSTALL_EXACT or self.version != "",
                  "an exact install names its version")
+        _require(self.installed_version == "" or (isinstance(self.installed_version, str)
+                                                  and _VERSION.fullmatch(self.installed_version) is not None),
+                 "unsupported installed version")
+        _require((self.action is SoftwareAction.REPLACE_EXACT)
+                 == (self.installed_version != ""),
+                 "only a replacement names the installed version")
+        _require(self.action is not SoftwareAction.REPLACE_EXACT
+                 or (self.version != "" and self.version != self.installed_version),
+                 "a replacement names two different versions")
 
     @property
     def label(self) -> str:
@@ -506,8 +543,8 @@ class BuildPlan:
         """Everything that defines what would happen, excluding the check time."""
         return {
             "state": self.state.value,
-            "software": [[r.addon_id, r.action.value, r.version, [c.value for c in r.choices]]
-                         for r in self.software],
+            "software": [[r.addon_id, r.action.value, r.version, [c.value for c in r.choices],
+                          r.installed_version] for r in self.software],
             "skin": [self.skin.kind.value, self.skin.skin_id, self.skin.current_skin_id],
             "settings": [self.settings.kind.value, self.settings.changing],
             "private": self.private.kind.value,
@@ -523,6 +560,7 @@ class BuildPlan:
             "checked_at": self.checked_at,
             "software": [{"addon_id": r.addon_id, "action": r.action.value,
                           "display_name": r.display_name, "version": r.version,
+                          "installed_version": r.installed_version,
                           "choices": [c.value for c in r.choices]} for r in self.software],
             "skin": {"kind": self.skin.kind.value, "skin_id": self.skin.skin_id,
                      "current_skin_id": self.skin.current_skin_id,

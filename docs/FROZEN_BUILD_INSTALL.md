@@ -29,8 +29,9 @@ this workflow. BM-022 therefore reuses Build Manager's previously reviewed
 staged-package boundary: extract into a same-filesystem temporary directory,
 validate the add-on identity and version, atomically rename into the Kodi
 add-ons directory, request `UpdateLocalAddons`, and verify the registered
-version and health. Existing exact healthy versions are idempotently reused;
-replacement or downgrade is not silently attempted.
+version and health. Existing exact healthy versions are idempotently reused.
+`install_exact` still never replaces anything. A different installed version is replaced only through the
+reviewed, journalled path of D-054 (`ADDON_REPLACEMENT.md`), always with the exact saved package.
 
 ## Transaction and updater quarantine
 

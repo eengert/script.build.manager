@@ -12,8 +12,9 @@ from typing import Optional
 from resources.lib.plan_model import (
     BlockerCode, BuildPlan, CHANGE_ACTIONS, DecisionChoice, MAX_COUNT, MAX_SOFTWARE_ROWS,
     PlanState, PrivatePlanKind, RestartExpectation, SettingsPlanKind, SkinPlanKind, SoftwareAction,
+    version_direction,
 )
-from resources.lib.status_model import CheckGap
+from resources.lib.status_model import CheckGap, is_plain_name
 from resources.lib.ui.models import Semantic
 from resources.lib.ui.status_view import GAP_TEXT, S_CHECKED_AT, S_CLOSE, S_MORE_ITEMS
 from resources.lib.ui.status_view import _conversion_observer
@@ -35,6 +36,8 @@ SOFTWARE_LINE = {
     SoftwareAction.ENABLE: 32622, SoftwareAction.DISABLE: 32623, SoftwareAction.ACCEPTED_SKIP: 32624,
     SoftwareAction.DECISION: 32625,
 }
+# D-054: a saved version replaces a different installed one: "<name> from version A to the saved version B".
+REPLACE_LINE = {'upgrade': 33044, 'downgrade': 33045, 'change': 33046}
 S_CURRENT_MANY, S_CURRENT_ONE, S_UNCHECKED_ADDON, S_ALL_MATCH = 32626, 32627, 32628, 32629
 SKIN_LINE = {SkinPlanKind.SWITCH: 32630, SkinPlanKind.CURRENT: 32631, SkinPlanKind.UNAVAILABLE: 32632}
 S_SETTINGS_MANY, S_SETTINGS_ONE = 32640, 32641
@@ -52,12 +55,14 @@ BLOCKER_LINE = {            # one line per blocker; an add-on name fills the %s 
     BlockerCode.SOFTWARE_PLAN_INVALID: 32678, BlockerCode.BUILD_DEFINITION_INVALID: 32679,
     BlockerCode.PRIVATE_DATA_MISSING: 32680, BlockerCode.PRIVATE_DATA_UNUSABLE: 32681,
     BlockerCode.OPERATION_PENDING: 32682, BlockerCode.OPERATION_NEEDS_ATTENTION: 32683,
+    BlockerCode.REPLACEMENT_NOT_PERMITTED: 33047, BlockerCode.REPLACEMENT_BREAKS_DEPENDENT: 33048,
 }
 NAMED_BLOCKERS = frozenset({
     BlockerCode.DIFFERENT_VERSION_INSTALLED, BlockerCode.INSTALLED_ADDON_BROKEN,
     BlockerCode.PACKAGE_MISSING, BlockerCode.ADDON_NOT_IN_SAVED_SOFTWARE,
     BlockerCode.SKIPPED_ADDON_PRESENT, BlockerCode.CHOICE_NOT_PERMITTED,
     BlockerCode.CHOICE_CONFLICTS_WITH_BUILD, BlockerCode.USER_CANCELLED,
+    BlockerCode.REPLACEMENT_NOT_PERMITTED, BlockerCode.REPLACEMENT_BREAKS_DEPENDENT,
 })
 S_BLOCKER_GENERIC = 32684
 S_DECISION_HEADING = 32690
@@ -73,6 +78,7 @@ PLAN_TEXT_IDS = frozenset(
      S_CONFIRMATION_SUMMARY]
     + list(TITLE.values()) + list(SOFTWARE_LINE.values()) + list(SKIN_LINE.values())
     + list(SETTINGS_LINE.values()) + list(PRIVATE_LINE.values()) + list(BLOCKER_LINE.values())
+    + list(REPLACE_LINE.values())
     + list(CHOICE_LABEL.values()) + list(GAP_TEXT.values()))
 
 MAX_LISTED = 15
@@ -83,13 +89,14 @@ class Text:
     """A localized string reference with optional, constrained arguments.
 
     Placeholders are filled in this order: ``name`` (a validated add-on or skin
-    name, optionally followed by a validated version), then each ``refs`` entry
+    name), each of ``versions`` (validated version strings), then each ``refs`` entry
     (an allowlisted string identifier, rendered localized), then ``count``.
     """
     string_id: int
     count: int = -1
     name: str = ''
     refs: tuple = ()
+    versions: tuple = ()
 
     def __post_init__(self):
         if type(self.string_id) is not int or self.string_id not in PLAN_TEXT_IDS:
@@ -101,6 +108,9 @@ class Text:
         if not isinstance(self.refs, tuple) or len(self.refs) > 2 or any(
                 type(r) is not int or r not in PLAN_TEXT_IDS for r in self.refs):
             raise ValueError('unsupported plan text')
+        if not isinstance(self.versions, tuple) or len(self.versions) > 2 or any(
+                not isinstance(v, str) or not 0 < len(v) <= 64 or not is_plain_name(v) for v in self.versions):
+            raise ValueError('unsupported plan versions')
 
 
 @dataclass(frozen=True)
@@ -183,9 +193,7 @@ def _confirmation_summary(plan, repository_current=()):
     accepted_skip_count = 0
     for row in plan.software:
         if row.action in CHANGE_ACTIONS:
-            string_id = (32621 if row.action is SoftwareAction.INSTALL_EXACT
-                         and row.addon_id in repository_current else SOFTWARE_LINE[row.action])
-            changes.append(Text(string_id, name=_row_name(row)))
+            changes.append(_software_text(row, repository_current))
             change_count += 1
         elif row.action is SoftwareAction.ACCEPTED_SKIP:
             accepted_skip_count += 1
@@ -235,9 +243,8 @@ def _sections(plan, repository_current=(), fully_listed=False):
             lines.append(Text(GAP_TEXT[CheckGap.INSPECTION_FAILED]))
         return (ReviewSection(None, listed_lines(lines)),)
     sections = []
-    listed = [Text(32621 if r.addon_id in repository_current and r.action is SoftwareAction.INSTALL_EXACT
-                   else SOFTWARE_LINE[r.action], name=_row_name(r)) for r in plan.software
-              if r.action in SOFTWARE_LINE]
+    listed = [_software_text(r, repository_current) for r in plan.software
+              if r.action in SOFTWARE_LINE or r.action is SoftwareAction.REPLACE_EXACT]
     current = len([r for r in plan.software if r.action is SoftwareAction.CURRENT])
     if current:
         listed.append(Text(S_CURRENT_ONE) if current == 1 else Text(S_CURRENT_MANY, current))
@@ -258,6 +265,16 @@ def _sections(plan, repository_current=(), fully_listed=False):
     if plan.restart.expectation is RestartExpectation.EXPECTED:
         sections.append(ReviewSection(Text(S_RESTART), (Text(S_RESTART_EXPECTED),)))
     return tuple(sections)
+
+
+def _software_text(row, repository_current=()):
+    """One software line. A replacement shows the installed and the saved version, so the review says what changes."""
+    if row.action is SoftwareAction.REPLACE_EXACT:
+        direction = version_direction(row.installed_version, row.version)
+        return Text(REPLACE_LINE[direction], name=row.label[:100], versions=(row.installed_version, row.version))
+    string_id = (32621 if row.action is SoftwareAction.INSTALL_EXACT and row.addon_id in repository_current
+                 else SOFTWARE_LINE[row.action])
+    return Text(string_id, name=_row_name(row))
 
 
 def _row_name(row):

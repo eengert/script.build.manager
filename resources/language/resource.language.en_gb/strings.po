@@ -1604,3 +1604,31 @@ msgstr ""
 msgctxt "#32991"
 msgid "%s add-ons in this package are local copies of files installed on this device, not original packages. Check them before sharing the package."
 msgstr ""
+
+msgctxt "#33044"
+msgid "Upgrade %s from version %s to the saved version %s"
+msgstr ""
+
+msgctxt "#33045"
+msgid "Downgrade %s from version %s to the saved version %s"
+msgstr ""
+
+msgctxt "#33046"
+msgid "Change %s from version %s to the saved version %s"
+msgstr ""
+
+msgctxt "#33047"
+msgid "%s has a different version installed, and Build Manager can't safely replace it."
+msgstr ""
+
+msgctxt "#33048"
+msgid "%s has a different version installed, and other software on this device needs that version. Nothing was changed."
+msgstr ""
+
+msgctxt "#33049"
+msgid "An installed add-on can't be replaced by its saved version safely, so nothing was changed."
+msgstr ""
+
+msgctxt "#33050"
+msgid "Other software on this device needs an installed version that this build would replace. Nothing was changed."
+msgstr ""

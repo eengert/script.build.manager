@@ -6,6 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Install Build and Update / Repair now replace an installed add-on whose version differs from the saved one with
+  the exact saved package, upgrade or downgrade (previously "has a different version installed" blocked the whole
+  build). The review lists each replacement with the installed and the saved version. Settings and data in an
+  add-on's own data folder are kept. Enabled add-ons are stopped, replaced in dependency order, verified and
+  started again; the previous copy is kept until the whole operation is verified, so a failure or an interruption
+  restores it. Replacing the skin Kodi is showing stops at a restart boundary before configuration. Build Manager
+  itself, platform-provided add-ons, and downgrades that would break unmanaged software are refused with a reason.
+  A repository version is never substituted. (Not yet qualified in a Kodi session.)
 - Read-only Build Status: a fresh check of managed add-ons, skin, supported
   settings and private settings, plus pending-restart and needs-attention
   state, shown in a plain-language native page with Check Again and Help.
