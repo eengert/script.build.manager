@@ -2,7 +2,8 @@
 
 ## December 11 checkpoint — D-052: 0.1.7 BUILD EXPORT/IMPORT IMPLEMENTED LOCALLY (not released)
 
-- Eric's real 0.1.6 Create Build (58 add-ons plus skin) succeeded. Export Build / Import Build, post-Create export offer and the `build_transfer` service are committed locally; awaiting Supervisor review. The Kodi VFS adapter (`XbmcVfsFs`) is verified only against a simulated folder.
+- Eric's real 0.1.6 Create Build (58 add-ons plus skin) succeeded. Export Build / Import Build, post-Create export offer and the `build_transfer` service are committed locally; awaiting Supervisor review. The Kodi VFS adapter (`XbmcVfsFs`) is verified only against simulations.
+- **D-052 correction (independent review NOT PASS; six blockers corrected locally, see DECISIONS.md and `docs/BUILD_TRANSFER_VFS.md`):** token-owned export names, no temp sweeps, single-read validated snapshot, bound artifact metadata, recoverable import, bounded memory. Awaiting re-review. Not exercised on real SMB/NFS.
 
 ## December 11 checkpoint — D-051: 0.1.6 PUBLISHED (authoritative)
 

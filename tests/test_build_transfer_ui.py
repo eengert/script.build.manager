@@ -50,7 +50,8 @@ class MenuTests(UiFixture):
         ui.run()
         self.assertEqual(1, len([p for p in self.fs.files if p.endswith(".buildmanager.zip")]))
         heading, message = dialog.oks[0]
-        self.assertIn(package_filename(self.entry.display_name, self.entry.build_version), message)
+        stem = package_filename(self.entry.display_name, self.entry.build_version)[:-len(".buildmanager.zip")]
+        self.assertRegex(message, re.escape(stem) + r" \([0-9a-f]{12}\)\.buildmanager\.zip")
         self.assertIn("Private settings and credentials are never included", message)
         ui, dialog = self.ui(self.target, [7, 0, -1])
         ui.run()

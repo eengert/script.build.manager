@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import tempfile
 import unittest
@@ -17,55 +18,10 @@ from resources.lib.build_transfer import (
     package_filename, write_package,
 )
 from tests import test_create_workflow as cw
+from tests.kodi_vfs_fake import KodiFs
 
 
-class FakeFs(TransferFs):
-    """An in-memory remote folder tree with fault injection; the same object serves smb://, nfs:// and local paths."""
-
-    def __init__(self, folders=("smb://nas/builds",)):
-        self.files, self.dirs = {}, set()
-        for folder in folders:
-            self.dirs.add(folder.rstrip("/"))
-        self.fail_after = None          # raise after this many bytes were written
-        self.corrupt_writes = False     # silently damage what is stored
-        self.truncate_to = None         # store only this many bytes, report success
-        self.rename_ok = True
-        self.lie_size = None
-        self.writes = []
-
-    def isdir(self, path): return path.rstrip("/") in self.dirs
-    def exists(self, path): return path in self.files or path.rstrip("/") in self.dirs
-    def listdir(self, path):
-        prefix = path.rstrip("/") + "/"
-        return [], [p[len(prefix):] for p in self.files if p.startswith(prefix) and "/" not in p[len(prefix):]]
-    def size(self, path):
-        return self.lie_size if self.lie_size is not None else len(self.files[path])
-    def read_chunks(self, path):
-        data = self.files[path]
-        for i in range(0, len(data), 65536):
-            yield data[i:i + 65536]
-    def write_new(self, path, chunks):
-        if path in self.files:
-            raise FileExistsError(path)
-        buffer = bytearray()
-        self.files[path] = buffer
-        self.writes.append(path)
-        for chunk in chunks:
-            buffer.extend(chunk)
-            if self.fail_after is not None and len(buffer) >= self.fail_after:
-                raise OSError("connection lost")
-        data = bytes(buffer)
-        if self.corrupt_writes:
-            data = data[:100] + bytes([data[100] ^ 0xFF]) + data[101:]
-        if self.truncate_to is not None:
-            data = data[:self.truncate_to]
-        self.files[path] = data
-    def rename(self, source, destination):
-        if not self.rename_ok or destination in self.files:
-            return False
-        self.files[destination] = self.files.pop(source)
-        return True
-    def delete(self, path): return self.files.pop(path, None) is not None
+FakeFs = KodiFs        # the simulated folder follows what Kodi VFS really provides (tests/kodi_vfs_fake.py)
 
 
 class Fixture(unittest.TestCase):
@@ -138,7 +94,8 @@ class ExportTests(Fixture):
     def test_writes_a_readable_package_to_the_folder(self):
         result = self.export()
         self.assertEqual("written", result.status)
-        self.assertEqual(package_filename(self.entry.display_name, self.entry.build_version), result.filename)
+        stem = package_filename(self.entry.display_name, self.entry.build_version)[:-len(SUFFIX)]
+        self.assertRegex(result.filename, "^" + re.escape(stem) + r" \([0-9a-f]{12}\)" + re.escape(SUFFIX) + "$")
         self.assertEqual(self.folder + "/" + result.filename, result.path)
         self.assertEqual([result.filename], list_packages(self.folder, self.fs))
         self.assertEqual([], [p for p in self.fs.files if p.endswith(".partial")])
@@ -171,22 +128,14 @@ class ExportTests(Fixture):
     def test_local_copies_are_counted_for_disclosure(self):
         self.assertEqual(0, self.export().local_copies)
 
-    def test_a_different_file_with_the_same_name_is_never_overwritten(self):
+    def test_a_different_file_with_the_same_readable_name_is_never_overwritten(self):
         target = self.folder + "/" + package_filename(self.entry.display_name, self.entry.build_version)
         self.fs.files[target] = b"somebody else's file"
         result = self.export()
         self.assertEqual("written", result.status)
         self.assertNotEqual(target, result.path)
-        self.assertIn("(2)", result.filename)
         self.assertEqual(b"somebody else's file", self.fs.files[target])
-
-    def test_a_foreign_partial_file_blocks_the_export_untouched(self):
-        target = self.folder + "/" + package_filename(self.entry.display_name, self.entry.build_version)
-        self.fs.files[target + ".partial"] = b"in progress"
-        with self.assertRaises(TransferError) as caught:
-            self.export()
-        self.assertEqual("conflict", caught.exception.code)
-        self.assertEqual(b"in progress", self.fs.files[target + ".partial"])
+        self.assertEqual([], self.fs.written_over)
 
     def test_destination_problems(self):
         for folder, code in (("", "destination_missing"), ("   ", "destination_missing"),

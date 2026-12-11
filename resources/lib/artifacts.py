@@ -167,12 +167,16 @@ class ArtifactStore:
         metadata_file = self.metadata_path(metadata.sha256)
         if destination.exists():
             try:
-                existing = destination.read_bytes()
+                same = self._file_digest(destination) == (metadata.sha256, metadata.size)
             except OSError as exc:
                 raise ArtifactStoreError("cannot read existing artifact") from exc
-            if existing != zip_bytes:
+            if not same:
                 raise ArtifactStoreError("existing artifact bytes do not match digest")
-            self._verify_metadata_identity(metadata_file, metadata)
+            # Recovery (D-052): the artifact is published before its metadata, so a kill or a racing importer can leave
+            # complete, digest-verified bytes with no metadata yet. Publishing the metadata is no-replace and
+            # idempotent, so any importer may finish what another started.
+            self._publish_metadata(metadata_file, metadata)
+            self._fsync_directory()
             return self._read_metadata(metadata_file)
 
         fd, temp_name = tempfile.mkstemp(
@@ -189,42 +193,29 @@ class ArtifactStore:
                 os.link(temp_path, destination)
                 published_by_us = True
             except FileExistsError:
-                if destination.read_bytes() != zip_bytes:
+                if self._file_digest(destination) != (metadata.sha256, metadata.size):
                     raise ArtifactStoreError("existing artifact bytes do not match digest")
             os.unlink(temp_path)
             self._publish_metadata(metadata_file, metadata)
             self._fsync_directory()
             self._verify_readback(destination, metadata)
-            return metadata
-        except ArtifactError:
+            return self._read_metadata(metadata_file)
+        except (ArtifactError, OSError, ValueError) as exc:
+            # A published artifact is complete, immutable and named by its digest; another importer may already rely
+            # on it, so it is never removed because a later step failed: a retry finishes the missing metadata.
+            # The one exception is bytes that no longer match their own digest, which nobody can rely on.
             if published_by_us:
                 try:
-                    destination.unlink()
-                except FileNotFoundError:
-                    pass
-                try:
-                    metadata_file.unlink()
-                except FileNotFoundError:
+                    if self._file_digest(destination) != (metadata.sha256, metadata.size):
+                        destination.unlink()
+                except (FileNotFoundError, OSError):
                     pass
             try:
                 temp_path.unlink()
             except FileNotFoundError:
                 pass
-            raise
-        except (OSError, ValueError) as exc:
-            if published_by_us:
-                try:
-                    destination.unlink()
-                except FileNotFoundError:
-                    pass
-                try:
-                    metadata_file.unlink()
-                except FileNotFoundError:
-                    pass
-            try:
-                temp_path.unlink()
-            except FileNotFoundError:
-                pass
+            if isinstance(exc, ArtifactError):
+                raise
             raise ArtifactStoreError("artifact publication failed") from exc
 
     def get_metadata(self, sha256: str) -> ArtifactMetadata:
@@ -325,9 +316,18 @@ class ArtifactStore:
             raise ArtifactStoreError("existing artifact metadata does not match")
 
     @staticmethod
-    def _verify_readback(path: Path, expected: ArtifactMetadata) -> None:
-        data = path.read_bytes()
-        if len(data) != expected.size or hashlib.sha256(data).hexdigest() != expected.sha256:
+    def _file_digest(path: Path) -> Tuple[str, int]:
+        """SHA-256 and size of a file read in chunks (no second whole-artifact buffer next to the one in hand)."""
+        digest, size = hashlib.sha256(), 0
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+        return digest.hexdigest(), size
+
+    @classmethod
+    def _verify_readback(cls, path: Path, expected: ArtifactMetadata) -> None:
+        if cls._file_digest(path) != (expected.sha256, expected.size):
             raise ArtifactStoreError("artifact read-back verification failed")
 
     def _fsync_directory(self) -> None:

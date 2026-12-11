@@ -7,9 +7,17 @@ to). Nothing private can be in it: it is made only from the already validated pu
 artifact store, never from the private overlay store, settings or credentials.
 
 Import never trusts a package. It is copied to a local temporary file, every member is bounded and hash-checked,
-extraction goes only to a fresh owned staging directory, a scratch library proves the whole build validates, and only
-then are artifacts stored and the build registered, in that order. Nothing is installed, selected or applied.
-Remote folders (local, SMB, NFS) are reached only through an injected file-system object (Kodi VFS in production).
+extraction goes only to a fresh owned staging directory, a scratch library proves the whole build validates, every
+artifact record is bound to the frozen manifest, and only then are artifacts stored and the build registered, in that
+order. Nothing is installed, selected or applied.
+
+Destination folders (local, SMB, NFS) are reached only through an injected file-system object (Kodi VFS in production).
+Kodi's VFS offers no exclusive create and no no-replace rename (docs/BUILD_TRANSFER_VFS.md), so nothing here ever
+relies on either: every name this module writes carries a fresh unguessable token, hence is owned by construction, and
+only names that carry the operation's own token are ever replaced-onto or deleted.
+
+Resource bounds: aggregate limits are enforced from declared sizes before any artifact is buffered, and at most one
+artifact (itself capped) is held in memory at a time, in both directions.
 """
 from __future__ import annotations
 
@@ -18,9 +26,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import tempfile
+import time
 import unicodedata
 import zipfile
 import zlib
@@ -42,6 +52,8 @@ PARTIAL_SUFFIX = ".partial"
 MAX_PACKAGE_BYTES = 1536 * 1024 * 1024
 MAX_MEMBERS = 4000
 MAX_MEMBER_BYTES = 256 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 100 * 1024 * 1024       # the ceiling validate_addon_zip itself enforces for one add-on package
+MAX_IDENTICAL_SCAN = 25
 MAX_TOTAL_BYTES = 2048 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_DEPTH = 8
@@ -49,6 +61,7 @@ MAX_RATIO = 500
 CHUNK = 1024 * 1024
 
 _SHA = re.compile(r"[0-9a-f]{64}")
+_RECORD_KEYS = frozenset({"sha256", "size", "addon_id", "version", "filename", "source"})
 _SEGMENT_BAD = re.compile(r"[\\:/\x00-\x1f\x7f]")
 
 
@@ -86,10 +99,61 @@ def package_filename(name, version):
     return f"{_slug(name, 'Build', 60)} {_slug(version, '0', 32)}{SUFFIX}"
 
 
+# ---- owned temporary storage ------------------------------------------------------------------------------------------
+
+class _OwnedWork:
+    """One operation's private working directory, and nothing else.
+
+    ``tmp_root`` must be a real directory (never a link). The directory is created fresh with ``mkdtemp`` and its
+    identity is recorded; on exit it is removed only if it is still exactly that directory, directly inside
+    ``tmp_root``. Nothing else under ``tmp_root`` (another operation's directory, leftovers of a crashed run) is ever
+    listed, swept or removed."""
+
+    def __init__(self, tmp_root, prefix):
+        self.root, self.prefix, self.path, self._identity = os.fspath(tmp_root), prefix, None, None
+
+    def __enter__(self):
+        try:
+            info = os.lstat(self.root)
+        except OSError:
+            raise TransferError("internal") from None
+        if not os.path.isabs(self.root) or not stat.S_ISDIR(info.st_mode):      # lstat: a link is refused here
+            raise TransferError("internal")
+        try:
+            path = tempfile.mkdtemp(prefix=self.prefix, dir=self.root)
+            made = os.lstat(path)
+        except OSError:
+            raise TransferError("internal") from None
+        self.path, self._identity = path, (made.st_dev, made.st_ino)
+        if not stat.S_ISDIR(made.st_mode) or os.path.dirname(path) != self.root.rstrip("/"):
+            self._remove()
+            raise TransferError("internal")
+        return path
+
+    def __exit__(self, *_exc):
+        self._remove()
+        return False
+
+    def _remove(self):
+        if self.path is None:
+            return
+        try:
+            info = os.lstat(self.path)
+        except OSError:
+            return
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == self._identity:
+            shutil.rmtree(self.path, ignore_errors=True)
+        # else: whatever is there now is not the directory this operation made; it is left untouched
+
+
 # ---- file system abstraction ---------------------------------------------------------------------------------------
 
 class TransferFs:
-    """What transfer needs from a folder, local or remote. Paths are plain strings; Kodi VFS in production."""
+    """What transfer needs from a folder, local or remote. Paths are plain strings; Kodi VFS in production.
+
+    The contract is deliberately the weakest one Kodi VFS really provides (docs/BUILD_TRANSFER_VFS.md): ``write_owned``
+    creates OR silently truncates, ``rename`` may replace an existing destination, nothing is atomic across calls and
+    a partially written file is visible to others. Callers therefore only ever pass names they own by construction."""
 
     def join(self, folder, name):
         return folder.rstrip("/") + "/" + name
@@ -99,13 +163,17 @@ class TransferFs:
     def listdir(self, path): raise NotImplementedError          # -> (directories, files)
     def size(self, path): raise NotImplementedError             # -> int or None when unknown
     def read_chunks(self, path): raise NotImplementedError      # iterator of bytes
-    def write_new(self, path, chunks): raise NotImplementedError    # creates; never replaces; raises OSError
-    def rename(self, source, destination): raise NotImplementedError  # -> bool
+    def write_owned(self, path, chunks): raise NotImplementedError   # create-or-truncate ``path``; raises OSError
+    def rename(self, source, destination): raise NotImplementedError  # -> bool; may replace ``destination``
     def delete(self, path): raise NotImplementedError           # -> bool
 
 
 class XbmcVfsFs(TransferFs):
-    """Production adapter over ``xbmcvfs``: special://, smb://, nfs:// and plain local paths alike."""
+    """Production adapter over ``xbmcvfs``: special://, smb://, nfs:// and plain local paths alike.
+
+    Only what Kodi really offers is used: ``File(path, "w")`` (which truncates an existing file, never fails
+    exclusively, and does not raise when the open itself fails: a failed open shows as a failed write and is caught
+    by the caller's read-back), ``rename`` and ``delete``."""
 
     def __init__(self, vfs=None):
         if vfs is None:
@@ -140,9 +208,7 @@ class XbmcVfsFs(TransferFs):
         finally:
             handle.close()
 
-    def write_new(self, path, chunks):
-        if self.vfs.exists(path):
-            raise FileExistsError("destination exists")
+    def write_owned(self, path, chunks):
         handle = self.vfs.File(path, "w")
         ok = True
         try:
@@ -180,68 +246,120 @@ def _add(archive, name, data, *, compress=True):
     archive.writestr(info, data)
 
 
-def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, out_path: str):
+def _artifact_filename(node):
+    return f"{node.addon_id}-{node.version}.zip"
+
+
+def _bound_artifact(node):
+    """True when the node's artifact record is internally consistent and within bounds (identity-bound fields)."""
+    meta = node.artifact
+    return (meta is not None and isinstance(meta.sha256, str) and _SHA.fullmatch(meta.sha256) is not None
+            and type(meta.size) is int and 0 < meta.size <= MAX_ARTIFACT_BYTES
+            and meta.addon_id == node.addon_id and meta.version == node.version
+            and meta.filename == _artifact_filename(node) and isinstance(meta.source, str))
+
+
+def _may_lack_artifact(node):
+    return bool(node.system or node.platform_provided or node.is_absent_optional_dependency)
+
+
+@dataclass(frozen=True)
+class PackageInfo:
+    name: str
+    version: str
+    local_copies: int
+    sha256: str
+    size: int
+
+
+def write_package(library: BuildLibrary, store: ArtifactStore, entry_id: str, out_path: str) -> PackageInfo:
     """Write the export package for one registered build to ``out_path`` (a new local file).
 
-    Returns ``(display_name, version, local_copy_count)``. Raises ``TransferError`` (``not_found``, ``incomplete_build``,
-    ``too_large``). The result is deterministic: the same build and artifacts give identical bytes."""
+    Raises ``TransferError`` (``not_found``, ``incomplete_build``, ``too_large``, ``write_failed``). Deterministic: the
+    same build and artifacts give identical bytes.
+
+    One validated snapshot: the build is read once (key verified, fully validated) and everything exported is taken
+    from that object. Artifact metadata is bound and aggregate limits are enforced from declared sizes BEFORE any
+    artifact is read; artifacts are then streamed one at a time (each read, digest-verified, validated, written, dropped)."""
     try:
         bundle = library.public_bundle(entry_id)
+        if _sha(_canonical(bundle)) != entry_id:                    # the snapshot itself, not the file it came from
+            raise ValueError("snapshot does not match its key")
         manifest = bundle["manifest"]
         frozen = FrozenBuildManifest.from_dict(bundle["frozen"])
+        identity = (manifest["build"]["id"], manifest["build"]["version"], manifest["build"]["name"])
     except Exception:
         raise TransferError("not_found") from None
-    members = {}
-    artifacts = {}
+    planned, local_copies = {}, 0
     for node in frozen.addons:
         meta = node.artifact
         if meta is None:
-            if node.system or node.platform_provided or node.is_absent_optional_dependency:
+            if _may_lack_artifact(node):
                 continue
             raise TransferError("incomplete_build")
+        if not _bound_artifact(node) or meta.sha256 in planned:
+            raise TransferError("incomplete_build")
         try:
-            data = store.read_bytes(meta.sha256)                       # verifies the digest on read
-            validate_addon_zip(data, expected_addon_id=node.addon_id, expected_version=node.version)
             stored = store.get_metadata(meta.sha256)
+            on_disk = os.stat(store.artifact_path(meta.sha256)).st_size
         except Exception:
             raise TransferError("incomplete_build") from None
         if (stored.sha256, stored.size, stored.addon_id, stored.version, stored.filename) != (
-                meta.sha256, meta.size, node.addon_id, node.version, meta.filename) or len(data) != meta.size:
+                meta.sha256, meta.size, node.addon_id, node.version, meta.filename) or on_disk != meta.size:
             raise TransferError("incomplete_build")
-        artifacts[meta.sha256] = (data, meta)
+        planned[meta.sha256] = (node, meta)
+        if meta.source in LOCAL_CAPTURE_SOURCES:
+            local_copies += 1
     entries = {
         "build/manifest.json": _canonical(manifest),
         "build/frozen.json": _canonical(bundle["frozen"]),
     }
-    for pid, material in sorted(bundle["packages"].items()):
-        entries[f"build/packages/{pid}/package.json"] = _canonical(material["descriptor"])
-        for name, encoded in sorted(material["sources"].items()):
-            entries[f"build/packages/{pid}/{name}"] = base64.b64decode(encoded, validate=True)
-    for sha, (data, _meta) in sorted(artifacts.items()):
-        entries[f"artifacts/{sha}.zip"] = data
+    try:
+        for pid, material in sorted(bundle["packages"].items()):
+            entries[f"build/packages/{pid}/package.json"] = _canonical(material["descriptor"])
+            for name, encoded in sorted(material["sources"].items()):
+                entries[f"build/packages/{pid}/{name}"] = base64.b64decode(encoded, validate=True)
+    except Exception:
+        raise TransferError("not_found") from None
+    configuration_bytes = sum(len(d) for d in entries.values())
+    artifact_bytes = sum(meta.size for _n, meta in planned.values())
+    if (configuration_bytes + artifact_bytes > MAX_TOTAL_BYTES or len(entries) + len(planned) + 1 > MAX_MEMBERS
+            or artifact_bytes > MAX_PACKAGE_BYTES):
+        raise TransferError("too_large")                            # nothing has been buffered yet
+    members = {name: {"size": len(data), "sha256": _sha(data)} for name, data in entries.items()}
+    for sha, (_node, meta) in planned.items():
+        members[f"artifacts/{sha}.zip"] = {"size": meta.size, "sha256": sha}
     index = {
         "format": FORMAT, "format_version": FORMAT_VERSION, "entry_key": entry_id,
-        "build": {"id": manifest["build"]["id"], "version": manifest["build"]["version"],
-                  "name": manifest["build"]["name"]},
-        "members": {name: {"size": len(data), "sha256": _sha(data)} for name, data in sorted(entries.items())},
+        "build": {"id": identity[0], "version": identity[1], "name": identity[2]},
+        "members": dict(sorted(members.items())),
         "artifacts": [{"sha256": sha, "size": meta.size, "addon_id": meta.addon_id, "version": meta.version,
-                       "filename": meta.filename, "source": meta.source} for sha, (_d, meta) in sorted(artifacts.items())],
+                       "filename": meta.filename, "source": meta.source} for sha, (_n, meta) in sorted(planned.items())],
     }
-    total = sum(len(d) for d in entries.values())
-    if total > MAX_TOTAL_BYTES or len(entries) + 1 > MAX_MEMBERS:
-        raise TransferError("too_large")
     try:
         with zipfile.ZipFile(out_path, "x") as archive:
             _add(archive, MANIFEST_NAME, _canonical(index))
             for name, data in sorted(entries.items()):
-                _add(archive, name, data, compress=not name.startswith("artifacts/"))
+                _add(archive, name, data)
+            for sha, (node, meta) in sorted(planned.items()):
+                data = store.read_bytes(sha)                        # verifies the digest on read
+                try:
+                    if len(data) != meta.size:
+                        raise TransferError("incomplete_build")
+                    validate_addon_zip(data, expected_addon_id=node.addon_id, expected_version=node.version)
+                    _add(archive, f"artifacts/{sha}.zip", data, compress=False)
+                finally:
+                    del data                                        # one artifact in memory at a time
+    except TransferError:
+        raise
+    except ArtifactError:
+        raise TransferError("incomplete_build") from None
     except OSError:
         raise TransferError("write_failed") from None
-    if os.path.getsize(out_path) > MAX_PACKAGE_BYTES:
-        os.unlink(out_path)
+    digest, size = _file_sha(out_path), os.path.getsize(out_path)
+    if size > MAX_PACKAGE_BYTES:
         raise TransferError("too_large")
-    local_copies = sum(1 for _d, meta in artifacts.values() if meta.source in LOCAL_CAPTURE_SOURCES)
-    return manifest["build"]["name"], manifest["build"]["version"], local_copies
+    return PackageInfo(identity[2], identity[1], local_copies, digest, size)
 
 
 def _file_sha(path):
@@ -260,10 +378,16 @@ def _fs_sha(fs, path):
     return digest.hexdigest(), total
 
 
-def _local_chunks(path):
+def _verified_local_chunks(path, digest, size):
+    """Stream the measured local package; a file that is not exactly what was measured aborts the upload."""
+    hasher, total = hashlib.sha256(), 0
     with open(path, "rb") as stream:
         for chunk in iter(lambda: stream.read(CHUNK), b""):
+            hasher.update(chunk)
+            total += len(chunk)
             yield chunk
+    if (hasher.hexdigest(), total) != (digest, size):
+        raise OSError("local package changed after it was measured")
 
 
 @dataclass(frozen=True)
@@ -276,10 +400,45 @@ class ExportResult:
     local_copies: int = 0       # add-ons packaged from installed files rather than original packages
 
 
+def _listed_name(item):
+    text = item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item)
+    return text.rstrip("/").rsplit("/", 1)[-1]
+
+
+class _Unverified(Exception):
+    """The published file is not what was verified immediately before it was published."""
+
+
+def _find_identical(fs, folder, stem, digest, size):
+    """An earlier export of exactly these bytes in ``folder`` (read-only), or None."""
+    try:
+        _dirs, files = fs.listdir(folder)
+    except Exception:
+        return None
+    pattern = re.compile(re.escape(stem) + r" \([0-9a-f]{12}\)" + re.escape(SUFFIX))
+    names = sorted({_listed_name(item) for item in files if pattern.fullmatch(_listed_name(item))})
+    for name in names[:MAX_IDENTICAL_SCAN]:
+        path = fs.join(folder, name)
+        try:
+            declared = fs.size(path)
+            if declared is not None and declared != size:
+                continue
+            if _fs_sha(fs, path) == (digest, size):
+                return name, path
+        except Exception:
+            continue
+    return None
+
+
 def export_build(library, store, entry_id, folder, fs: TransferFs, tmp_root) -> ExportResult:
-    """Export one build into ``folder``. Never replaces an existing file; an identical earlier export is reported as
-    such; a different file of the same name gets the next free " (n)" name. The copy is written under a ``.partial``
-    name, read back and compared, and only then renamed, so an interrupted transfer never leaves a package behind."""
+    """Export one build into ``folder``; never touches a file this call did not create.
+
+    Kodi VFS has no exclusive create and no no-replace rename, so check-then-write and check-then-rename cannot be
+    made safe. Instead both names this call writes (``<stem> (<token>).buildmanager.zip.partial`` and its final name)
+    carry a fresh random 48-bit token: nobody else can have chosen them, so creating, replacing-onto and deleting them
+    is safe by construction. An identical earlier export is found by a read-only scan and reported as such. The copy
+    is written under the ``.partial`` name, read back and compared, then renamed; a package never appears half
+    written. A published file that no longer matches what was verified is never deleted (it may not be ours any more)."""
     if not isinstance(folder, str) or not folder.strip():
         raise TransferError("destination_missing")
     try:
@@ -289,57 +448,61 @@ def export_build(library, store, entry_id, folder, fs: TransferFs, tmp_root) -> 
         raise
     except Exception:
         raise TransferError("destination_unavailable") from None
-    work = tempfile.mkdtemp(prefix="bm-export-", dir=os.fspath(tmp_root))
-    try:
+    with _OwnedWork(tmp_root, "bm-export-") as work:
         local = os.path.join(work, "package.zip")
-        name, version, local_copies = write_package(library, store, entry_id, local)
-        digest, size = _file_sha(local), os.path.getsize(local)
-        base = package_filename(name, version)
-        stem = base[:-len(SUFFIX)]
-        candidate, number = base, 1
-        while True:
-            target = fs.join(folder, candidate)
+        package = write_package(library, store, entry_id, local)
+        stem = package_filename(package.name, package.version)[:-len(SUFFIX)]
+        earlier = _find_identical(fs, folder, stem, package.sha256, package.size)
+        if earlier is not None:
+            return ExportResult(earlier[0], earlier[1], "identical", package.name, package.version,
+                                package.local_copies)
+        for _attempt in range(5):
+            candidate = f"{stem} ({secrets.token_hex(6)}){SUFFIX}"
+            final = fs.join(folder, candidate)
+            partial = final + PARTIAL_SUFFIX
             try:
-                present = fs.exists(target)
+                taken = fs.exists(final) or fs.exists(partial)
             except Exception:
                 raise TransferError("destination_unavailable") from None
-            if not present:
+            if not taken:
                 break
-            try:
-                if _fs_sha(fs, target) == (digest, size):
-                    return ExportResult(candidate, target, "identical", name, version, local_copies)
-            except Exception:
-                pass
-            number += 1
-            if number > 99:
-                raise TransferError("conflict")
-            candidate = f"{stem} ({number}){SUFFIX}"
-        partial = target + PARTIAL_SUFFIX
+        else:
+            raise TransferError("conflict")
+        published = False
         try:
-            if fs.exists(partial):
-                raise TransferError("conflict")        # somebody else's transfer is in progress: never touch it
-            fs.write_new(partial, _local_chunks(local))
-            if _fs_sha(fs, partial) != (digest, size):
+            fs.write_owned(partial, _verified_local_chunks(local, package.sha256, package.size))
+            if _fs_sha(fs, partial) != (package.sha256, package.size):
                 raise OSError("verification failed")
-            if fs.exists(target) or not fs.rename(partial, target):
+            renamed = fs.rename(partial, final)
+            if not renamed and not _is_ours(fs, final, package):        # an unclear rename is settled by looking
                 raise OSError("publish failed")
-            if _fs_sha(fs, target) != (digest, size):
-                try:
-                    fs.delete(target)
-                except Exception:
-                    pass
-                raise OSError("final verification failed")
-        except TransferError:
-            raise
+            published = True
+            if _fs_sha(fs, final) != (package.sha256, package.size):
+                raise _Unverified()
+        except _Unverified:
+            raise TransferError("write_failed") from None               # left alone: it may no longer be our file
         except Exception:
-            try:
-                fs.delete(partial)
-            except Exception:
-                pass
+            if not published:
+                _discard(fs, partial)
             raise TransferError("write_failed") from None
-        return ExportResult(candidate, target, "written", name, version, local_copies)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+        _discard(fs, partial)                                           # a rename that reported failure but worked
+        return ExportResult(candidate, final, "written", package.name, package.version, package.local_copies)
+
+
+def _is_ours(fs, path, package):
+    try:
+        return fs.exists(path) and _fs_sha(fs, path) == (package.sha256, package.size)
+    except Exception:
+        return False
+
+
+def _discard(fs, partial):
+    """Remove this operation's own staging name (it carries this operation's token), if it is still there."""
+    try:
+        if fs.exists(partial):
+            fs.delete(partial)
+    except Exception:
+        pass
 
 
 def list_packages(folder, fs: TransferFs):
@@ -350,8 +513,7 @@ def list_packages(folder, fs: TransferFs):
         raise TransferError("destination_unavailable") from None
     names = []
     for item in files:
-        text = item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item)
-        text = text.rstrip("/").rsplit("/", 1)[-1]
+        text = _listed_name(item)
         if text.lower().endswith(SUFFIX) and not text.endswith(PARTIAL_SUFFIX) and 0 < len(text) <= 200:
             names.append(text)
     return sorted(set(names), key=lambda n: (n.casefold(), n))
@@ -440,6 +602,8 @@ def _stage(package_path, work):
                 raise TransferError("invalid_package")
             if info.file_size > MAX_MEMBER_BYTES or info.file_size > max(1, info.compress_size) * MAX_RATIO:
                 raise TransferError("too_large")
+            if parts[0] == "artifacts" and info.file_size > MAX_ARTIFACT_BYTES:
+                raise TransferError("too_large")
             total += info.file_size
             if total > MAX_TOTAL_BYTES:
                 raise TransferError("too_large")
@@ -456,6 +620,11 @@ def _stage(package_path, work):
         names = {i.filename for i, p in plan if p != (MANIFEST_NAME,)}
         if names != set(members):
             raise TransferError("invalid_package")
+        declared = sum(item["size"] for item in members.values())
+        if declared > MAX_TOTAL_BYTES:
+            raise TransferError("too_large")                    # the index's own claim is bounded before extraction
+        if any(members[i.filename]["size"] != i.file_size for i, p in plan if p != (MANIFEST_NAME,)):
+            raise TransferError("invalid_package")              # header and index must agree before anything is read
         root = os.path.join(work, "staged")
         os.mkdir(root, 0o700)
         artifacts = []
@@ -522,8 +691,18 @@ def _check_index(index):
                 or set(item) != {"size", "sha256"} or type(item["size"]) is not int or item["size"] < 0
                 or not isinstance(item["sha256"], str) or not _SHA.fullmatch(item["sha256"])):
             raise TransferError("invalid_package")
-    if not isinstance(index["artifacts"], list):
+    records = index["artifacts"]
+    if not isinstance(records, list) or len(records) > MAX_MEMBERS:
         raise TransferError("invalid_package")
+    seen = set()
+    for record in records:
+        if (not isinstance(record, dict) or set(record) != _RECORD_KEYS
+                or not isinstance(record["sha256"], str) or not _SHA.fullmatch(record["sha256"])
+                or type(record["size"]) is not int or not 0 < record["size"] <= MAX_ARTIFACT_BYTES
+                or any(not isinstance(record[k], str) or not record[k] for k in ("addon_id", "version", "filename"))
+                or not isinstance(record["source"], str) or record["sha256"] in seen):
+            raise TransferError("invalid_package")
+        seen.add(record["sha256"])
 
 
 @dataclass(frozen=True)
@@ -534,10 +713,63 @@ class ImportResult:
     version: str
 
 
-def import_package(path, fs: TransferFs, library: BuildLibrary, store: ArtifactStore, tmp_root) -> ImportResult:
-    """Validate a package completely, then store its artifacts and register its build. Never installs or selects."""
-    work = tempfile.mkdtemp(prefix="bm-import-", dir=os.fspath(tmp_root))
+def _bind_artifacts(frozen, index):
+    """Bind every index record, member and frozen artifact to each other; ``{sha: node}`` or ``invalid_package``.
+
+    Pure: it reads only the validated frozen manifest and the already shape-checked index, and runs before anything
+    is written anywhere. Duplicates, contradictions and anything unreferenced are refused."""
+    wanted = {}
+    for node in frozen.addons:
+        meta = node.artifact
+        if meta is None:
+            if _may_lack_artifact(node):
+                continue
+            raise TransferError("invalid_package")                  # an add-on the build needs but the package lacks
+        if not _bound_artifact(node) or meta.sha256 in wanted:
+            raise TransferError("invalid_package")
+        wanted[meta.sha256] = node
+    records = {record["sha256"]: record for record in index["artifacts"]}
+    if set(records) != set(wanted) or len(records) != len(index["artifacts"]):
+        raise TransferError("invalid_package")
+    for sha, node in wanted.items():
+        meta, record = node.artifact, records[sha]
+        member = index["members"].get(f"artifacts/{sha}.zip")
+        if (record["size"], record["addon_id"], record["version"], record["filename"], record["source"]) != (
+                meta.size, node.addon_id, node.version, meta.filename, meta.source):
+            raise TransferError("invalid_package")
+        if member is None or member["size"] != meta.size or member["sha256"] != sha:
+            raise TransferError("invalid_package")
+    if {n for n in index["members"] if n.startswith("artifacts/")} != {f"artifacts/{sha}.zip" for sha in wanted}:
+        raise TransferError("invalid_package")
+    return wanted
+
+
+def _read_artifact(path, node):
+    """One staged artifact, bounded, exactly the size and digest the frozen manifest promises, and a valid package."""
+    meta = node.artifact
     try:
+        with open(path, "rb") as stream:
+            data = stream.read(meta.size)                       # exactly the promised size, never more
+            surplus = stream.read(1)
+    except OSError:
+        raise TransferError("read_failed") from None
+    if surplus or len(data) != meta.size or _sha(data) != meta.sha256:
+        raise TransferError("invalid_package")
+    try:
+        validate_addon_zip(data, expected_addon_id=node.addon_id, expected_version=node.version, source=meta.source)
+    except ArtifactError:
+        raise TransferError("invalid_package") from None
+    return data
+
+
+def import_package(path, fs: TransferFs, library: BuildLibrary, store: ArtifactStore, tmp_root) -> ImportResult:
+    """Validate a package completely, then store its artifacts and register its build. Never installs or selects.
+
+    Order: bounded local copy -> structural/hash staging -> scratch-library validation -> metadata binding ->
+    every artifact validated (one at a time) -> conflict check -> artifacts stored (one at a time) -> the validated
+    bundle registered. Nothing in the real store or library is touched before every check has passed. A kill or error
+    after storage is recovered by simply importing again: artifact storage and registration are idempotent."""
+    with _OwnedWork(tmp_root, "bm-import-") as work:
         local = _fetch_local(fs, path, work)
         try:
             staged = _stage(local, work)
@@ -549,18 +781,14 @@ def import_package(path, fs: TransferFs, library: BuildLibrary, store: ArtifactS
         scratch = BuildLibrary(os.path.join(work, "scratch-library"))
         try:
             entry = scratch.register(staged.manifest_path, staged.frozen_path, staged.packages_root)
+            bundle = scratch.public_bundle(entry.entry_id)          # the one validated snapshot used from here on
         except LibraryError:
             raise TransferError("invalid_package") from None
         index = staged.index
         if (entry.entry_id != index["entry_key"] or entry.build_id != index["build"]["id"]
                 or entry.build_version != index["build"]["version"] or entry.display_name != index["build"]["name"]):
             raise TransferError("invalid_package")
-        bundle = scratch.public_bundle(entry.entry_id)
         frozen = FrozenBuildManifest.from_dict(bundle["frozen"])
-        wanted = {}
-        for node in frozen.addons:
-            if node.artifact is not None:
-                wanted[node.artifact.sha256] = node
         expected_files = set()
         for pid, material in bundle["packages"].items():
             expected_files.add(f"{pid}/package.json")
@@ -569,49 +797,63 @@ def import_package(path, fs: TransferFs, library: BuildLibrary, store: ArtifactS
                         for d, _dirs, files in os.walk(staged.packages_root) for f in files}
         if staged_files != expected_files:
             raise TransferError("invalid_package")             # nothing unreferenced may ride along
-        listed = {item["sha256"] for item in index["artifacts"] if isinstance(item, dict)}
-        staged_hashes = {sha for sha, _ in staged.artifacts}
-        if set(wanted) != staged_hashes or listed != staged_hashes:
+        wanted = _bind_artifacts(frozen, index)
+        if wanted.keys() != {sha for sha, _ in staged.artifacts}:
             raise TransferError("invalid_package")
-        verified = []
-        for sha, artifact_path in staged.artifacts:
-            node = wanted[sha]
-            with open(artifact_path, "rb") as stream:
-                data = stream.read()
-            try:
-                validate_addon_zip(data, expected_addon_id=node.addon_id, expected_version=node.version,
-                                   source=node.artifact.source)
-            except ArtifactError:
-                raise TransferError("invalid_package") from None
-            meta = node.artifact
-            if _sha(data) != sha or len(data) != meta.size or meta.addon_id != node.addon_id or meta.version != node.version:
-                raise TransferError("invalid_package")
-            verified.append((data, node))
+        for sha, artifact_path in staged.artifacts:             # validate everything first, one artifact at a time
+            data = _read_artifact(artifact_path, wanted[sha])
+            del data
         listing = library.list_builds()
         already = entry.entry_id in {e.entry_id for e in listing}
         if not already and any((e.build_id, e.build_version) == (entry.build_id, entry.build_version) for e in listing):
             raise TransferError("conflict")                      # before anything is stored: a refusal changes nothing
-        for data, node in verified:                              # content-addressed, immutable, idempotent
+        for sha, artifact_path in staged.artifacts:              # content-addressed, immutable, idempotent
+            node = wanted[sha]
+            data = _read_artifact(artifact_path, node)
             try:
                 stored = store.import_zip(data, expected_addon_id=node.addon_id, expected_version=node.version,
                                           source=node.artifact.source)
             except ArtifactError:
                 raise TransferError("write_failed") from None
+            finally:
+                del data
             if (stored.sha256, stored.size, stored.addon_id, stored.version) != (
                     node.artifact.sha256, node.artifact.size, node.addon_id, node.version):
                 raise TransferError("invalid_package")
-        try:
-            registered = library.register(staged.manifest_path, staged.frozen_path, staged.packages_root)
-        except LibraryConflict:
-            raise TransferError("conflict") from None
-        except LibraryError:
-            raise TransferError("write_failed") from None
-        if registered.entry_id != entry.entry_id:
-            raise TransferError("invalid_package")
+        registered = _register(library, bundle, entry.entry_id)
         return ImportResult("already_present" if already else "imported", registered.entry_id,
                             registered.display_name, registered.build_version)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+
+
+_REGISTER_PAUSES = (0.0, 0.2, 0.6)       # seconds before each attempt; the library's writer lock is fail-fast
+
+
+def _register(library, bundle, entry_id):
+    """Register the validated bundle. An ambiguous outcome is settled against the library's own authoritative state,
+    never guessed; a failure that provably wrote nothing (for example another actor holding the library's fail-fast
+    writer lock) is retried briefly, since registration is idempotent."""
+    for pause in _REGISTER_PAUSES:
+        if pause:
+            time.sleep(pause)
+        try:
+            registered = library.register_bundle(bundle)
+        except LibraryConflict:
+            raise TransferError("conflict") from None
+        except Exception:
+            try:
+                found = library.registered_bundle(bundle)         # did the write take effect before it failed?
+            except Exception:
+                continue                                          # state unreadable right now (e.g. a first
+                                                                  # registration still in flight): never guess, retry
+            if found is None:
+                continue                                          # authoritative state: not registered; try again
+            if found.entry_id != entry_id:
+                raise TransferError("write_failed") from None
+            return found
+        if registered.entry_id != entry_id:
+            raise TransferError("invalid_package")
+        return registered
+    raise TransferError("write_failed")
 
 
 # ---- service used by the native UI -----------------------------------------------------------------------------------
@@ -649,14 +891,14 @@ class TransferService:
 
 
 def runtime_transfer_service(addon):
-    """Production wiring: the active profile's library and artifact store, Kodi VFS, the configured transfer folder."""
+    """Production wiring: the active profile's library and artifact store, Kodi VFS, the configured transfer folder.
+
+    No startup sweep: leftovers of a crashed operation are inert files under ``transfer-tmp`` that nothing reads, and
+    deleting directories this process did not create could destroy another running operation's working data."""
     from resources.lib.build_library import default_build_library
     from resources.lib.frozen_install import default_frozen_install_root
     root = Path(default_frozen_install_root())
     tmp_root = root / "transfer-tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)
-    for leftover in tmp_root.iterdir():                          # an earlier crashed transfer; nothing here is evidence
-        if leftover.name.startswith(("bm-export-", "bm-import-")):
-            shutil.rmtree(leftover, ignore_errors=True)
     return TransferService(default_build_library(), ArtifactStore(root / "frozen-artifacts"), XbmcVfsFs(),
                            lambda: addon.getSetting("build_transfer_folder"), tmp_root)

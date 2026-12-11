@@ -477,7 +477,8 @@ class BuildLibrary:
         return {"build_id": manifest.build.id, "build_version": manifest.build.version,
                 "display_name": manifest.build.name, "device_profiles": sorted(manifest.device_profiles)}
 
-    def _load_at(self, fd, key, entries):
+    def _snapshot_at(self, fd, key, entries):
+        """Read one build ONCE, verify its key and validate exactly those bytes: ``(bundle, validated)``."""
         if not isinstance(key, str) or not _KEY.fullmatch(key) or key not in entries:
             raise _error()
         data = _read_at(fd, "builds/" + key + ".json", BUNDLE_LIMIT)
@@ -489,7 +490,10 @@ class BuildLibrary:
         loaded = _validate_bundle(bundle)
         if self._metadata(loaded[0]) != entries[key]:
             raise _error()
-        return loaded
+        return bundle, loaded
+
+    def _load_at(self, fd, key, entries):
+        return self._snapshot_at(fd, key, entries)[1]
 
     def _load(self, key):
         try:
@@ -501,14 +505,13 @@ class BuildLibrary:
             raise _error() from None
 
     def public_bundle(self, key):
-        """The validated PUBLIC bundle of one registered build, exactly as stored (build transfer export).
+        """The validated PUBLIC bundle of one registered build (build transfer export).
 
-        Re-validated on every read like any other load; it never touches the private overlay store."""
+        The returned object is the very one whose key was verified and which passed validation: the file is read once,
+        so nothing can change between validation and use. Never touches the private overlay store."""
         try:
             with _directory(self.root) as fd:
-                entries = self._registry(fd)
-                self._load_at(fd, key, entries)
-                return _json(_read_at(fd, "builds/" + key + ".json", BUNDLE_LIMIT))
+                return self._snapshot_at(fd, key, self._registry(fd))[0]
         except LibraryCompatibilityError:
             raise
         except Exception:
@@ -577,44 +580,60 @@ class BuildLibrary:
         overlay payload. Validate a stable byte snapshot before publishing it.
         """
         try:
-            raw = _json(_read_path(manifest_path, FILE_LIMIT))
-            frozen_raw = _json(_read_path(frozen_path, FILE_LIMIT))
-            manifest = validate_manifest(raw)
-            frozen = FrozenBuildManifest.from_dict(frozen_raw)
-            required = set(frozen.configuration_packages)
-            for profile in manifest.device_profiles:
-                desired = resolve_manifest(manifest, profile)
-                if desired.config:
-                    required.update(desired.config.packages)
-            packages = {}
-            if len(required) > PACKAGE_LIMIT:
-                raise _error()
-            total = 0
-            if required:
-                with _directory(packages_root) as source_fd:
-                    for pid in sorted(required):
-                        validate_package_id(pid)
-                        descriptor = _read_at(source_fd, pid + "/package.json", FILE_LIMIT)
-                        if descriptor is None:
+            bundle = self._prepared_bundle(manifest_path, frozen_path, packages_root)
+        except (LibraryConflict, LibraryCompatibilityError):
+            raise
+        except Exception:
+            raise _error() from None
+        return self.register_bundle(bundle)
+
+    def _prepared_bundle(self, manifest_path, frozen_path, packages_root):
+        """Read prepared public material once into one in-memory bundle (not yet validated as a whole)."""
+        raw = _json(_read_path(manifest_path, FILE_LIMIT))
+        frozen_raw = _json(_read_path(frozen_path, FILE_LIMIT))
+        manifest = validate_manifest(raw)
+        frozen = FrozenBuildManifest.from_dict(frozen_raw)
+        required = set(frozen.configuration_packages)
+        for profile in manifest.device_profiles:
+            desired = resolve_manifest(manifest, profile)
+            if desired.config:
+                required.update(desired.config.packages)
+        packages = {}
+        if len(required) > PACKAGE_LIMIT:
+            raise _error()
+        total = 0
+        if required:
+            with _directory(packages_root) as source_fd:
+                for pid in sorted(required):
+                    validate_package_id(pid)
+                    descriptor = _read_at(source_fd, pid + "/package.json", FILE_LIMIT)
+                    if descriptor is None:
+                        raise _error()
+                    total += len(descriptor)
+                    if total > BUNDLE_LIMIT // 2:
+                        raise _error()
+                    descriptor = _json(descriptor)
+                    sources = {}
+                    def read_source(name):
+                        nonlocal total
+                        data = _read_at(source_fd, pid + "/" + name, FILE_LIMIT)
+                        if data is None:
                             raise _error()
-                        total += len(descriptor)
+                        total += len(data)
                         if total > BUNDLE_LIMIT // 2:
                             raise _error()
-                        descriptor = _json(descriptor)
-                        sources = {}
-                        def read_source(name):
-                            nonlocal total
-                            data = _read_at(source_fd, pid + "/" + name, FILE_LIMIT)
-                            if data is None:
-                                raise _error()
-                            total += len(data)
-                            if total > BUNDLE_LIMIT // 2:
-                                raise _error()
-                            sources[name] = base64.b64encode(data).decode("ascii")
-                            return data
-                        _parse_descriptor(descriptor, package_id=pid, package_dir="", source_reader=read_source)
-                        packages[pid] = {"descriptor": descriptor, "sources": sources}
-            bundle = {"schema_version": 1, "manifest": raw, "frozen": frozen_raw, "packages": packages}
+                        sources[name] = base64.b64encode(data).decode("ascii")
+                        return data
+                    _parse_descriptor(descriptor, package_id=pid, package_dir="", source_reader=read_source)
+                    packages[pid] = {"descriptor": descriptor, "sources": sources}
+        return {"schema_version": 1, "manifest": raw, "frozen": frozen_raw, "packages": packages}
+
+    def register_bundle(self, bundle):
+        """Register one complete PUBLIC bundle object, validating exactly that object.
+
+        Build transfer registers the bundle it already validated in a scratch library, so no second read of any
+        file can substitute different content between validation and publication."""
+        try:
             checked, _, _ = _validate_bundle(bundle)
             data = _encode(bundle)
             if len(data) > BUNDLE_LIMIT:

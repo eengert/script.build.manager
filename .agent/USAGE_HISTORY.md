@@ -634,3 +634,5 @@ Task result addendum (WF-ITEM8-CONSOLIDATED-20261017): full host 3799/3801, only
 | claude | claude-sonnet-5-5 (effort low) | unavailable | BM-014-COMPAT-POLICY | policy implementation | hard | unavailable | end=5-hour 25%, weekly 28% | delta=unknown | ready for review | focused modules passed |
 
 | claude | claude-sonnet-5-5 (effort low) | unavailable | BM-014-D045-REVIEW-CORRECTIONS | correction | hard | unavailable | unavailable | unavailable | ready for review | focused modules passed |
+
+| claude | claude-sonnet-5-5 (effort medium) | start=unknown | end=5-hour 27%, weekly 35% | delta=unknown | BM-D052-CORRECTION | correction | hard | ready for independent re-review | 18/28 new regression tests fail on baseline; adversarial suite added |
