@@ -1,6 +1,10 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-11)
 
-## December 11 checkpoint — D-052: 0.1.7 BUILD EXPORT/IMPORT IMPLEMENTED LOCALLY (not released)
+## December 11 checkpoint — D-053: 0.1.7 PUBLISHED (authoritative)
+
+- Build Manager 0.1.7 (Export Build / Import Build) is live: distribution `main` `395ae9ed6285d7ecf70bb2a901c8cddba574b55a` (from `e13177b06d00a0361d971feac353cd4a4faee9b5`), ZIP SHA-256 `072f09af18d2e4d056fd8b1326f99a3bb3a0f015cf24c2ccf70360f3895eae59` (841465 bytes, 98 members) verified from GitHub Pages together with the live index and its MD5 (`881ab31859203fbe78259c4799f59438`); the other add-ons are unchanged. Source: accepted candidate `56f8c2b`, release commit `a418f19` (`addon.xml` and `changelog.md` only). Outstanding: Eric's native exercise of Export/Import (direct SMB/NFS share, the new menu rows, the post-Create export offer) in Kodi; the pre-existing `test_addon_metadata` failure (news text must name the three workflows) is untouched and out of scope; earlier outstanding items (Red Light on 0.1.6, 0.1.4 prompts, transfer-folder picker, retained operation archival) unchanged. Nothing pushed from the source repository; `matrix` not integrated.
+
+## December 11 checkpoint — D-052: 0.1.7 BUILD EXPORT/IMPORT (reviewed PASS at 56f8c2b; published as 0.1.7, see D-053 above)
 
 - Eric's real 0.1.6 Create Build (58 add-ons plus skin) succeeded. Export Build / Import Build, post-Create export offer and the `build_transfer` service are committed locally; awaiting Supervisor review. The Kodi VFS adapter (`XbmcVfsFs`) is verified only against simulations.
 - **D-052 correction (independent review NOT PASS; six blockers corrected locally, see DECISIONS.md and `docs/BUILD_TRANSFER_VFS.md`):** single-read validated snapshot, bound artifact metadata and recoverable import (these three were independently ACCEPTED and are unchanged), plus the first-pass export-ownership, temp-sweep and memory work, which the re-review found insufficient.
