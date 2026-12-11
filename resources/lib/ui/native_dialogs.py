@@ -22,7 +22,7 @@ class _AlreadyRunning:
 
 class NativeDialogs:
     def __init__(self, addon, dialog, settle, status_provider=None, create_provider=None, busy=None, install_provider=None, repair_provider=None, create_dialogs=None, main_select=None,
-                 restart_service=None, result_recorder=None, progress=None):
+                 restart_service=None, result_recorder=None, progress=None, transfer_provider=None):
         self.addon = addon
         self.dialog = dialog
         self.settle = settle
@@ -33,6 +33,7 @@ class NativeDialogs:
         self._operation_title = 32101
         self.install_provider = install_provider
         self.repair_provider = repair_provider
+        self.transfer_provider = transfer_provider      # callable -> build_transfer.TransferService
         self.main_select = main_select
         self.create_dialogs = create_dialogs
         self.main_selection = 0
@@ -267,6 +268,8 @@ class NativeDialogs:
                                 if left_out:
                                     message += '\n' + self.text(32933) % ', '.join(left_out)
                                 self.present_completion(message)
+                                self.offer_export(terminal.entry_id if hasattr(terminal, 'entry_id') else '',
+                                                  request.build_name, request.build_version)
                             else:
                                 failures = getattr(terminal, 'failures', ())
                                 if failures:
@@ -787,6 +790,128 @@ class NativeDialogs:
             emit('install.workflow', exc)
             self.install_message(32814)
 
+    # ---- build transfer (0.1.7) -------------------------------------------------------------------------------
+    _TRANSFER_TEXT = {
+        'destination_missing': 32974, 'destination_unavailable': 32979, 'incomplete_build': 32977,
+        'write_failed': 32978, 'not_found': 32985, 'invalid_package': 32985, 'conflict': 32984,
+        'read_failed': 32986, 'too_large': 32989, 'internal': 32990,
+    }
+
+    def _transfer(self):
+        try:
+            return self.transfer_provider() if self.transfer_provider is not None else None
+        except Exception as exc:
+            emit('transfer.service', exc)
+            return None
+
+    def _transfer_work(self, title_id, work):
+        """Run one transfer step behind the modal progress (or the busy callback); always closes it."""
+        if self.progress is not None:
+            if not self.progress.begin(title_id, 32926, cancellable=False):
+                raise RuntimeError('another operation owns the progress dialog')
+            try:
+                return work()
+            finally:
+                self.progress.end()
+        self.busy_start(title_id)
+        try:
+            return work()
+        finally:
+            if self.busy:
+                self.busy(False)
+
+    def _transfer_failure(self, title_id, exc):
+        # The presentation layer never imports the transfer engine: its refusals are recognised by their fixed ``code``.
+        code = getattr(exc, 'code', None)
+        if code not in self._TRANSFER_TEXT:
+            code = 'internal'
+            emit('transfer.unexpected', exc)
+        self.dialog.ok(self.text(title_id), self.text(self._TRANSFER_TEXT.get(code, 32990)))
+        self.settle(200)
+
+    def offer_export(self, entry_id, name, version):
+        """After a successful Create: one optional question; declining or failing never affects the saved build."""
+        if not entry_id or self.transfer_provider is None:
+            return
+        try:
+            if self.create_dialogs is None:
+                from resources.lib.ui.create_dialogs import CreateDialogs
+                self.create_dialogs = CreateDialogs(self.addon)
+            wanted = self.create_dialogs.confirmation(
+                self.text(32987) % (name, version), title_id=32970, affirmative_id=32970, negative_id=32988)
+            self.settle(200)
+        except Exception as exc:
+            emit('transfer.offer', exc)
+            return
+        if wanted:
+            self._export_entry(entry_id, name, version)
+
+    def _export_entry(self, entry_id, name, version):
+        service = self._transfer()
+        if service is None:
+            self.dialog.ok(self.text(32970), self.text(32990))
+            self.settle(200)
+            return
+        try:
+            result = self._transfer_work(32970, lambda: service.export(entry_id))
+        except Exception as exc:
+            self._transfer_failure(32970, exc)
+            return
+        template = 32976 if result.status == 'identical' else 32975
+        message = self.text(template) % (result.name, result.version, result.filename)
+        if getattr(result, 'local_copies', 0):
+            message += '\n' + self.text(32991) % result.local_copies
+        self.dialog.ok(self.text(32970), message)
+        self.settle(200)
+
+    def export_build(self):
+        service = self._transfer()
+        if service is None:
+            self.dialog.ok(self.text(32970), self.text(32990))
+            self.settle(200)
+            return
+        try:
+            builds = service.builds()
+        except Exception as exc:
+            self._transfer_failure(32970, exc)
+            return
+        if not builds:
+            self.dialog.ok(self.text(32970), self.text(32972))
+            self.settle(200)
+            return
+        labels = [b.display_name + ' ' + b.build_version for b in builds]
+        selected = self.select(self.text(32973), labels, 0)
+        if not 0 <= selected < len(builds):
+            return
+        self._export_entry(builds[selected].entry_id, builds[selected].display_name, builds[selected].build_version)
+
+    def import_build(self):
+        service = self._transfer()
+        if service is None:
+            self.dialog.ok(self.text(32971), self.text(32990))
+            self.settle(200)
+            return
+        try:
+            names = self._transfer_work(32971, service.packages)
+        except Exception as exc:
+            self._transfer_failure(32971, exc)
+            return
+        if not names:
+            self.dialog.ok(self.text(32971), self.text(32980))
+            self.settle(200)
+            return
+        selected = self.select(self.text(32981), list(names), 0)
+        if not 0 <= selected < len(names):
+            return
+        try:
+            result = self._transfer_work(32971, lambda: service.import_named(names[selected]))
+        except Exception as exc:
+            self._transfer_failure(32971, exc)
+            return
+        template = 32983 if result.status == 'already_present' else 32982
+        self.dialog.ok(self.text(32971), self.text(template) % (result.name, result.version))
+        self.settle(200)
+
     def run(self):
         while True:
             selected = self.navigation(self.text(32000),
@@ -808,5 +933,9 @@ class NativeDialogs:
                 self.repair()
             elif route == Route.STATUS:
                 self.status()
+            elif route == Route.EXPORT:
+                self.export_build()
+            elif route == Route.IMPORT:
+                self.import_build()
             else:
                 self.foundation(route)

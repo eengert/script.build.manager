@@ -51,6 +51,7 @@ PHASES = frozenset({
     'install.validation', 'install.execution_target', 'install.execution_wrapper',
     'install.coordinator_factory', 'install.coordinator_invoke',
     'install.coordinator_result', 'install.result_presentation',
+    'transfer.service', 'transfer.unexpected', 'transfer.offer',
 })
 
 

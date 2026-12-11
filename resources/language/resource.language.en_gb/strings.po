@@ -1516,3 +1516,91 @@ msgstr ""
 msgctxt "#32968"
 msgid "%s %s is a platform-specific binary add-on. Build Manager never packages binaries. Exclude package: leave it, and any add-on that requires it, out of this build; nothing is uninstalled. Cancel Build: stop and save nothing."
 msgstr ""
+
+msgctxt "#32970"
+msgid "Export Build"
+msgstr ""
+
+msgctxt "#32971"
+msgid "Import Build"
+msgstr ""
+
+msgctxt "#32972"
+msgid "No builds are saved in the Build Library yet. Create a build first."
+msgstr ""
+
+msgctxt "#32973"
+msgid "Choose the build to export"
+msgstr ""
+
+msgctxt "#32974"
+msgid "Choose a Build Transfer Folder in the add-on settings first. It can be a local folder or an SMB or NFS share from your Kodi File Manager sources."
+msgstr ""
+
+msgctxt "#32975"
+msgid "%s %s was exported to the Build Transfer Folder as:\n%s\nThe package holds the build definition, configuration, skin assets and every exact add-on package. Private settings and credentials are never included."
+msgstr ""
+
+msgctxt "#32976"
+msgid "%s %s was already exported with identical content:\n%s"
+msgstr ""
+
+msgctxt "#32977"
+msgid "The build could not be exported because it is incomplete: an add-on package it needs is missing on this device. Nothing was written."
+msgstr ""
+
+msgctxt "#32978"
+msgid "The Build Transfer Folder could not be written, or the copy could not be verified. Nothing was left behind."
+msgstr ""
+
+msgctxt "#32979"
+msgid "The Build Transfer Folder is not available. Check that the folder or network share is reachable."
+msgstr ""
+
+msgctxt "#32980"
+msgid "No build packages were found in the Build Transfer Folder."
+msgstr ""
+
+msgctxt "#32981"
+msgid "Choose the build package to import"
+msgstr ""
+
+msgctxt "#32982"
+msgid "%s %s was imported into the Build Library. It has not been installed or applied. Use Install Build when you are ready."
+msgstr ""
+
+msgctxt "#32983"
+msgid "%s %s is already in the Build Library. Nothing was changed."
+msgstr ""
+
+msgctxt "#32984"
+msgid "A different saved build already uses this name and version. Nothing was imported or changed."
+msgstr ""
+
+msgctxt "#32985"
+msgid "The package is damaged, incomplete or not a valid Build Manager package. Nothing was imported."
+msgstr ""
+
+msgctxt "#32986"
+msgid "The package could not be read completely from the Build Transfer Folder. Nothing was imported."
+msgstr ""
+
+msgctxt "#32987"
+msgid "Export %s %s to the Build Transfer Folder now? The package can be imported on another device."
+msgstr ""
+
+msgctxt "#32988"
+msgid "Not now"
+msgstr ""
+
+msgctxt "#32989"
+msgid "The package is too large to transfer. Nothing was changed."
+msgstr ""
+
+msgctxt "#32990"
+msgid "The transfer could not be completed. Nothing was changed."
+msgstr ""
+
+msgctxt "#32991"
+msgid "%s add-ons in this package are local copies of files installed on this device, not original packages. Check them before sharing the package."
+msgstr ""

@@ -114,6 +114,7 @@ class CreateTerminal:
     # Incomplete capture only: (id, exact version, reason, fixed detail, offer, graph, affected ids); see _failure_report.
     failures: tuple = ()
     failure_total: int = 0            # the true number of failed add-ons; ``failures`` is bounded for presentation
+    entry_id: str = ''                # the saved Build Library entry (success only); lets the UI offer an export
     def safe_dict(self):
         return dict(vars(self))
 
@@ -425,10 +426,12 @@ class CreateBuildWorkflow:
         except Exception:
             return CreateTerminal(32735, result.addon_count, result.skin_included, bool(result.private_overlay),
                                   len(getattr(result, 'local_capture_artifacts', ())),
-                                  len(getattr(result, 'repository_local_artifacts', ())), excluded_display)
+                                  len(getattr(result, 'repository_local_artifacts', ())), excluded_display,
+                                  entry_id=entry.entry_id)
         return CreateTerminal(32736, result.addon_count, result.skin_included, bool(result.private_overlay),
                               len(getattr(result, 'local_capture_artifacts', ())),
-                              len(getattr(result, 'repository_local_artifacts', ())), excluded_display)
+                              len(getattr(result, 'repository_local_artifacts', ())), excluded_display,
+                              entry_id=entry.entry_id)
 
 
 def _exact_pairs(pairs):

@@ -500,6 +500,20 @@ class BuildLibrary:
         except Exception:
             raise _error() from None
 
+    def public_bundle(self, key):
+        """The validated PUBLIC bundle of one registered build, exactly as stored (build transfer export).
+
+        Re-validated on every read like any other load; it never touches the private overlay store."""
+        try:
+            with _directory(self.root) as fd:
+                entries = self._registry(fd)
+                self._load_at(fd, key, entries)
+                return _json(_read_at(fd, "builds/" + key + ".json", BUNDLE_LIMIT))
+        except LibraryCompatibilityError:
+            raise
+        except Exception:
+            raise _error() from None
+
     def get(self, key):
         manifest, _, _ = self._load(key)
         return LibraryEntry(key, manifest.build.id, manifest.build.version, manifest.build.name,

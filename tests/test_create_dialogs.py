@@ -829,7 +829,7 @@ class KodiBindingTests(unittest.TestCase):
         self.assertEqual(windows[0].getControl(201).label, 'Close')
         self.assertEqual([row.label for row in windows[0].page.rows],
             ['Create Build', 'Install Build', 'Update / Repair Build', 'Build Status',
-             'Settings', 'Help / Information'])
+             'Settings', 'Help / Information', 'Export Build', 'Import Build'])
         provider.assert_not_called()
 
     def test_lazy_kodi_construction_uses_supported_xml_fallback_and_resolution(self):
