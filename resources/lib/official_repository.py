@@ -57,6 +57,7 @@ import ipaddress
 import re
 import socket
 import time
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zlib
@@ -329,6 +330,10 @@ def parse_repository_directories(
 
 def _redirect_target(current: str, location: object, tail: Tuple[str, ...], queries: Tuple[str, ...]) -> str:
     if not isinstance(location, str) or not location or len(location) > 4096 or location != location.strip():
+        raise RepositoryArtifactRefusal("official repository redirect is invalid")
+    # Judge the raw value before any parsing: urlsplit silently drops tabs, newlines and carriage returns, which would
+    # let a malformed Location pass validation as a different, tidier URL.
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in location):
         raise RepositoryArtifactRefusal("official repository redirect is invalid")
     named = urllib.parse.urlsplit(location)
     # A named scheme must be HTTPS with a host. Otherwise urljoin would silently rebase the hop onto the current host.

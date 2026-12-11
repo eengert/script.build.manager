@@ -53,7 +53,9 @@ class GetterTests(unittest.TestCase):
                    "https://x.example.org/a\\b/addons.xml", "https://x.example.org/addons.xml?token=1",
                    "https://x.example.org/addons.xml#frag", "https://x.example.org/./addons.xml", "https://",
                    "https://x.example.org//addons.xml", "https:///addons.xml", "", "   ", "x" * 5000,
-                   "//", "///", "///login", "////", "//?x", "// ", "//#f", "/\\/x", "//:443/x")
+                   "//", "///", "///login", "////", "//?x", "// ", "//#f", "/\\/x", "//:443/x",
+                   "https://x.example.org/\tadd\nons.xml", "https://www.google.com/\r\n", "https:/\t/www.google.com/", "/\n/",
+                   "ht\ttps://x.example.org/redwizardrepo/21omega/addons.xml", "/ind\x00ex.html", "/a\x1fb", "/a\x7fb", "/a\u200bb", "/a\u2028b", "https://x.example.org/a b/addons.xml")
         for location in hostile:
             with self.subTest(location=location[:60]):
                 self.setUp()
@@ -144,7 +146,7 @@ class AcquisitionTests(Fixture):
     def test_malformed_authority_locations_never_authorise_a_fallback_from_any_source(self):
         folder = self.base / "drop"
         folder.mkdir()
-        for target in ("//", "///login", "////"):
+        for target in ("//", "///login", "////", "/\t/", "https://www.google.com/\r\n", "/in\ndex.html", "https:/\t/www.google.com/"):
             with self.subTest(target=target):
                 self.setUp()
                 self.ordinary(target)
