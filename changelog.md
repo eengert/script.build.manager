@@ -22,6 +22,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs a choice, what is blocked, and whether an earlier review is still
   valid. It changes nothing and offers no Apply action.
 
+## [0.1.6] — 2026-12-11
+
+### Changed
+- A repository that answers a request with a redirect to a website root or an
+  unrelated file is treated as an unavailable source: it is never followed or
+  used, and Create Build continues with its other sources and the existing
+  local-copy rules. Malformed or unsafe redirects (control characters, missing
+  authority, non-HTTPS, credentials, odd ports, traversal, loops) remain refused.
+- Acquisition failure messages now name the kind of problem (repository
+  description, source address, repository index, installed copy, identity,
+  platform add-on, unrelated redirect) instead of a generic refusal.
+
 ## [0.1.5] — 2026-12-11
 
 ### Changed
