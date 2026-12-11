@@ -22,8 +22,7 @@ class _AlreadyRunning:
 
 class NativeDialogs:
     def __init__(self, addon, dialog, settle, status_provider=None, create_provider=None, busy=None, install_provider=None, repair_provider=None, create_dialogs=None, main_select=None,
-                 restart_service=None, result_recorder=None, progress=None, transfer_provider=None,
-                 browse_folder=None):
+                 restart_service=None, result_recorder=None, progress=None, transfer_provider=None):
         self.addon = addon
         self.dialog = dialog
         self.settle = settle
@@ -35,7 +34,6 @@ class NativeDialogs:
         self.install_provider = install_provider
         self.repair_provider = repair_provider
         self.transfer_provider = transfer_provider      # callable -> build_transfer.TransferService
-        self.browse_folder = browse_folder              # callable(heading) -> folder path or '' (default: Kodi's browser)
         self.main_select = main_select
         self.create_dialogs = create_dialogs
         self.main_selection = 0
@@ -796,7 +794,7 @@ class NativeDialogs:
     _TRANSFER_TEXT = {
         'destination_missing': 32974, 'destination_unavailable': 32979, 'incomplete_build': 32977,
         'write_failed': 32978, 'not_found': 32985, 'invalid_package': 32985, 'conflict': 32984,
-        'read_failed': 32986, 'too_large': 32989, 'internal': 32990, 'destination_unsupported': 32996,
+        'read_failed': 32986, 'too_large': 32989, 'internal': 32990,
     }
 
     def _transfer(self):
@@ -831,63 +829,35 @@ class NativeDialogs:
         self.dialog.ok(self.text(title_id), self.text(self._TRANSFER_TEXT.get(code, 32990)))
         self.settle(200)
 
-    def _confirm(self, body, title_id, affirmative_id, negative_id):
-        if self.create_dialogs is None:
-            from resources.lib.ui.create_dialogs import CreateDialogs
-            self.create_dialogs = CreateDialogs(self.addon)
-        wanted = self.create_dialogs.confirmation(body, title_id=title_id, affirmative_id=affirmative_id,
-                                                  negative_id=negative_id)
-        self.settle(200)
-        return wanted
-
     def offer_export(self, entry_id, name, version):
         """After a successful Create: one optional question; declining or failing never affects the saved build."""
         if not entry_id or self.transfer_provider is None:
             return
         try:
-            wanted = self._confirm(self.text(32987) % (name, version), 32970, 32970, 32988)
+            if self.create_dialogs is None:
+                from resources.lib.ui.create_dialogs import CreateDialogs
+                self.create_dialogs = CreateDialogs(self.addon)
+            wanted = self.create_dialogs.confirmation(
+                self.text(32987) % (name, version), title_id=32970, affirmative_id=32970, negative_id=32988)
+            self.settle(200)
         except Exception as exc:
             emit('transfer.offer', exc)
             return
         if wanted:
             self._export_entry(entry_id, name, version)
 
-    def _choose_local_folder(self):
-        heading = self.text(32994)
-        if self.browse_folder is not None:
-            chosen = self.browse_folder(heading)
-        else:
-            chosen = self.dialog.browseSingle(3, heading, 'files', '', False, True, '')
-        return chosen.strip() if isinstance(chosen, str) else ''
-
-    def _offer_local_export(self, entry_id, name, version):
-        """The saved folder cannot be exported to (an SMB/NFS share reached through Kodi). Explain, and offer one export
-        to a local folder. The saved Build Transfer Folder setting is never changed here."""
-        try:
-            wanted = self._confirm(self.text(32992), 32970, 32993, 32988)
-            chosen = self._choose_local_folder() if wanted else ''
-        except Exception as exc:
-            emit('transfer.local_offer', exc)
-            return
-        if chosen:
-            self._export_entry(entry_id, name, version, folder=chosen)
-
-    def _export_entry(self, entry_id, name, version, folder=None):
+    def _export_entry(self, entry_id, name, version):
         service = self._transfer()
         if service is None:
             self.dialog.ok(self.text(32970), self.text(32990))
             self.settle(200)
             return
         try:
-            result = self._transfer_work(
-                32970, (lambda: service.export(entry_id)) if folder is None else (lambda: service.export(entry_id, folder)))
+            result = self._transfer_work(32970, lambda: service.export(entry_id))
         except Exception as exc:
-            if folder is None and getattr(exc, 'code', None) == 'destination_unsupported':
-                self._offer_local_export(entry_id, name, version)
-                return
             self._transfer_failure(32970, exc)
             return
-        template = 32976 if result.status == 'identical' else (32975 if folder is None else 32995)
+        template = 32976 if result.status == 'identical' else 32975
         message = self.text(template) % (result.name, result.version, result.filename)
         if getattr(result, 'local_copies', 0):
             message += '\n' + self.text(32991) % result.local_copies

@@ -158,7 +158,7 @@ msgid "Build Transfer Folder"
 msgstr ""
 
 msgctxt "#32141"
-msgid "Choose the folder for build packages. Importing works from a local folder or an SMB or NFS share; exporting needs a local folder."
+msgid "Choose a folder Kodi can access when importing or exporting build packages."
 msgstr ""
 
 msgctxt "#32142"
@@ -1534,7 +1534,7 @@ msgid "Choose the build to export"
 msgstr ""
 
 msgctxt "#32974"
-msgid "Choose a Build Transfer Folder in the add-on settings first. Importing works from a local folder or an SMB or NFS share from your Kodi File Manager sources; exporting needs a local folder."
+msgid "Choose a Build Transfer Folder in the add-on settings first. It can be a local folder or an SMB or NFS share from your Kodi File Manager sources."
 msgstr ""
 
 msgctxt "#32975"
@@ -1603,24 +1603,4 @@ msgstr ""
 
 msgctxt "#32991"
 msgid "%s add-ons in this package are local copies of files installed on this device, not original packages. Check them before sharing the package."
-msgstr ""
-
-msgctxt "#32992"
-msgid "The Build Transfer Folder is an SMB or NFS share reached through Kodi. Kodi cannot create a file there without the chance of replacing somebody else's file, so Build Manager will not export to it. Importing from it still works. Export to a local folder instead? Your saved Build Transfer Folder is not changed."
-msgstr ""
-
-msgctxt "#32993"
-msgid "Choose a local folder"
-msgstr ""
-
-msgctxt "#32994"
-msgid "Choose a local folder for this export"
-msgstr ""
-
-msgctxt "#32995"
-msgid "%s %s was exported to the folder you chose as:\n%s\nThe package holds the build definition, configuration, skin assets and every exact add-on package. Private settings and credentials are never included. Your saved Build Transfer Folder was not changed."
-msgstr ""
-
-msgctxt "#32996"
-msgid "This folder cannot be used for export. Choose a local folder, or a share your operating system has mounted, that allows files to be created without replacing others. Nothing was written."
 msgstr ""

@@ -3,7 +3,9 @@ regression tests, using REAL filesystem primitives wherever they exist (real dir
 ``renameatx_np``/``renameat2``, real symlinks, real threads, a sparse file); no mock assumes a guarantee the platform
 lacks. Offline: no Kodi, no network, no real profile.
 
-1 export ownership        exclusive create + no-replace publication, probed per folder; smb:// and nfs:// refused
+1 export ownership        local folders: exclusive create + no-replace publication, probed per folder (the stronger
+                          guarantee, kept); smb:// and nfs:// (and folders that cannot prove it): best effort under
+                          Eric's accepted-risk decision, see tests/test_build_transfer_network_export.py
 2 temp directory          descriptor-anchored creation, use and cleanup; uncertain directories preserved
 3 ZIP memory boundary     end record and central directory bounded before ``zipfile`` sees an archive; ZIP64 refused
 """
@@ -34,12 +36,11 @@ from resources.lib.build_transfer import (
     package_filename,
 )
 from resources.lib.zip_guard import ZipMetadataError, inspect_zip
-from tests.kodi_vfs_fake import KodiFs
+from tests.kodi_vfs_fake import FakeXbmcvfs, KodiFs
 from tests.test_build_transfer import Fixture, SmbFixture
 from tests.test_build_transfer_d052_adversarial import DiskXbmcvfs
 
-TOKENS = ["0123456789ab", "aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd", "eeeeeeeeeeee",
-          "ffffffffffff", "111111111111", "222222222222", "333333333333", "444444444444", "555555555555"]
+TOKENS = [c * 32 for c in "0abcdef123456"]
 LINKS = lp.MECHANISMS[0]
 RENAMES = lp.MECHANISMS[1]
 
@@ -47,7 +48,7 @@ RENAMES = lp.MECHANISMS[1]
 def token_sequence(values):
     """``secrets.token_hex`` as seen by local_publish: the first calls (staging/final names) are scripted."""
     queue = list(values)
-    return lambda n: queue.pop(0) if queue and n == 6 else os.urandom(n).hex()
+    return lambda n: queue.pop(0) if queue and n == 16 else os.urandom(n).hex()
 
 
 class FaultyOs:
@@ -289,7 +290,7 @@ class ExportFaultInjectionTests(RemainingFixture):
                         self.export_here()
                         succeeded = True
                     except TransferError as exc:
-                        self.assertIn(exc.code, ("write_failed", "destination_unsupported", "destination_unavailable"))
+                        self.assertIn(exc.code, ("write_failed", "destination_unavailable"))
                         succeeded = False
                 self.assertEqual(b"FOREIGN", foreign.read_bytes())
                 for entry in self.dest.iterdir():
@@ -305,22 +306,23 @@ class ExportFaultInjectionTests(RemainingFixture):
                 self.assertEqual([], os.listdir(self.tmp / "work"))
 
 
-class UnsupportedDestinationTests(RemainingFixture):
-    """Where the guarantee cannot be proved, nothing is built and nothing is written."""
+class LocalFallbackTests(RemainingFixture):
+    """A local folder that cannot prove exclusivity is not refused: it is exported to with the best-effort publisher
+    (accepted risk), after the probe's own throw-away files are removed."""
 
-    def assert_refused_cleanly(self, code="destination_unsupported", folder=None):
+    def assert_falls_back(self):
         built = []
         real = bt.write_package
         with mock.patch.object(bt, "write_package", lambda *a, **k: built.append(1) or real(*a, **k)):
-            with self.assertRaises(TransferError) as caught:
-                self.export_here(**({"folder": folder} if folder else {}))
-        self.assertEqual(code, caught.exception.code)
-        self.assertEqual([], built, "the package must not even be built for an unsupported destination")
-        self.assertEqual([], os.listdir(self.dest))
+            result = self.export_here()
+        self.assertEqual("written", result.status)
+        self.assertEqual(1, len(built))
+        self.assertEqual([result.filename], os.listdir(self.dest))                     # probe files gone, nothing else
+        self.assert_only_whole_packages()
         self.assertEqual([], os.listdir(self.tmp / "work"))
 
     def test_a_folder_where_neither_hard_links_nor_no_replace_rename_work(self):
-        """What FAT/exFAT volumes and some network mounts answer: not supported."""
+        """What FAT/exFAT volumes and some network mounts answer."""
         def no_link(fd, source, target):
             raise lp.PublishUnsupported("link")
 
@@ -328,7 +330,7 @@ class UnsupportedDestinationTests(RemainingFixture):
             raise lp.PublishUnsupported("rename")
 
         with mock.patch.object(lp, "MECHANISMS", (("link", no_link, True), ("rename", no_rename, False))):
-            self.assert_refused_cleanly()
+            self.assert_falls_back()
 
     def test_the_real_errno_a_filesystem_without_links_returns(self):
         for code in (errno.ENOTSUP, errno.EPERM, errno.EINVAL):
@@ -336,22 +338,28 @@ class UnsupportedDestinationTests(RemainingFixture):
                 def fails(*a, **k):
                     raise OSError(code, os.strerror(code))
                 with mock.patch.object(lp, "os", FaultyOs(link=fails)), mock.patch.object(lp, "MECHANISMS", (LINKS,)):
-                    self.assert_refused_cleanly()
+                    self.assert_falls_back()
+                    for entry in os.listdir(self.dest):
+                        os.unlink(self.dest / entry)
 
-    def test_a_platform_without_the_means_for_a_mechanism_is_unsupported_not_an_internal_error(self):
+    def test_a_platform_without_the_means_for_a_mechanism_falls_back(self):
         def broken(fd, source, target):
-            raise ImportError("no ctypes here")                                       # e.g. a platform without ctypes
+            raise ImportError("no ctypes here")
 
         with mock.patch.object(lp, "MECHANISMS", (("rename", broken, False),)):
-            self.assert_refused_cleanly()
+            self.assert_falls_back()
 
     def test_a_mechanism_that_replaces_an_existing_name_is_rejected_by_the_probe(self):
-        """Plain rename(2) replaces: exactly what must never be used. The probe catches it and cleans up."""
+        """Plain rename(2) replaces: exactly what the strong publisher must never use. The probe catches it."""
         def replacing(fd, source, target):
             os.replace(source, target, src_dir_fd=fd, dst_dir_fd=fd)
 
         with mock.patch.object(lp, "MECHANISMS", (("replace", replacing, False),)):
-            self.assert_refused_cleanly()
+            self.assert_falls_back()
+
+    def test_a_platform_without_descriptor_relative_operations_falls_back(self):
+        with mock.patch.object(lp, "_SUPPORTED", False):
+            self.assert_falls_back()
 
     def test_the_probe_distinguishes_unsupported_from_unwritable(self):
         self.dest.chmod(0o500)
@@ -360,65 +368,75 @@ class UnsupportedDestinationTests(RemainingFixture):
             self.skipTest("running with privileges that ignore directory permissions")
         with self.assertRaises(TransferError) as caught:
             self.export_here()
-        self.assertEqual("write_failed", caught.exception.code)                        # not "unsupported"
+        self.assertEqual("write_failed", caught.exception.code)                        # not a silent fallback
 
     def test_not_a_directory_and_missing_folder(self):
         plain = self.tmp / "plain-file"
         plain.write_bytes(b"x")
-        for folder in (str(plain), str(self.tmp / "nowhere")):
+        for folder in (str(plain), str(self.tmp / "nowhere"), "relative/dir"):
             with self.subTest(folder=folder), self.assertRaises(TransferError) as caught:
                 self.export_here(folder=folder)
             self.assertEqual("destination_unavailable", caught.exception.code)
+        self.assertEqual([], os.listdir(self.tmp / "work"))
 
-    def test_platform_without_descriptor_relative_operations_fails_closed(self):
-        with mock.patch.object(lp, "_SUPPORTED", False):
-            self.assert_refused_cleanly()
+    def test_strong_publication_is_used_whenever_the_folder_can_prove_it(self):
+        used = []
+        real = lp.LocalFolder.publish
+        with mock.patch.object(lp.LocalFolder, "publish", lambda *a, **k: used.append(1) or real(*a, **k)):
+            self.export_here()
+        self.assertEqual([1], used)
 
 
 class VfsDestinationTests(Fixture):
-    """Direct SMB/NFS through Kodi VFS: no exclusive create, no exclusive directory reservation (``mkdir`` reports
-    EEXIST as success), no no-replace rename. Exports are refused before any VFS call; imports are unchanged."""
+    """smb:// and nfs:// through Kodi VFS: exported directly (best effort, accepted risk); imports unchanged."""
 
-    def test_smb_and_nfs_exports_are_refused_before_any_vfs_operation(self):
-        for folder in ("smb://nas/share/Builds", "nfs://10.0.0.5/export/builds", "SMB://NAS/x", "sftp://host/x",
-                       "http://host/x", "davs://host/x"):
+    def test_smb_nfs_and_other_urls_are_exported_directly_with_128_bit_names_only(self):
+        for folder in ("smb://nas/share/Builds", "nfs://10.0.0.5/export/builds", "SMB://NAS/x"):
             with self.subTest(folder=folder):
                 share = KodiFs((folder,))
                 share.files[folder + "/precious.buildmanager.zip"] = b"keep"
-                with self.assertRaises(TransferError) as caught:
-                    export_build(self.source.library, self.source.artifacts, self.entry.entry_id, folder, share,
-                                 self.tmp / "work")
-                self.assertEqual("destination_unsupported", caught.exception.code)
-                self.assertEqual([], share.ops)                                       # not even an exists() or listdir()
-                self.assertEqual([], share.mutations)
+                result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id, folder, share,
+                                      self.tmp / "work")
+                self.assertEqual("written", result.status)
                 self.assertEqual(b"keep", share.files[folder + "/precious.buildmanager.zip"])
+                for kind, *paths in share.mutations:
+                    for path in paths:
+                        self.assertRegex(path, r" \([0-9a-f]{32}\)\.buildmanager\.zip(\.partial)?$")
+                self.assertEqual([], share.written_over)
         self.assertEqual([], os.listdir(self.tmp / "work"))
 
-    def test_the_production_adapter_has_no_write_rename_or_delete(self):
-        for name in ("write_owned", "write_new", "rename", "delete", "mkdir"):
-            self.assertFalse(hasattr(XbmcVfsFs, name), name)
+    def test_the_production_adapter_writes_through_xbmcvfs_to_network_folders(self):
+        share = KodiFs(("smb://nas/builds",))
+        vfs = FakeXbmcvfs(share)
+        result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id, "smb://nas/builds",
+                              XbmcVfsFs(vfs), self.tmp / "work")
+        self.assertTrue(vfs.opened_for_write)
+        self.assertEqual("written", result.status)
 
-    def test_special_paths_that_translate_to_local_folders_are_exported_exclusively(self):
+    def test_special_paths_that_translate_to_local_folders_use_the_strong_publisher(self):
         class Vfs:
             @staticmethod
             def translatePath(path):
-                return str(Path(self.folder) / path.split("://", 1)[1]) if path.startswith("special://home/") else path
+                return str(Path(self.folder) / path.split("://", 1)[1])
 
         (Path(self.folder) / "home" / "transfer").mkdir(parents=True)
         adapter = XbmcVfsFs(DiskXbmcvfs({}))
         adapter.vfs.translatePath = Vfs.translatePath
-        result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id,
-                              "special://home/transfer", adapter, self.tmp / "work")
+        used = []
+        real = lp.LocalFolder.publish
+        with mock.patch.object(lp.LocalFolder, "publish", lambda *a, **k: used.append(1) or real(*a, **k)):
+            result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id,
+                                  "special://home/transfer", adapter, self.tmp / "work")
         self.assertEqual("written", result.status)
+        self.assertEqual([1], used)
         self.assertEqual([result.filename], os.listdir(Path(self.folder) / "home" / "transfer"))
 
-    def test_special_paths_that_do_not_translate_are_unavailable_not_written(self):
-        adapter = XbmcVfsFs(DiskXbmcvfs({}))
-        adapter.vfs.translatePath = lambda path: "smb://nas/x"
-        with self.assertRaises(TransferError) as caught:
-            export_build(self.source.library, self.source.artifacts, self.entry.entry_id, "special://profile/x",
-                         adapter, self.tmp / "work")
-        self.assertEqual("destination_unavailable", caught.exception.code)
+    def test_special_paths_that_do_not_translate_go_through_the_vfs(self):
+        share = KodiFs(("special://profile/x",))
+        result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id, "special://profile/x",
+                              share, self.tmp / "work")
+        self.assertEqual("written", result.status)
+        self.assertEqual(1, len([p for p in share.files if p.endswith(SUFFIX)]))
 
     def test_importing_from_smb_nfs_still_works(self):
         data = self.read(self.export().path)

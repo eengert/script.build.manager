@@ -10,12 +10,11 @@ Verified against Kodi 21.x / master sources (see docs/BUILD_TRANSFER_VFS.md). Th
 
 ``hooks`` lets a test run another actor at a precise point between two operations.
 
-Because of those semantics Build Manager never writes through the VFS: the production adapter has no write, rename or
-delete, and ``export_publisher`` refuses ``smb://``/``nfs://`` (``destination_unsupported``) and publishes local paths
-with real exclusive primitives. This fake keeps its Kodi-faithful ``write_owned``/``rename``/``delete`` only so that a
-test can prove they are NEVER invoked (``mutations``).
+Because of those semantics direct network export (accepted product decision) can only be best effort: random 128-bit
+names, existence checks, full verification, no deletion of anything but its own staging name. ``mutations`` records
+every write/rename/delete so tests can prove exactly which names an export touched.
 """
-from resources.lib.build_transfer import LocalPublisher, TransferError, TransferFs, _local_target
+from resources.lib.build_transfer import TransferFs, choose_publisher
 
 
 class KodiFs(TransferFs):
@@ -82,13 +81,9 @@ class KodiFs(TransferFs):
             yield bytes(view[i:i + 65536])
 
     def export_publisher(self, folder):
-        """What ``XbmcVfsFs.export_publisher`` does: a URL is refused, a plain local path gets the real publisher."""
-        kind, local = _local_target(folder)
-        if kind == "network":
-            raise TransferError("destination_unsupported")
-        if kind != "local":
-            raise TransferError("destination_unavailable")
-        return LocalPublisher(local)
+        """What ``XbmcVfsFs.export_publisher`` does: URLs get the best-effort VFS publisher through THIS fake (truncating
+        create, replacing rename, visible partial files), plain local paths get the real exclusive publisher."""
+        return choose_publisher(self, folder)
 
     def write_owned(self, path, chunks):
         """``xbmcvfs.File(path, "w")``: creates or silently truncates; the file is visible while being written."""

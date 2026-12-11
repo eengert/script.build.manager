@@ -30,7 +30,7 @@ from tests import test_create_workflow as cw
 from tests.kodi_vfs_fake import FakeXbmcvfs, KodiFs
 from tests.test_build_transfer import Fixture, SmbFixture
 
-TOKEN = re.compile(r" \([0-9a-f]{12}\)")
+TOKEN = re.compile(r" \([0-9a-f]{32}\)")
 
 
 class KodiFixture(SmbFixture):

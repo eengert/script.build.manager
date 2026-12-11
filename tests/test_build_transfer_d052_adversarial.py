@@ -97,7 +97,7 @@ class DiskXbmcvfs:
 
 
 class ProductionAdapterOnRealFiles(KodiFixture):
-    """The production adapter reads (and imports) through Kodi VFS; it has no write, rename or delete at all."""
+    """The production adapter reads and imports through Kodi VFS (and exports through it, see test_build_transfer_network_export)."""
 
     def setUp(self):
         super().setUp()
@@ -114,26 +114,6 @@ class ProductionAdapterOnRealFiles(KodiFixture):
                                   self.store_b, self.tmp / "work")
         self.assertEqual("imported", imported.status)
         self.assertEqual(data, (self.share / "Build 1.0.0.buildmanager.zip").read_bytes())      # source untouched
-
-    def test_the_adapter_cannot_write_at_all(self):
-        for name in ("write_owned", "rename", "delete"):
-            self.assertFalse(hasattr(self.adapter, name), name)
-
-    def test_export_through_the_adapter_refuses_the_share_and_never_touches_it(self):
-        (self.share / "precious.buildmanager.zip").write_bytes(b"keep")
-        with self.assertRaises(TransferError) as caught:
-            export_build(self.source.library, self.source.artifacts, self.entry.entry_id, "smb://nas/builds",
-                         self.adapter, self.tmp / "work")
-        self.assertEqual("destination_unsupported", caught.exception.code)
-        self.assertEqual(["precious.buildmanager.zip"], os.listdir(self.share))
-        self.assertEqual(b"keep", (self.share / "precious.buildmanager.zip").read_bytes())
-        self.assertEqual([], os.listdir(self.tmp / "work"))
-
-    def test_export_through_the_adapter_to_a_local_path_uses_the_exclusive_publisher(self):
-        result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id, self.local_folder,
-                              self.adapter, self.tmp / "work")
-        self.assertEqual("written", result.status)
-        self.assertEqual([result.filename], os.listdir(self.local_folder))
 
 
 class ImportKillsAndRaces(KodiFixture):

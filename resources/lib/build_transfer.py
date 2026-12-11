@@ -12,12 +12,12 @@ is bounded and hash-checked, configuration is held in memory and add-on packages
 staging files, the whole build is proven valid in memory, every artifact record is bound to the frozen manifest, and
 only then are artifacts stored and the build registered, in that order. Nothing is installed, selected or applied.
 
-Export writes only where exclusivity can be proved (D-052 remaining corrections, docs/BUILD_TRANSFER_VFS.md): a local
-folder, including a share the operating system itself mounted, is held by descriptor, written with ``O_EXCL`` and
-published by a no-replace operation that a probe has proved in that very folder (``local_publish``). Kodi's VFS (the
-``smb://`` and ``nfs://`` sources) offers no exclusive create, no exclusive directory reservation and no no-replace
-rename, so export to such a destination is refused (``destination_unsupported``) rather than risked; import from it
-is unchanged. Nothing in this module ever overwrites, truncates or deletes a file it did not create.
+Export (D-052 remaining corrections, then Eric's network-export decision; docs/BUILD_TRANSFER_VFS.md): a local folder
+that can prove it gets descriptor-held, ``O_EXCL``, probed no-replace publication (``local_publish``). Everything else,
+above all direct ``smb://``/``nfs://`` through Kodi VFS, which has no exclusive create and no no-replace rename, is
+exported by the best-effort publisher with 128-bit random names, existence checks, full verification and no deletion
+of anything not provably this export's own. The residual race that remains for network destinations is an accepted
+product risk, not an open review item.
 
 Resource bounds: aggregate limits are enforced from declared sizes before any artifact is buffered, and at most one
 artifact (itself capped) is held in memory at a time, in both directions.
@@ -31,6 +31,7 @@ import io
 import json
 import os
 import re
+import secrets
 import stat
 import unicodedata
 import zipfile
@@ -78,7 +79,7 @@ class TransferError(Exception):
 
     CODES = frozenset({
         "not_found", "incomplete_build", "invalid_package", "conflict", "destination_missing",
-        "destination_unavailable", "destination_unsupported", "write_failed", "read_failed", "too_large", "internal",
+        "destination_unavailable", "write_failed", "read_failed", "too_large", "internal",
     })
 
     def __init__(self, code):
@@ -131,12 +132,13 @@ def _work(tmp_root, prefix):
 # ---- file system abstraction ---------------------------------------------------------------------------------------
 
 class TransferFs:
-    """What transfer needs to READ and LIST a folder, local or remote. Paths are plain strings.
+    """What transfer needs from a folder, local or remote. Paths are plain strings; Kodi VFS in production.
 
-    Nothing here writes. Kodi VFS offers no exclusive create, no exclusive directory reservation and no no-replace
-    rename (docs/BUILD_TRANSFER_VFS.md), so writing is a separate, stricter contract: ``export_publisher`` returns an
-    object that can publish exclusively, or raises ``TransferError`` (``destination_unsupported`` for destinations that
-    cannot prove it). Listings and reads are only ever hints and never decide what is overwritten or deleted."""
+    The write contract is deliberately the weakest one Kodi VFS really provides (docs/BUILD_TRANSFER_VFS.md):
+    ``write_owned`` creates OR silently truncates, ``rename`` may replace an existing destination, nothing is atomic
+    across calls and a partially written file is visible to others. Callers therefore only write names they chose
+    with a fresh 128-bit random token, and delete only such names. Where a stronger primitive exists (a local folder)
+    ``export_publisher`` returns it; otherwise it returns the best-effort VFS publisher."""
 
     def join(self, folder, name):
         return folder.rstrip("/") + "/" + name
@@ -146,6 +148,9 @@ class TransferFs:
     def listdir(self, path): raise NotImplementedError          # -> (directories, files)
     def size(self, path): raise NotImplementedError             # -> int or None when unknown
     def read_chunks(self, path): raise NotImplementedError      # iterator of bytes
+    def write_owned(self, path, chunks): raise NotImplementedError   # create-or-truncate ``path``; raises OSError
+    def rename(self, source, destination): raise NotImplementedError  # -> bool; may replace ``destination``
+    def delete(self, path): raise NotImplementedError           # -> bool
     def export_publisher(self, folder): raise NotImplementedError   # -> context manager with ``publish``
 
 
@@ -153,12 +158,16 @@ _UNAVAILABLE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ESTALE, errno.ETIME
                           errno.ENETUNREACH, errno.ENXIO, errno.ELOOP, errno.ENAMETOOLONG})
 
 
+class _LocalUnsupported(Exception):
+    """Internal signal: this local folder cannot prove exclusive publication; the best-effort publisher is used."""
+
+
 class LocalPublisher:
     """Exclusive, no-replace export into one local folder (``local_publish``), with transfer error codes.
 
-    ``with publisher:`` opens the folder by descriptor and PROVES, with throw-away files, that publication in that folder
-    cannot replace an existing name; a folder that cannot prove it raises ``destination_unsupported`` and nothing of the
-    export has been built or written."""
+    ``with publisher:`` opens the folder by descriptor and PROVES, with throw-away files, that publication in that
+    folder cannot replace an existing name; a folder that cannot prove it raises ``_LocalUnsupported`` (the caller falls
+    back to the best-effort publisher; nothing has been written but the probe's own throw-away files)."""
 
     def __init__(self, path):
         self.path, self._folder = path, None
@@ -168,7 +177,7 @@ class LocalPublisher:
         try:
             folder.__enter__()
         except PublishUnsupported:
-            raise TransferError("destination_unsupported") from None
+            raise _LocalUnsupported() from None
         except OSError as exc:
             raise TransferError("destination_unavailable" if exc.errno in _UNAVAILABLE else "write_failed") from None
         self._folder = folder
@@ -187,28 +196,157 @@ class LocalPublisher:
             raise TransferError("write_failed") from None
 
 
+def _chunks_of(source, digest, size):
+    """Stream the measured local package; a stream that is not exactly what was measured aborts the upload."""
+    source.seek(0)
+    hasher, total = hashlib.sha256(), 0
+    for chunk in iter(lambda: source.read(CHUNK), b""):
+        hasher.update(chunk)
+        total += len(chunk)
+        yield chunk
+    if (hasher.hexdigest(), total) != (digest, size):
+        raise OSError("local package changed after it was measured")
+
+
+class _Unverified(Exception):
+    """The published file is not what was verified immediately before it was published."""
+
+
+class BestEffortPublisher:
+    """Export through whatever the file system object offers (Kodi VFS: ``smb://``, ``nfs://``, ``special://`` and
+    local folders that cannot prove exclusivity).
+
+    ACCEPTED RESIDUAL RISK (Eric's decision, D-052 network export): the VFS has no exclusive create and no no-replace
+    rename, so a check cannot be made race-proof; another actor that creates exactly the 128-bit-random name this export
+    chose, in the instant between its existence check and its write or rename, could be overwritten. Everything else
+    stays mandatory: names carry a fresh 128-bit random token and are never a name anybody else would choose; existing
+    names are checked (best effort) and never intentionally replaced; the staging name is excluded from import
+    discovery; size and SHA-256 are verified after the write and again after publication; a published file that no
+    longer verifies is left alone; only this export's own staging name is ever deleted; failure is reported."""
+
+    def __init__(self, fs, folder):
+        self.fs, self.folder = fs, folder
+
+    def __enter__(self):
+        try:
+            if not self.fs.isdir(self.folder):
+                raise TransferError("destination_unavailable")
+        except TransferError:
+            raise
+        except Exception:
+            raise TransferError("destination_unavailable") from None
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def publish(self, stem, source, digest, size):
+        fs = self.fs
+        for _attempt in range(5):
+            candidate = f"{stem} ({secrets.token_hex(16)}){SUFFIX}"
+            final = fs.join(self.folder, candidate)
+            partial = final + PARTIAL_SUFFIX
+            try:
+                taken = fs.exists(final) or fs.exists(partial)
+            except Exception:
+                raise TransferError("destination_unavailable") from None
+            if not taken:
+                break
+        else:
+            raise TransferError("conflict")
+        published = False
+        try:
+            fs.write_owned(partial, _chunks_of(source, digest, size))
+            if _fs_sha(fs, partial) != (digest, size):
+                raise OSError("verification failed")
+            renamed = fs.rename(partial, final)
+            if not renamed and not self._is_ours(final, digest, size):      # an unclear rename is settled by looking
+                raise OSError("publish failed")
+            published = True
+            if _fs_sha(fs, final) != (digest, size):
+                raise _Unverified()
+        except _Unverified:
+            raise TransferError("write_failed") from None                   # left alone: it may no longer be our file
+        except Exception:
+            if not published:
+                self._discard(partial)
+            raise TransferError("write_failed") from None
+        self._discard(partial)                                              # a rename that reported failure but worked
+        return candidate
+
+    def _is_ours(self, path, digest, size):
+        try:
+            return self.fs.exists(path) and _fs_sha(self.fs, path) == (digest, size)
+        except Exception:
+            return False
+
+    def _discard(self, partial):
+        """Remove this operation's own staging name (it carries this operation's token), if it is still there."""
+        try:
+            if self.fs.exists(partial):
+                self.fs.delete(partial)
+        except Exception:
+            pass
+
+
+class _Choosing:
+    """A local folder gets the strong publisher where the folder can prove it, the best-effort one where it cannot."""
+
+    def __init__(self, fs, folder, local):
+        self.fs, self.folder, self.local, self._active = fs, folder, local, None
+
+    def __enter__(self):
+        try:
+            self._active = LocalPublisher(self.local).__enter__()
+        except _LocalUnsupported:
+            self._active = BestEffortPublisher(self.fs, self.folder).__enter__()
+        return self
+
+    def __exit__(self, *_exc):
+        if self._active is not None:
+            self._active.__exit__(None, None, None)
+            self._active = None
+        return False
+
+    def publish(self, stem, source, digest, size):
+        return self._active.publish(stem, source, digest, size)
+
+
 def _local_target(folder, vfs=None):
     """``("local", path)`` for a plain absolute path (or ``special://`` that translates to one), ``("network", None)``
-    for any other URL (``smb://``, ``nfs://``...), ``("invalid", None)`` otherwise."""
+    for anything only Kodi's VFS can reach (``smb://``, ``nfs://``, any other URL, an untranslatable ``special://``),
+    ``("invalid", None)`` for a relative path."""
     text = folder.strip()
     if text.lower().startswith("special://"):
         try:
-            text = vfs.translatePath(text) if vfs is not None else ""
+            translated = vfs.translatePath(text) if vfs is not None else ""
         except Exception:
-            return "invalid", None
-        if not isinstance(text, str) or "://" in text or not os.path.isabs(text):
-            return "invalid", None
-        return "local", text
+            translated = ""
+        if isinstance(translated, str) and "://" not in translated and os.path.isabs(translated):
+            return "local", translated
+        return "network", None
     if "://" in text:
         return "network", None
     return ("local", text) if os.path.isabs(text) else ("invalid", None)
 
 
-class XbmcVfsFs(TransferFs):
-    """Production adapter over ``xbmcvfs``: reads and lists ``special://``, ``smb://``, ``nfs://`` and plain paths.
+def choose_publisher(fs, folder, vfs=None):
+    """The publisher for ``folder``: network URLs get the best-effort VFS publisher (accepted risk, see
+    ``BestEffortPublisher``); local folders get exclusive no-replace publication when they can prove it."""
+    kind, local = _local_target(folder, vfs)
+    if kind == "network":
+        return BestEffortPublisher(fs, folder)
+    if kind == "local":
+        return _Choosing(fs, folder, local)
+    raise TransferError("destination_unavailable")
 
-    It has no write, rename or delete at all. Export goes through ``export_publisher``: only a local folder qualifies,
-    through ``local_publish``; ``smb://``/``nfs://`` are ``destination_unsupported``."""
+
+class XbmcVfsFs(TransferFs):
+    """Production adapter over ``xbmcvfs``: ``special://``, ``smb://``, ``nfs://`` and plain local paths alike.
+
+    Only what Kodi really offers is used: ``File(path, "w")`` (which truncates an existing file, never fails
+    exclusively, and does not raise when the open itself fails: a failed open shows as a failed write and is caught
+    by the caller's read-back), ``rename`` and ``delete``."""
 
     def __init__(self, vfs=None):
         if vfs is None:
@@ -243,18 +381,30 @@ class XbmcVfsFs(TransferFs):
         finally:
             handle.close()
 
+    def write_owned(self, path, chunks):
+        handle = self.vfs.File(path, "w")
+        ok = True
+        try:
+            for chunk in chunks:
+                ok = handle.write(bytearray(chunk)) is not False and ok
+        finally:
+            handle.close()
+        if not ok:
+            raise OSError("write failed")
+
+    def rename(self, source, destination):
+        return bool(self.vfs.rename(source, destination))
+
+    def delete(self, path):
+        return bool(self.vfs.delete(path))
+
     def export_publisher(self, folder):
-        kind, local = _local_target(folder, self.vfs)
-        if kind == "network":
-            raise TransferError("destination_unsupported")
-        if kind != "local":
-            raise TransferError("destination_unavailable")
-        return LocalPublisher(local)
+        return choose_publisher(self, folder, self.vfs)
 
 
 class LocalFs(TransferFs):
-    """Plain operating-system paths (a real directory, or a share the OS mounted), read and written with real
-    primitives: used wherever Kodi's VFS is not needed, and by the tests."""
+    """Plain operating-system paths, read and written with real primitives: used by the tests and wherever Kodi's VFS
+    is not needed. Writes follow the same weak contract as the VFS (truncating create, replacing rename)."""
 
     def isdir(self, path):
         return os.path.isdir(path)
@@ -279,13 +429,27 @@ class LocalFs(TransferFs):
             for chunk in iter(lambda: stream.read(CHUNK), b""):
                 yield chunk
 
+    def write_owned(self, path, chunks):
+        with open(path, "wb") as stream:
+            for chunk in chunks:
+                stream.write(chunk)
+
+    def rename(self, source, destination):
+        try:
+            os.rename(source, destination)
+            return True
+        except OSError:
+            return False
+
+    def delete(self, path):
+        try:
+            os.unlink(path)
+            return True
+        except OSError:
+            return False
+
     def export_publisher(self, folder):
-        kind, local = _local_target(folder)
-        if kind == "network":
-            raise TransferError("destination_unsupported")
-        if kind != "local":
-            raise TransferError("destination_unavailable")
-        return LocalPublisher(local)
+        return choose_publisher(self, folder)
 
 
 # ---- export ------------------------------------------------------------------------------------------------------
@@ -475,7 +639,7 @@ def _find_identical(fs, folder, stem, digest, size):
         _dirs, files = fs.listdir(folder)
     except Exception:
         return None
-    pattern = re.compile(re.escape(stem) + r" \([0-9a-f]{12}\)" + re.escape(SUFFIX))
+    pattern = re.compile(re.escape(stem) + r" \([0-9a-f]{32}\)" + re.escape(SUFFIX))
     names = sorted({_listed_name(item) for item in files if pattern.fullmatch(_listed_name(item))})
     for name in names[:MAX_IDENTICAL_SCAN]:
         path = fs.join(folder, name)
@@ -491,17 +655,16 @@ def _find_identical(fs, folder, stem, digest, size):
 
 
 def export_build(library, store, entry_id, folder, fs: TransferFs, tmp_root) -> ExportResult:
-    """Export one build into ``folder``; never overwrites, truncates or deletes a file this call did not create.
+    """Export one build into ``folder`` (local, SMB or NFS) without intentionally replacing or deleting anything.
 
-    The destination must be able to PROVE exclusivity (``fs.export_publisher``, see ``local_publish``): a local folder
-    held by descriptor in which a probe has shown that publication refuses an existing name. ``smb://``/``nfs://``
-    destinations (Kodi VFS: no exclusive create, no exclusive directory reservation, no no-replace rename) and folders
-    that cannot prove it raise ``destination_unsupported`` BEFORE any package is built or any byte is written.
-
-    The package is built in an operation-private, descriptor-anchored working file, then copied into a staging file
-    created with ``O_EXCL`` in the destination, verified through the descriptor that wrote it, and published by a
-    no-replace operation, so a name somebody else holds is never touched (another is tried). An identical earlier
-    export is found by a read-only scan and reported as such."""
+    The package is built in an operation-private, descriptor-anchored working file. ``fs.export_publisher`` then picks
+    the publication: a local folder that proves, with a probe, that a no-replace operation refuses an existing name gets
+    exclusive creation and no-replace publication (``local_publish``: a foreign file is never touched, whatever races);
+    every other destination, notably ``smb://`` and ``nfs://`` through Kodi VFS, gets the best-effort publisher with
+    its explicitly accepted residual concurrency risk (``BestEffortPublisher``). In both, names carry a fresh 128-bit
+    random token, content is verified by size and SHA-256 before and after publication, a staging file is never
+    listed as a package, and only this export's own staging name is ever deleted. An identical earlier export is found
+    by a read-only scan and reported as such."""
     if not isinstance(folder, str) or not folder.strip():
         raise TransferError("destination_missing")
     folder = folder.strip()
@@ -922,11 +1085,8 @@ class TransferService:
     def builds(self):
         return self.library.list_builds()
 
-    def export(self, entry_id, folder=None) -> ExportResult:
-        """Export into the saved Build Transfer Folder, or into ``folder`` for this one export only (the saved
-        setting is never changed here)."""
-        target = folder.strip() if isinstance(folder, str) and folder.strip() else self.folder()
-        return export_build(self.library, self.store, entry_id, target, self.fs, self.tmp_root)
+    def export(self, entry_id) -> ExportResult:
+        return export_build(self.library, self.store, entry_id, self.folder(), self.fs, self.tmp_root)
 
     def packages(self):
         folder = self.folder()

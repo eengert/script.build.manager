@@ -3,7 +3,7 @@
 "Local" means anything the operating system presents as a directory: internal and external disks and shares the OS
 itself mounted (SMB/NFS volumes under ``/Volumes``, ``/mnt``, ``/storage``...). It does NOT include ``smb://`` or
 ``nfs://`` URLs reached through Kodi's VFS: ``xbmcvfs`` offers no exclusive create and no no-replace rename (see
-docs/BUILD_TRANSFER_VFS.md), so those cannot be used for writing.
+docs/BUILD_TRANSFER_VFS.md), so those are exported by ``build_transfer.BestEffortPublisher`` under the accepted risk.
 
 What is guaranteed here, and how:
 
@@ -16,7 +16,8 @@ What is guaranteed here, and how:
   else holds is therefore never replaced, truncated or deleted; another name is tried;
 * the capability is not assumed. Before any export work a probe uses throw-away files to prove, in that very folder,
   that the chosen operation publishes a new name and refuses an existing one. A folder that cannot prove it (FAT/exFAT
-  volumes, some network mounts) is reported as unsupported and nothing is written;
+  volumes, some network mounts) raises ``PublishUnsupported``; ``build_transfer`` then exports there with the
+  best-effort publisher instead (accepted risk), so no destination is refused;
 * the content is verified through the descriptor it was written with, the published name is checked to be that same
   inode, and nothing that cannot be proved to be this operation's own is ever removed.
 
@@ -187,14 +188,18 @@ class LocalFolder:
             identities = dict(made)
             try:
                 operation(self.fd, first, target)                       # a free name: must succeed
-            except Exception:                                           # unsupported, or the platform lacks the means
-                return False
+            except Exception as exc:
+                if self._transient(exc):
+                    raise
+                return False                                            # unsupported, or the platform lacks the means
             made.append((target, identities[first]))
             try:
                 operation(self.fd, second, target)                      # a held name: must be refused
             except FileExistsError:
                 pass
-            except Exception:
+            except Exception as exc:
+                if self._transient(exc):
+                    raise
                 return False
             else:                                                       # it replaced: the mechanism is unsafe
                 made = [(n, i) for n, i in made if n not in (second, target)] + [(target, identities[second])]
@@ -207,6 +212,11 @@ class LocalFolder:
             for name, identity in made:
                 self._remove_if_ours(name, identity)
 
+    @staticmethod
+    def _transient(exc):
+        """An I/O failure (not "this folder cannot do that"): the export fails rather than silently downgrading."""
+        return isinstance(exc, OSError) and not isinstance(exc, FileExistsError) and exc.errno not in _UNSUPPORTED
+
     # -- publication ----------------------------------------------------------------------------------------------
     def publish(self, stem, suffix, source, digest, size):
         """Write ``source`` (a seekable binary stream holding exactly ``size`` bytes with SHA-256 ``digest``) into this
@@ -216,7 +226,7 @@ class LocalFolder:
         name, operation, leaves_source = self.mechanism
         partial, descriptor, identity = None, None, None
         for _attempt in range(8):
-            candidate = f"{stem} ({secrets.token_hex(6)}){suffix}.partial"
+            candidate = f"{stem} ({secrets.token_hex(16)}){suffix}.partial"
             try:
                 descriptor, identity = self._create(candidate)
                 partial = candidate
@@ -232,7 +242,7 @@ class LocalFolder:
             self._write_verified(descriptor, source, digest, size)
             self._require_name(partial, identity)
             for _attempt in range(8):
-                final = f"{stem} ({secrets.token_hex(6)}){suffix}"
+                final = f"{stem} ({secrets.token_hex(16)}){suffix}"
                 try:
                     operation(self.fd, partial, final)
                 except FileExistsError:

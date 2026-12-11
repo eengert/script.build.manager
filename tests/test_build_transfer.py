@@ -91,25 +91,14 @@ class Fixture(unittest.TestCase):
 
 
 class SmbFixture(Fixture):
-    """The folder to IMPORT from is a simulated SMB/NFS share read through Kodi VFS (``KodiFs``). Nothing can be
-    exported over the VFS (see docs/BUILD_TRANSFER_VFS.md), so a package is exported to a real local folder and its bytes
-    are copied into the share by hand, exactly as a person would."""
+    """The transfer folder is a simulated SMB/NFS share reached through Kodi VFS (``KodiFs``: truncating create, replacing
+    rename, visible partial files). ``local_fs`` / ``local_folder`` are the real directory the base fixture made."""
 
     def setUp(self):
         super().setUp()
         self.local_fs, self.local_folder = self.fs, self.folder
         self.fs = KodiFs()
         self.folder = "smb://nas/builds"
-
-    def export(self, fs=None, folder=None, source=None):
-        if fs is not None or folder is not None:
-            return super().export(fs, folder, source)
-        source = source or self.source
-        real = export_build(source.library, source.artifacts, source.library.list_builds()[0].entry_id,
-                            self.local_folder, self.local_fs, self.tmp / "work")
-        path = self.folder + "/" + real.filename
-        self.fs.files[path] = self.local_fs_read(real.path)
-        return dataclasses.replace(real, path=path)
 
     @staticmethod
     def local_fs_read(path):
@@ -144,7 +133,7 @@ class ExportTests(Fixture):
         result = self.export()
         self.assertEqual("written", result.status)
         stem = package_filename(self.entry.display_name, self.entry.build_version)[:-len(SUFFIX)]
-        self.assertRegex(result.filename, "^" + re.escape(stem) + r" \([0-9a-f]{12}\)" + re.escape(SUFFIX) + "$")
+        self.assertRegex(result.filename, "^" + re.escape(stem) + r" \([0-9a-f]{32}\)" + re.escape(SUFFIX) + "$")
         self.assertEqual(self.folder + "/" + result.filename, result.path)
         self.assertEqual([result.filename], list_packages(self.folder, self.fs))
         self.assertEqual([result.filename], self.listing())                    # no partial file, no probe file left
@@ -191,8 +180,8 @@ class ExportTests(Fixture):
         for folder, code in (("", "destination_missing"), ("   ", "destination_missing"),
                              (str(self.tmp / "missing"), "destination_unavailable"),
                              ("relative/dir", "destination_unavailable"),
-                             ("smb://nas/missing", "destination_unsupported"),
-                             ("nfs://10.0.0.5/export/builds", "destination_unsupported")):
+                             ("smb://nas/missing", "destination_unavailable"),
+                             ("nfs://10.0.0.5/export/builds", "destination_unavailable")):
             with self.subTest(folder=folder), self.assertRaises(TransferError) as caught:
                 self.export(folder=folder)
             self.assertEqual(code, caught.exception.code)
@@ -245,12 +234,124 @@ class ExportTests(Fixture):
         self.assertEqual([], self.listing())
 
 
+class NetworkExportTests(SmbFixture):
+    """Direct export to a (simulated) SMB/NFS share through Kodi VFS semantics. Eric's decision: this is mandatory; the
+    residual concurrency race of a VFS without exclusive create is accepted. Everything else stays guaranteed."""
+
+    def test_writes_a_readable_package_to_the_share(self):
+        result = self.export()
+        self.assertEqual("written", result.status)
+        stem = package_filename(self.entry.display_name, self.entry.build_version)[:-len(SUFFIX)]
+        self.assertRegex(result.filename, "^" + re.escape(stem) + r" \([0-9a-f]{32}\)" + re.escape(SUFFIX) + "$")
+        self.assertEqual(self.folder + "/" + result.filename, result.path)
+        self.assertEqual([result.filename], list_packages(self.folder, self.fs))
+        self.assertEqual([], [p for p in self.fs.files if p.endswith(".partial")])
+
+    def test_every_vfs_mutation_names_a_fresh_128_bit_token(self):
+        self.export()
+        names = [m[1] for m in self.fs.mutations if m[0] == "write"] + [m[-1] for m in self.fs.mutations if m[0] == "rename"]
+        self.assertTrue(names)
+        for name in names:
+            self.assertRegex(name, r" \([0-9a-f]{32}\)\.buildmanager\.zip(\.partial)?$")
+        tokens = set()
+        for _ in range(3):                                           # a fresh token every export
+            self.fs = KodiFs()
+            tokens.add(re.search(r"\(([0-9a-f]{32})\)", self.export().filename).group(1))
+        self.assertEqual(3, len(tokens))
+
+    def test_export_is_deterministic_and_the_share_copy_equals_the_local_package(self):
+        first = self.package_bytes()
+        other = FakeFs()
+        self.export(fs=other)
+        self.assertEqual(first, next(iter(other.files.values())))
+
+    def test_repeating_an_identical_export_writes_nothing(self):
+        first = self.export()
+        writes = len(self.fs.writes)
+        again = self.export()
+        self.assertEqual(("identical", first.filename), (again.status, again.filename))
+        self.assertEqual(writes, len(self.fs.writes))
+
+    def test_an_existing_package_with_the_readable_name_is_never_overwritten(self):
+        target = self.folder + "/" + package_filename(self.entry.display_name, self.entry.build_version)
+        self.fs.files[target] = b"somebody else's file"
+        result = self.export()
+        self.assertEqual("written", result.status)
+        self.assertNotEqual(target, result.path)
+        self.assertEqual(b"somebody else's file", self.fs.files[target])
+        self.assertEqual([], self.fs.written_over)
+
+    def test_a_name_that_is_already_taken_is_never_used(self):
+        stem = package_filename(self.entry.display_name, self.entry.build_version)[:-len(SUFFIX)]
+        self.fs.files[f"{self.folder}/{stem} ({'a' * 32}){SUFFIX}"] = b"existing"
+        self.fs.files[f"{self.folder}/{stem} ({'b' * 32}){SUFFIX}.partial"] = b"in progress elsewhere"
+        queue = ["a" * 32, "b" * 32]
+        with mock.patch("resources.lib.build_transfer.secrets.token_hex", lambda n: queue.pop(0) if queue else os.urandom(n).hex()):
+            result = self.export()
+        self.assertEqual("written", result.status)
+        self.assertEqual(b"existing", self.fs.files[f"{self.folder}/{stem} ({'a' * 32}){SUFFIX}"])
+        self.assertEqual(b"in progress elsewhere", self.fs.files[f"{self.folder}/{stem} ({'b' * 32}){SUFFIX}.partial"])
+        self.assertEqual([], self.fs.written_over)
+
+    def test_destination_problems(self):
+        for folder, code in (("", "destination_missing"), ("   ", "destination_missing"),
+                             ("smb://nas/missing", "destination_unavailable"),
+                             ("nfs://10.0.0.5/export/builds", "destination_unavailable")):
+            with self.subTest(folder=folder), self.assertRaises(TransferError) as caught:
+                self.export(folder=folder)
+            self.assertEqual(code, caught.exception.code)
+        self.assertEqual({}, self.fs.files)
+
+    def test_interrupted_writes_leave_nothing_behind(self):
+        for setup in (lambda fs: setattr(fs, "fail_after", 500),
+                      lambda fs: setattr(fs, "corrupt_writes", True),
+                      lambda fs: setattr(fs, "truncate_to", 1000),
+                      lambda fs: setattr(fs, "rename_ok", False)):
+            with self.subTest():
+                self.fs = FakeFs()
+                setup(self.fs)
+                with self.assertRaises(TransferError) as caught:
+                    self.export()
+                self.assertEqual("write_failed", caught.exception.code)
+                self.assertEqual({}, self.fs.files)
+                self.assertEqual([], os.listdir(self.tmp / "work"))
+
+    def test_a_failed_export_can_simply_be_retried(self):
+        self.fs.corrupt_writes = True
+        with self.assertRaises(TransferError):
+            self.export()
+        self.fs.corrupt_writes = False
+        result = self.export()
+        self.assertEqual("written", result.status)
+        self.assertEqual([result.filename], list_packages(self.folder, self.fs))
+
+    def test_a_build_with_a_missing_artifact_is_incomplete(self):
+        for path in (self.source.base / "artifacts" / "artifacts").glob("*.zip"):
+            path.unlink()
+        with self.assertRaises(TransferError) as caught:
+            self.export()
+        self.assertEqual("incomplete_build", caught.exception.code)
+        self.assertEqual({}, self.fs.files)
+        self.assertEqual([], self.fs.mutations)
+
+
 class RoundTripTests(Fixture):
     def test_round_trip_through_a_local_folder(self):
         result = self.export()
         imported = self.do_import(result.path)
         self.assertEqual("imported", imported.status)
         self.assertEqual(self.entry.entry_id, imported.entry_id)
+
+    def test_round_trip_through_smb_nfs_and_special_folders(self):
+        for folder in ("smb://nas/share/Builds", "nfs://10.0.0.5/export/builds", "special://home/transfer"):
+            with self.subTest(folder=folder):
+                self.library_b = BuildLibrary(self.tmp / ("rt-lib-" + folder.split(":")[0]))
+                self.store_b = ArtifactStore(self.tmp / ("rt-store-" + folder.split(":")[0]))
+                share = FakeFs((folder,))
+                result = export_build(self.source.library, self.source.artifacts, self.entry.entry_id, folder, share,
+                                      self.tmp / "work")
+                imported = self.do_import(result.path, fs=share)
+                self.assertEqual(("imported", self.entry.entry_id), (imported.status, imported.entry_id))
 
     def test_import_still_reads_direct_smb_nfs_and_special_folders(self):
         data = self.package_bytes()

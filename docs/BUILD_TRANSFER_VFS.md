@@ -1,22 +1,55 @@
 # Build transfer and Kodi VFS: what is (and is not) guaranteed
 
-Applies to Export Build / Import Build (D-052, remaining corrections 2026-12-11). Kodi behaviour verified by reading the
+Applies to Export Build / Import Build (D-052, remaining corrections and network-export decision, 2026-12-11). Kodi behaviour verified by reading the
 Kodi sources for tag `21.3-Omega` (the installed Kodi is 21.1) and current `master`: `xbmc/interfaces/legacy/File.h`,
 `ModuleXbmcvfs.cpp`, `xbmc/filesystem/File.cpp`, `Directory.cpp`, `NFSFile.cpp`, `NFSDirectory.cpp`,
 `xbmc/platform/posix/filesystem/PosixFile.cpp`, `SMBFile.cpp` and `SMBDirectory.cpp`. Nothing here was exercised against
 a real SMB/NFS share (see *Not proven*).
 
+## Product decision (Eric, 2026-12-11): direct network export is mandatory
+
+An interim correction refused `smb://`/`nfs://` export because the VFS cannot make a write race-proof. Eric rejected that
+limitation and every manual-copy workaround: **direct SMB/NFS export through Kodi VFS is a mandatory release
+requirement, and the residual concurrency risk of a VFS without exclusive create or no-replace rename is explicitly
+accepted** for network exports. The absolute race-proof ownership requirement is relaxed *only* for them; it is an
+intentional product decision, not an open review item, and must not be re-raised as one.
+
 ## Supported destinations
 
 | Destination | Import | Export |
 |---|---|---|
-| Local folder (plain absolute path, or `special://` that translates to one) on a filesystem that passes the per-folder probe (APFS/HFS+, ext4, tmpfs, NTFS-style POSIX volumes with hard links) | yes | **yes** |
-| A share the operating system itself mounted (`/Volumes/...`, `/mnt/...`, `/storage/...`) | yes | **yes, only if the probe passes in that folder** (the OS filesystem driver decides) |
-| FAT/exFAT volumes, some FUSE/sdcard storage, any folder where neither a hard link nor a kernel no-replace rename works | yes | **no** - `destination_unsupported`, nothing built or written |
-| `smb://`, `nfs://` (and every other URL: `sftp://`, `http://`, `davs://`...) reached through Kodi VFS | **yes (unchanged)** | **no** - `destination_unsupported` before any VFS call |
+| `smb://`, `nfs://` (and any other URL, or a `special://` path that does not translate to a local path) through Kodi VFS | yes | **yes, directly, best effort** (accepted risk below) |
+| Local folder (plain absolute path, or `special://` that translates to one) whose filesystem passes the per-folder probe | yes | **yes, with the stronger exclusive guarantee** |
+| Local folder that cannot prove exclusivity (FAT/exFAT, some FUSE/network mounts) | yes | yes, best effort (same as network) |
 
-When the saved Build Transfer Folder cannot be exported to, the native UI says why, offers one export to a local folder
-(Kodi's folder browser), and **never changes the saved setting**. Importing keeps using the saved folder.
+No local destination, no extra server, no dependency and no manual step is required. The saved Build Transfer Folder
+setting works as configured, for import and export alike.
+
+## What is accepted, and what stays mandatory
+
+**Accepted (network and non-probing destinations only).** Another actor that creates *exactly the 128-bit-random name
+this export chose*, in the instant between its existence check and its write or rename, could be overwritten (the VFS
+`File(.., "w")` truncates and `rename` replaces), and a half-written staging file is visible to others while it is
+written. The name is 128 bits of fresh randomness, so this requires an actor that knows or guesses it within that window.
+
+**Mandatory, all destinations, all tested** (`tests/test_build_transfer_network_export.py`, `tests/test_build_transfer.py`):
+
+* names carry a fresh 128-bit random token and are never a name anybody else would choose; every write, rename and
+  delete names only such tokens;
+* existing names are checked (best effort) and never intentionally replaced, including an existing package with the
+  readable name or a token collision (another token is drawn);
+* the staging name (`.partial`) is excluded from import discovery;
+* size and SHA-256 are verified after the write and again after publication; a rename that reported failure but worked is
+  recognised by looking; a published file that no longer verifies is **left alone** and reported;
+* only this export's own staging name is ever deleted, and never on uncertainty (a failing delete never turns a failed
+  export into a success);
+* failure is reported (`write_failed`, `destination_unavailable`, ...) and a retry works; a killed export leaves only its
+  own invisible staging file;
+* an identical earlier export is recognised (read-only scan, size then SHA-256) so repeating an export duplicates nothing;
+* existing internal builds are never touched; privacy (nothing private is ever in a package) is unchanged.
+
+**Stronger guarantee kept for local folders** (below): where the folder can prove it, a foreign file is never replaced,
+whatever races.
 
 ## What `xbmcvfs` provides, and why it cannot be used for writing
 
@@ -29,23 +62,21 @@ When the saved Build Transfer Folder cannot be exported to, the native UI says w
 | `exists` / `listdir` / `Stat` | Not atomic with anything; may be served from Kodi's directory cache. | A check is a hint, never a guarantee. |
 | No hard links, no `O_EXCL`, no locking, no `renameat2(RENAME_NOREPLACE)` | Not exposed. | A no-replace primitive cannot be built from the VFS. |
 
-A previous correction made names unguessable (a random 48-bit token per export) and argued ownership from that. The
-independent re-review rejected the argument: unguessable is not exclusive, and a check-then-write or check-then-rename
-cannot be made safe on the VFS. Random names are therefore kept only as a convenience (readable, unlikely to collide);
-they establish nothing, and **no code in this feature writes, renames, truncates or deletes through the VFS at all**: the
-production adapter (`XbmcVfsFs`) has no such methods.
+The best-effort publisher (`BestEffortPublisher`) therefore never tries to be race-proof: it draws a 128-bit token, checks
+that neither the final nor the staging name exists, writes the staging file, verifies it by reading it back, renames it,
+verifies the final file, and removes only its own staging name.
 
-## How exports are made exclusive (local folders)
+## The stronger guarantee for local folders
 
-`resources/lib/local_publish.py`, used through `build_transfer.export_build`:
+`resources/lib/local_publish.py`, chosen by `build_transfer.choose_publisher` for local folders (a probe failure falls back to the best-effort publisher; a transient I/O error in the probe fails the export instead of downgrading it):
 
 1. **The folder is held by descriptor.** It is opened once; every later operation is relative to that descriptor, so
    re-pointing the path (a swapped directory, a new symlink) cannot redirect a single write.
 2. **The mechanism is proved in that folder before any work.** A probe creates two throw-away files with `O_EXCL`,
    publishes one to a free name, and requires the same operation to *refuse* an existing name. Candidates, in order:
    `link` (EEXIST), then the kernel's no-replace rename (`renameatx_np` with `RENAME_EXCL` on macOS, `renameat2` with
-   `RENAME_NOREPLACE` on Linux/Android). A folder where none passes (including a mechanism that would replace) is
-   `destination_unsupported`; a folder that cannot even create a file (permissions, read-only, full) is `write_failed`.
+   `RENAME_NOREPLACE` on Linux/Android). A folder where none passes (including a mechanism that would replace) falls back to
+   the best-effort publisher; a folder that cannot even create a file (permissions, read-only, full) is `write_failed`.
    The probe's own files are removed by identity.
 3. **The staging file is created with `O_CREAT|O_EXCL|O_NOFOLLOW`.** The call fails if anything holds the name, including
    a symlink, so a created file is provably this export's.
@@ -91,8 +122,10 @@ archive declaring one entry cost 73 MB and 4 s; a 400 MB sparse file declaring a
 
 ## Not proven
 
-* Behaviour on a real SMB or NFS server (the VFS facts above are by source reading), and whether a given OS-mounted share
-  passes the probe: that is decided at run time in the chosen folder.
+* Behaviour on a real SMB or NFS server, including whether `xbmcvfs.exists`/`Stat` agree with what was just written
+  (the VFS facts above are by source reading; the export is exercised against simulations with the weakest semantics:
+  truncating create, replacing rename, visible partial files, faults at every operation, and a disk-backed double), and
+  whether a given OS-mounted share passes the probe, which is decided at run time in the chosen folder.
 * Filesystems without hard links (FAT/exFAT) were exercised by injecting the errno such filesystems return (`ENOTSUP`,
   `EPERM`, `EINVAL`), not on a real FAT volume (volume creation is not available in the sandbox used for this work).
 * Windows: the exclusive-export and anchored temp code requires POSIX descriptor-relative operations and fails closed
