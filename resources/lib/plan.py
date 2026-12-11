@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from resources.lib.addon_replacement import assess_replacement
+from resources.lib.addon_replacement import assess_replacement, package_abi_floor
 from resources.lib.artifacts import ArtifactStore, validate_addon_zip
 from resources.lib.build_identity import (
     IdentityCode,
@@ -665,13 +665,24 @@ class BuildPlanService:
                 except Exception as exc:
                     self._log_failure("replacement", exc)
                     facts = None
-                if facts is None or facts.version != installed.version:
+                # The saved package's own ABI floor is part of the judgement; it is read from the very bytes the
+                # installer would extract. A package that cannot be read leaves the plan incomplete, never "fine".
+                package_sha = record.artifact_sha256 if kind == "recorded" else node.artifact.sha256
+                try:
+                    abi_floor = package_abi_floor(o.artifact_store.read_bytes(package_sha), aid, version)
+                except Exception as exc:
+                    self._log_failure("replacement_package", exc)
+                    abi_floor = None
+                if facts is None or facts.version != installed.version or abi_floor is None:
                     gaps.append(CheckGap.SOFTWARE_UNAVAILABLE)
                     put(aid, SoftwareAction.UNAVAILABLE)
                     continue
-                refusal = assess_replacement(aid, version, facts, managed_ids)
-                replacements.append([aid, installed.version, version, facts.active_skin, refusal,
-                                     sorted([d.addon_id, d.min_version, d.optional] for d in facts.dependents)])
+                refusal = assess_replacement(aid, version, facts, managed_ids, abi_floor=abi_floor)
+                # Everything the judgement used binds the review: a different dependent, a different interval on
+                # either end, a different package or ABI floor makes this review stale.
+                replacements.append([aid, installed.version, version, package_sha, abi_floor, facts.active_skin,
+                                     refusal, sorted([d.addon_id, d.min_version, d.version, d.optional]
+                                                     for d in facts.dependents)])
                 if refusal is not None:
                     block(aid, SoftwareAction.BLOCKED, BlockerCode(refusal))
                 else:

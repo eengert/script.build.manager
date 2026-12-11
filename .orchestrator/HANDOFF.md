@@ -1,5 +1,9 @@
 # Current Handoff — Build Manager Manual Mode (refreshed 2026-12-11)
 
+## December 11 checkpoint — D-054 correction: independent review NOT PASS, five blockers corrected locally (not released)
+
+- Registry refresh (waits for the asynchronous rescan, replacement and rollback), activation holds (whole dependency closure checked before any enable; deferral keeps the journal), dependency compatibility (Kodi's two-ended `MeetsVersion`, saved ABI floor, complete-or-absent facts bound to the review), filesystem durability (journal never ahead of disk, three-step commit, fsync failures are errors) and a guarded **Recover** action in Build Status are committed locally on `agent/claude` and await re-review. See the "D-054 correction" decision and `docs/ADDON_REPLACEMENT.md`. Each finding was reproduced on a scratch export of `54aa60e` first. Still no native proof, version bump, publication, push or device access; a Test.app qualification (upgrade, downgrade, service, active skin, interruption, Recover) is required before release.
+
 ## December 11 checkpoint — D-054: 0.1.8 EXACT-VERSION REPLACEMENT IMPLEMENTED LOCALLY (not released)
 
 - Eric's Test.app install of his imported 58-add-on build was blocked by `DIFFERENT_VERSION_INSTALLED`. Install Build and Update / Repair now replace an installed add-on whose version differs with the exact saved package (upgrade or downgrade); the review shows installed and saved versions; journalled, undoable until verified; active-skin replacement stops at a restart boundary before configuration; interrupted operations are restored at the next startup. Committed locally on `agent/claude` (baseline `e34c48d`), awaiting independent review. See D-054 and `docs/ADDON_REPLACEMENT.md`. Not proven natively (Kodi registry refresh after an in-place version change, service stop, skin behaviour); a Test.app qualification is required before any release. No version bump, publication, push or device access.

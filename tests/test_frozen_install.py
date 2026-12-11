@@ -78,13 +78,16 @@ def _cache_installed(path, home, addon_id):
     path.write_bytes(buf.getvalue())
 
 
-def _zip(addon_id, version, *, requires=(), repository=False):
+def _zip(addon_id, version, *, requires=(), repository=False, abi=None):
+    """``requires`` edges are ``(id, version[, optional[, minversion]])``; ``abi`` adds ``<backwards-compatibility>``."""
     buf = io.BytesIO()
     requires_xml = "".join(
-        '<import addon="%s" version="%s" optional="%s"/>' %
-        (edge[0], edge[1], str(edge[2] if len(edge) > 2 else False).lower())
+        '<import addon="%s" version="%s" optional="%s"%s/>' %
+        (edge[0], edge[1], str(edge[2] if len(edge) > 2 else False).lower(),
+         ' minversion="%s"' % edge[3] if len(edge) > 3 else "")
         for edge in requires
     )
+    compat_xml = '<backwards-compatibility abi="%s"/>' % abi if abi is not None else ""
     extensions = (
         '<extension point="xbmc.addon.repository">'
         '<dir><info>http://127.0.0.1:9999/addons.xml</info>'
@@ -95,7 +98,7 @@ def _zip(addon_id, version, *, requires=(), repository=False):
     )
     xml = (
         f'<addon id="{addon_id}" name="{addon_id}" version="{version}">\n'
-        f'  <requires>{requires_xml}</requires>{extensions}\n'
+        f'  {compat_xml}<requires>{requires_xml}</requires>{extensions}\n'
         '</addon>\n'
     ).encode()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:

@@ -37,8 +37,9 @@ class NativeFoundationTests(unittest.TestCase):
             self.assertFalse(any(n.func.attr in ('yesno', 'yesnocustom') for n in calls), path)
             if path.name == 'native_dialogs.py':
                 # Final Create, second Create confirmation, the D-033 per-add-on local-capture consent, the D-045
-                # dependent-exclusion confirmation and the optional export offer after a successful Create.
-                self.assertEqual(sum(n.func.attr == 'confirmation' for n in calls), 5)
+                # dependent-exclusion confirmation, the optional export offer after a successful Create and the
+                # D-054 Recover confirmation (Build Status > Recover, a separate modal after its review).
+                self.assertEqual(sum(n.func.attr == 'confirmation' for n in calls), 6)
 
     def test_fallback_action_menu_has_navigation_before_help(self):
         _, dialog, _ = self.flow([0, -1, -1])

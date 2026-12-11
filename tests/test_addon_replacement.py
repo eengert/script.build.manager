@@ -135,12 +135,78 @@ class SwapTests(FsCase):
         (probe / "b").mkdir()
         fd = os.open(probe, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            ar._rename_exchange(fd, "a", "b")
+            ar._rename_exchange(fd, "a", fd, "b")
             return True
         except OSError:
             return False
         finally:
             os.close(fd)
+
+    def test_the_new_copy_is_never_built_inside_the_add_ons_directory(self):
+        """Kodi scans that directory (and shows dot-directories when 'show hidden files' is on): a stage there could
+        be registered. The stage lives in the kept-copy directory, beside the previous copy."""
+        data = package(ADDON, "2.0.0", extra={"resources/lib/new.py": b"new\n"})
+        item = entry(data=data)
+        listings = []
+        real = ar._fsync_durable
+
+        def spy(fd):
+            listings.append(sorted(os.listdir(self.addons)))
+            return real(fd)
+
+        with patch.object(ar, "_fsync_durable", spy):
+            self.swapper.swap(item, data)
+        self.assertTrue(listings)
+        self.assertTrue(all(names == [ADDON] for names in listings), listings)
+
+    def test_restore_never_leaves_the_live_name_missing_where_the_platform_can_exchange(self):
+        """Kodi's scan deletes the database row of an add-on it cannot find (``SyncInstalled``): enabled state,
+        update rules and origin are lost. The restore exchanges the live copy with the old one in one step."""
+        data = package(ADDON, "2.0.0")
+        item = entry(data=data)
+        self.swapper.swap(item, data)
+        if not self.exchange_supported():
+            self.skipTest("this filesystem has no atomic directory exchange")
+        observed = []
+        real_rename, real_exchange = os.rename, ar._rename_exchange
+
+        def present(label):
+            observed.append((label, (self.addons / ADDON).is_dir()))
+
+        def rename(src, dst, **kwargs):
+            present("rename")
+            result = real_rename(src, dst, **kwargs)
+            present("after rename")
+            return result
+
+        def exchange(*args):
+            present("before exchange")
+            result = real_exchange(*args)
+            present("after exchange")
+            return result
+
+        with patch.object(ar.os, "rename", rename), patch.object(ar, "_rename_exchange", exchange):
+            self.assertEqual(self.swapper.restore(item), "restored")
+        self.assertTrue(observed)
+        self.assertTrue(all(there for _label, there in observed), observed)
+        self.assertEqual(snapshot(self.addons / ADDON), self.original)
+
+    def test_restore_without_an_atomic_exchange_still_restores(self):
+        data = package(ADDON, "2.0.0")
+        item = entry(data=data)
+        self.swapper.swap(item, data)
+        with patch.object(ar, "_rename_exchange", side_effect=OSError(errno.ENOTSUP, "no exchange")):
+            self.assertEqual(self.swapper.restore(item), "restored")
+        self.assertEqual(snapshot(self.addons / ADDON), self.original)
+        self.assertTrue((self.keep / item.token / ar._NEW_NAME / "addon.xml").is_file())      # the new copy, as evidence
+
+    def test_restore_twice_replaces_the_evidence_of_the_earlier_attempt(self):
+        data = package(ADDON, "2.0.0")
+        item = entry(data=data)
+        self.swapper.swap(item, data)
+        self.assertEqual(self.swapper.restore(item), "restored")
+        self.assertEqual(self.swapper.restore(item), "unchanged")
+        self.assertEqual(snapshot(self.addons / ADDON), self.original)
 
     def test_without_an_atomic_exchange_the_two_rename_path_gives_the_same_result(self):
         data = package(ADDON, "2.0.0")
@@ -418,34 +484,114 @@ class AssessmentTests(unittest.TestCase):
         return ReplacementFacts(**values)
 
     def test_an_ordinary_replacement_is_permitted_in_either_direction(self):
-        self.assertIsNone(assess_replacement(ADDON, "2.0.0", self.facts(), ()))
-        self.assertIsNone(assess_replacement(ADDON, "0.5.0", self.facts(), ()))
+        self.assertIsNone(assess_replacement(ADDON, "2.0.0", self.facts(), (), abi_floor=""))
+        self.assertIsNone(assess_replacement(ADDON, "0.5.0", self.facts(), (), abi_floor=""))
 
     def test_build_manager_itself_and_non_mutable_add_ons_are_never_replaced(self):
         self.assertEqual(assess_replacement("script.build.manager", "9.0.0",
-                                            self.facts(addon_id="script.build.manager"), ()),
+                                            self.facts(addon_id="script.build.manager"), (), abi_floor=""),
                          "replacement_not_permitted")
-        self.assertEqual(assess_replacement(ADDON, "2.0.0", self.facts(replaceable=False), ()),
+        self.assertEqual(assess_replacement(ADDON, "2.0.0", self.facts(replaceable=False), (), abi_floor=""),
                          "replacement_not_permitted")
-        self.assertEqual(assess_replacement(ADDON, "2.0.0", None, ()), "replacement_not_permitted")
+        self.assertEqual(assess_replacement(ADDON, "2.0.0", None, (), abi_floor=""), "replacement_not_permitted")
 
-    def test_only_unmanaged_required_dependents_that_need_a_newer_version_block(self):
-        dependents = (InstalledDependent("a", True, "3.0.0"),            # unmanaged, needs 3.0.0
+    def test_an_unknown_abi_floor_never_permits_a_replacement(self):
+        self.assertEqual(assess_replacement(ADDON, "2.0.0", self.facts(), (), abi_floor=None),
+                         "replacement_not_permitted")
+
+    def test_the_lower_end_blocks_an_unmanaged_importer_whose_minversion_the_replacement_does_not_meet(self):
+        dependents = (InstalledDependent("a", True, "3.0.0"),            # unmanaged, needs at least 3.0.0
                       InstalledDependent("b", True, "3.0.0", optional=True),
                       InstalledDependent("managed", True, "9.0.0"),
                       InstalledDependent("c", False, ""),                # no minimum: any version works
                       InstalledDependent("d", True, "1.0.0"))
         facts = self.facts(dependents=dependents)
-        self.assertEqual(assess_replacement(ADDON, "2.0.0", facts, {"managed"}), "replacement_breaks_dependent")
+        self.assertEqual(assess_replacement(ADDON, "2.0.0", facts, {"managed"}, abi_floor=""),
+                         "replacement_breaks_dependent")
         only_ok = self.facts(dependents=dependents[1:])
-        self.assertIsNone(assess_replacement(ADDON, "2.0.0", only_ok, {"managed"}))
-        self.assertIsNone(assess_replacement(ADDON, "3.0.0", facts, {"managed"}))
+        self.assertIsNone(assess_replacement(ADDON, "2.0.0", only_ok, {"managed"}, abi_floor=""))
+        self.assertIsNone(assess_replacement(ADDON, "3.0.0", facts, {"managed"}, abi_floor=""))
+
+    def test_the_upper_end_blocks_an_importer_written_for_an_abi_older_than_the_replacements_floor(self):
+        # Kodi: version < m_minversion. The importer says it was written against 1.5.0; the saved package
+        # declares <backwards-compatibility abi="2.0.0">: 1.5.0 < 2.0.0, so Kodi calls the pair incompatible.
+        facts = self.facts(dependents=(InstalledDependent("writer", True, "", "1.5.0"),))
+        self.assertEqual(assess_replacement(ADDON, "5.0.0", facts, (), abi_floor="2.0.0"),
+                         "replacement_breaks_dependent")
+        self.assertIsNone(assess_replacement(ADDON, "5.0.0", facts, (), abi_floor="1.5.0"))
+        self.assertIsNone(assess_replacement(ADDON, "5.0.0", facts, (), abi_floor=""))
+
+    def test_an_importer_that_declares_no_version_counts_as_0_0_0_exactly_as_kodi_does(self):
+        facts = self.facts(dependents=(InstalledDependent("vague", True, "", ""),))
+        self.assertIsNone(assess_replacement(ADDON, "5.0.0", facts, (), abi_floor=""))
+        self.assertEqual(assess_replacement(ADDON, "5.0.0", facts, (), abi_floor="1.0.0"),
+                         "replacement_breaks_dependent")
+
+    def test_optional_and_managed_importers_are_not_judged(self):
+        dependents = (InstalledDependent("opt", True, "9.0.0", "0.0.1", optional=True),
+                      InstalledDependent("managed", True, "9.0.0", "0.0.1"))
+        self.assertIsNone(assess_replacement(ADDON, "1.0.0", self.facts(dependents=dependents), {"managed"},
+                                             abi_floor="5.0.0"))
+
+    def test_malformed_dependency_information_is_refused_at_construction_never_ignored(self):
+        for bad in (dict(addon_id="../x", enabled=True), dict(addon_id="a", enabled="yes"),
+                    dict(addon_id="a", enabled=True, min_version=3), dict(addon_id="a", enabled=True, version="a b"),
+                    dict(addon_id="a", enabled=True, optional=None)):
+            with self.assertRaises(ar.ReplacementError, msg=bad):
+                InstalledDependent(**bad)
 
     def test_direction_is_only_a_display_hint(self):
         self.assertEqual(version_direction("1.2.0", "1.10"), "upgrade")
         self.assertEqual(version_direction("2", "1.9"), "downgrade")
         self.assertEqual(version_direction("1.0+a", "1.0+b"), "change")
         self.assertEqual(version_direction("", "1"), "change")
+
+
+class AbiFloorTests(unittest.TestCase):
+    def xml(self, inner):
+        return ('<addon id="%s" version="1.0.0">%s</addon>' % (ADDON, inner)).encode()
+
+    def test_the_declared_floor_is_read_from_the_package_itself(self):
+        self.assertEqual(ar.artifact_abi_floor(self.xml('<backwards-compatibility abi="2.1.0"/>')), "2.1.0")
+        self.assertEqual(ar.artifact_abi_floor(self.xml("")), "")                   # none declared: Kodi's 0.0.0
+        self.assertEqual(ar.artifact_abi_floor(self.xml("<backwards-compatibility/>")), "")
+
+    def test_a_floor_kodi_would_silently_normalise_is_refused_instead(self):
+        for inner in ('<backwards-compatibility abi="2.0"/><backwards-compatibility abi="3.0"/>',
+                      '<backwards-compatibility abi="not a version!"/>'):
+            with self.assertRaises(ar.ReplacementError, msg=inner):
+                ar.artifact_abi_floor(self.xml(inner))
+        for raw in (b"<addon", b'<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x "y">]><addon id="a" version="1"/>',
+                    b"<other/>"):
+            with self.assertRaises(ar.ReplacementError, msg=raw):
+                ar.artifact_abi_floor(raw)
+
+    def test_the_floor_of_a_validated_package_is_read_from_its_bytes(self):
+        data = package(ADDON, "2.0.0")
+        self.assertEqual(ar.package_abi_floor(data, ADDON, "2.0.0"), "")
+        with self.assertRaises(ar.ReplacementError):
+            ar.package_abi_floor(data, ADDON, "9.9.9")                               # not the package's version
+        with self.assertRaises(ar.ReplacementError):
+            ar.package_abi_floor(b"not a zip", ADDON, "2.0.0")
+
+
+class ActivationClosureTests(unittest.TestCase):
+    """``ResolveDependencies`` of Kodi 21.3: the add-on, then every non-optional import, recursively."""
+
+    GRAPH = {"x": (("u", False), ("opt", True)), "u": (("held", False),), "held": (), "opt": (("never", False),),
+             "never": (), "loop-a": (("loop-b", False),), "loop-b": (("loop-a", False),), "gone-user": (("gone", False),)}
+
+    def test_it_follows_non_optional_imports_recursively_and_skips_optional_and_missing_ones(self):
+        self.assertEqual(ar.activation_closure("x", self.GRAPH), {"x", "u", "held"})
+        self.assertEqual(ar.activation_closure("gone-user", self.GRAPH), {"gone-user"})   # not installed: skipped
+        self.assertEqual(ar.activation_closure("held", self.GRAPH), {"held"})
+
+    def test_cycles_terminate(self):
+        self.assertEqual(ar.activation_closure("loop-a", self.GRAPH), {"loop-a", "loop-b"})
+
+    def test_an_add_on_that_is_not_in_the_inventory_has_no_closure(self):
+        with self.assertRaises(ar.ReplacementError):
+            ar.activation_closure("missing", self.GRAPH)
 
 
 if __name__ == "__main__":

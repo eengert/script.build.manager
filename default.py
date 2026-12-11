@@ -70,10 +70,13 @@ def main():
         def transfer_provider():
             from resources.lib.build_transfer import runtime_transfer_service
             return runtime_transfer_service(addon)
+        def recovery_provider():
+            from resources.lib.replacement_recovery import runtime_replacement_recovery
+            return runtime_replacement_recovery()
         NativeDialogs(addon, xbmcgui.Dialog(), xbmc.sleep, status_provider(xbmc),
                       create_provider=runtime_create_workflow, progress=progress, install_provider=install_provider,
                       repair_provider=repair_provider, restart_service=RestartService(), transfer_provider=transfer_provider,
-                      result_recorder=ResultRecorder()).run()
+                      result_recorder=ResultRecorder(), recovery_provider=recovery_provider).run()
     except Exception:
         # Never expose runtime exceptions or private settings in fallback text.
         xbmcgui.Dialog().ok(addon.getLocalizedString(32126),

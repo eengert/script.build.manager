@@ -106,10 +106,13 @@ class CreateDialogs:
         self.review_focus = page.focus if page.focus in action_ids else 201
         return result
 
-    def status(self, body):
-        page = CreatePage(self.text(32103), actions=(('check_again', self.text(32440)),
-                          ('cancel', self.text(32113))),
-                          body=body, focus=201)
+    def status(self, body, recover=False):
+        """Build Status: Check Again / Back. When a replacement recovery is on offer (D-054) Recover joins as a
+        primary action, ahead of Back; focus stays on Check Again, so opening the page never lands on a recovery."""
+        t = self.text
+        actions = ((('recover', t(33051)), ('check_again', t(32440)), ('cancel', t(32113))) if recover
+                   else (('check_again', t(32440)), ('cancel', t(32113))))
+        page = CreatePage(t(32103), actions=actions, body=body, focus=202 if recover else 201)
         return self.show(page)
 
     def information(self, title, body, actions, focus=201):

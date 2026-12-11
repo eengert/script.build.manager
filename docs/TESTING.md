@@ -34,6 +34,9 @@ The test suite covers:
 | `test_status_ui.py` | Native Build Status page: plain language, secret-blind, Check Again (BM-UI-002B) | 32 |
 | `test_plan.py` | Read-only frozen-build plan: states, blockers, decisions, review identity, stale-plan checks, zero-mutation, privacy (BM-UI-002C) | 81 |
 | `test_plan_ui.py` | Native Review Changes page: plain language, review-only, secret-blind (BM-UI-002C) | 20 |
+| `test_kodi_version.py` | Kodi 21.3 add-on version ordering and `MeetsVersion`, replaying answers recorded from the compiled C++ `CAddonVersion` (D-054) | 11 |
+| `test_replacement_durability.py` | D-054 durability: synchronisation order against the journal, a failure at every synchronisation point, an interruption at every barrier of a swap and a restore, journal synchronisation errors | 17 |
+| `test_replacement_recovery.py` | D-054 Recover from Build Status: eligibility, read-only offer, guarded recovery, commit ordering, service, dialog flow with separate final confirmation | 50 |
 | `test_update_repair_workflow.py` | Update / Repair: applied-association start, no-op, reviewed Apply with validate-before-execute, decisions and preparation, G6 blockers, pending states, different revision, route and presentation safety | 29 |
 | `test_recorded_resolution.py` | Prior accepted outcomes: decision invariant of applied outcomes, exact and recorded-repository reuse without network, fail-closed binding, G6 refusal, durable prior identity and equivalence; a prior exact record naming another artifact is refused by the shared terminal rule before mutation; the shared rule rejects a non-installed exact record outside the restart path | 19 |
 | `test_recorded_resolution_lifecycle.py` | Prior accepted outcomes end to end: recorded SKIP reuse with unrelated drift repaired and the installed-skip refusal; the real quiescence, new-session active_resume branch and its prior-identity fences | 8 |

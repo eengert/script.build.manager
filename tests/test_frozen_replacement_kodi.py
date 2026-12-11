@@ -1,5 +1,6 @@
 """D-054 end to end on real directories: the production runtime backend and coordinator against a disk-backed
-stand-in for Kodi (add-ons directory, registry refreshed by ``UpdateLocalAddons``, JSON-RPC). No real Kodi."""
+model of Kodi 21.3 (``tests/kodi_native_model.py``: asynchronous ``UpdateLocalAddons``, recursive enabling, the
+real JSON-RPC dependency shape). No real Kodi."""
 import io
 import json
 import sys
@@ -24,6 +25,7 @@ from resources.lib.frozen_install import (
 from resources.lib.update_guard import AddonUpdatePolicy
 from resources.lib.frozen_install import FrozenInstalledAddon
 from tests.builtin_evidence import SyntheticBuiltinBackend, close_python
+from tests.kodi_native_model import NativeKodi
 from tests.test_frozen_install import FakePolicy, SESSION_A, SESSION_B, _zip
 from tests.test_frozen_replacement import APP, DEP, OTHER, SKIN
 
@@ -61,81 +63,6 @@ def snapshot(path):
     return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
 
 
-class FakeKodi:
-    """The parts of Kodi the backend talks to, backed by a real add-ons directory."""
-
-    def __init__(self, home, application, profile):
-        self.home, self.application, self.profile = Path(home), Path(application), Path(profile)
-        self.registry = {}
-        self.skin = "skin.estuary"
-        self.builtins = []
-        self.on_refresh = None
-        self.stale_registry = False
-        self.scan(initial=True)
-
-    # -- Kodi -----------------------------------------------------------------------------------------------
-    def scan(self, initial=False):
-        seen = set()
-        for base, bundled in ((self.application, True), (self.home, False)):     # a home add-on shadows a bundled one
-            for directory in sorted(base.iterdir()):
-                xml = directory / "addon.xml"
-                if directory.name.startswith(".") or not xml.is_file():
-                    continue
-                root = ET.parse(xml).getroot()
-                addon_id = root.get("id")
-                seen.add(addon_id)
-                entry = self.registry.setdefault(addon_id, {"enabled": True if initial else False})
-                entry["version"] = root.get("version")
-                entry["bundled"] = bundled
-                entry["deps"] = [(i.get("addon"), i.get("version", ""), i.get("optional") == "true")
-                                 for i in root.findall("./requires/import")]
-        for addon_id in list(self.registry):
-            if addon_id not in seen:
-                del self.registry[addon_id]
-
-    def executebuiltin(self, command):
-        self.builtins.append(command)
-        if command == "UpdateLocalAddons":
-            if self.on_refresh is not None:
-                self.on_refresh(self)
-            if not self.stale_registry:
-                self.scan()
-
-    def executeJSONRPC(self, request):
-        body = json.loads(request)
-        method, params = body["method"], body.get("params", {})
-        if method == "Addons.GetAddonDetails":
-            entry = self.registry.get(params["addonid"])
-            if entry is None:
-                return json.dumps({"error": {"code": -32602}})
-            return json.dumps({"result": {"addon": {
-                "addonid": params["addonid"], "enabled": entry["enabled"], "version": entry["version"],
-                "broken": False}}})
-        if method == "Addons.GetAddons":
-            return json.dumps({"result": {"addons": [{
-                "addonid": addon_id, "version": entry["version"], "type": "xbmc.python.module",
-                "enabled": entry["enabled"], "installed": True, "broken": False,
-                "path": "special://%s/addons/%s/" % ("xbmc" if entry["bundled"] else "home", addon_id),
-                "dependencies": [{"addonid": d, "version": v, "optional": o} for d, v, o in entry["deps"]],
-            } for addon_id, entry in sorted(self.registry.items())]}})
-        if method == "Addons.SetAddonEnabled":
-            self.registry[params["addonid"]]["enabled"] = bool(params["enabled"])
-            return json.dumps({"result": "OK"})
-        if method == "Settings.GetSettingValue" and params.get("setting") == "lookandfeel.skin":
-            return json.dumps({"result": {"value": self.skin}})
-        if method == "Application.GetProperties":
-            return json.dumps({"result": {"version": {"major": 21, "minor": 3}}})
-        raise AssertionError("unexpected JSON-RPC " + method)
-
-    def translate(self, path):
-        mapping = {"special://home/addons": self.home, "special://xbmc/addons": self.application,
-                   "special://profile/addon_data/script.build.manager": self.profile}
-        for prefix, target in mapping.items():
-            if path == prefix or path.startswith(prefix + "/"):
-                return str(target / path[len(prefix):].lstrip("/"))
-        raise AssertionError("unexpected path " + path)
-
-
 class KodiBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -150,12 +77,14 @@ class KodiBase(unittest.TestCase):
         self.store = FrozenInstallStore(self.profile)
         self.policy = FakePolicy(AddonUpdatePolicy.NOTIFY_ONLY)
         self.configured = []
+        self.saved_abi = {}              # saved package -> its <backwards-compatibility abi> (set before build_manifest)
         self.build_manifest()
 
     def start_kodi(self):
-        self.kodi = FakeKodi(self.home, self.application, self.profile)
+        self.kodi = NativeKodi(self.home, self.application, self.profile)
         modules = {"xbmc": SimpleNamespace(executeJSONRPC=self.kodi.executeJSONRPC,
                                            executebuiltin=self.kodi.executebuiltin, log=lambda *a, **k: None,
+                                           sleep=lambda *_: None,
                                            LOGINFO=1),
                    "xbmcvfs": SimpleNamespace(translatePath=self.kodi.translate)}
         patcher = patch.dict(sys.modules, modules)
@@ -173,7 +102,7 @@ class KodiBase(unittest.TestCase):
         self.saved = {}
         metas = {}
         for addon_id in (DEP, APP, SKIN):
-            data = _zip(addon_id, SAVED, requires=requires[addon_id])
+            data = _zip(addon_id, SAVED, requires=requires[addon_id], abi=self.saved_abi.get(addon_id))
             metas[addon_id] = self.artifacts.import_zip(data, expected_addon_id=addon_id, expected_version=SAVED,
                                                         source="test")
             self.saved[addon_id] = data
@@ -234,13 +163,13 @@ class ReplacementOnDisk(KodiBase):
         before_other = snapshot(self.home / OTHER)
         before_user = self.user_data()
         self.start_kodi()
-        self.kodi.registry[DEP]["enabled"] = True
+        self.kodi.disabled.discard(DEP)
         result = self.install()
         self.assertEqual(result.outcome, "complete", (result.code, result.message))
         for addon_id in (DEP, APP):
             self.assertEqual(snapshot(self.home / addon_id), self.expected_tree(addon_id), addon_id)
             self.assertEqual(self.kodi.registry[addon_id]["version"], SAVED)
-            self.assertTrue(self.kodi.registry[addon_id]["enabled"])
+            self.assertIn(addon_id, self.kodi.enabled)
         self.assertEqual(snapshot(self.home / OTHER), before_other)                   # unmanaged: untouched
         self.assertEqual(self.user_data(), before_user)                               # settings and data: untouched
         self.assertNotIn("UpdateLocalAddons", [])                                    # (registry refreshed below)
@@ -256,12 +185,12 @@ class ReplacementOnDisk(KodiBase):
         self.lay_down(APP, "2.0.0")
         before = {a: snapshot(self.home / a) for a in (DEP, APP)}
         self.start_kodi()
-        self.kodi.stale_registry = True                     # Kodi never notices the new directories
+        self.kodi.drop_refresh = True                       # the refresh message is never processed
         result = self.install()
         self.assertEqual((result.outcome, result.code), ("needs_attention", "REPLACEMENT_FAILED_ROLLED_BACK"),
                          (result.code, result.message))
-        self.kodi.stale_registry = False
-        self.kodi.scan()
+        self.kodi.drop_refresh = False
+        self.kodi.find_addons()
         for addon_id in (DEP, APP):
             self.assertEqual(snapshot(self.home / addon_id), before[addon_id], addon_id)   # byte for byte
             self.assertEqual(self.kodi.registry[addon_id]["version"], {"0.5.0": "0.5.0"}.get(
@@ -298,7 +227,7 @@ class ReplacementOnDisk(KodiBase):
             store=fresh_store, artifact_store=self.artifacts, policy_backend=self.policy, installer=self.backend,
             session_id_provider=lambda: SESSION_B).abandon()
         self.assertEqual(done.outcome, "complete", (done.code, done.message))
-        self.kodi.scan()
+        self.kodi.find_addons()
         for addon_id in (DEP, APP):
             self.assertEqual(snapshot(self.home / addon_id), before[addon_id], addon_id)
         self.assertEqual((self.kodi.registry[DEP]["version"], self.kodi.registry[APP]["version"]), ("0.5.0", "2.0.0"))
@@ -329,7 +258,7 @@ class ReplacementOnDisk(KodiBase):
             manifest_loader=lambda _p: self.manifest, session_id_provider=lambda: SESSION_B)
         self.assertEqual((result.outcome, result.code), ("needs_attention", "REPLACEMENT_RECOVERED_AFTER_INTERRUPTION"),
                          (result.code, result.message))
-        self.kodi.scan()
+        self.kodi.find_addons()
         for addon_id in (DEP, APP):
             self.assertEqual(snapshot(self.home / addon_id), before[addon_id], addon_id)
         self.assertEqual([n for n in self.addons_directory() if n.startswith(".")], [])
@@ -360,7 +289,7 @@ class ReplacementOnDisk(KodiBase):
 
     def test_an_unmanaged_add_on_that_needs_the_installed_version_blocks_the_downgrade(self):
         self.lay_down(DEP, "3.0.0")
-        extract(self.home, OTHER, "1.0.0", requires=((DEP, "3.0.0"),))
+        extract(self.home, OTHER, "1.0.0", requires=((DEP, "3.0.0", False, "3.0.0"),))   # minversion 3.0.0
         before = snapshot(self.home / DEP)
         self.start_kodi()
         result = self.install()
@@ -379,7 +308,7 @@ class ReplacementOnDisk(KodiBase):
         self.assertEqual((result.outcome, result.code), ("awaiting_restart", "REPLACEMENT_RESTART_REQUIRED"),
                          (result.code, result.message))
         self.assertEqual(snapshot(self.home / SKIN), self.expected_tree(SKIN))
-        self.assertTrue(self.kodi.registry[SKIN]["enabled"])
+        self.assertIn(SKIN, self.kodi.enabled)
         transaction = self.store.inspect()
         self.assertEqual(transaction.lifecycle_stage, FrozenLifecycleStage.REPLACEMENT_AWAITING_RESTART)
         self.assertEqual(self.configured, [])
@@ -392,6 +321,418 @@ class ReplacementOnDisk(KodiBase):
         self.assertEqual(len(self.configured), 1)
         self.assertFalse(any((self.profile / "replaced").iterdir()))
         self.assertIsNone(ReplacementJournal(self.profile).load())
+
+
+HELD = "plugin.video.bm054.held"
+
+
+class NativeRegistryTests(KodiBase):
+    """Finding 1: ``UpdateLocalAddons`` is only posted; the registry catches up later. Waiting is not failing."""
+
+    def test_a_slow_refresh_is_waited_for_during_replacement(self):
+        self.lay_down(DEP, "0.5.0")
+        self.lay_down(APP, "2.0.0")
+        self.start_kodi()
+        self.kodi.refresh_delay = 6                       # six JSON-RPC calls pass before the rescan is processed
+        result = self.install()
+        self.assertEqual(result.outcome, "complete", (result.code, result.message))
+        self.assertGreater(self.kodi.stale_reads, 0)      # the test really did see rows from before the rescan
+        for addon_id in (DEP, APP):
+            self.assertEqual(self.kodi.registry[addon_id]["version"], SAVED)
+        self.assertEqual(self.kodi.refreshes, 1 + self.kodi.builtins.count("UpdateLocalAddons"))
+
+    def test_a_slow_refresh_is_waited_for_during_rollback_too(self):
+        """The registry has already caught up with the new dependency when the application's swap fails; undoing the
+        dependency then meets a registry that still shows the new version until the posted rescan is processed."""
+        self.lay_down(DEP, "0.5.0")
+        self.lay_down(APP, "2.0.0")
+        before = {a: snapshot(self.home / a) for a in (DEP, APP)}
+        self.start_kodi()
+        self.kodi.refresh_delay = 0
+        real_swap = frozen_install.AddonSwapper.swap
+        stale_before_rollback = []
+
+        def swap(swapper, entry, data):
+            if entry.addon_id == APP:
+                self.assertEqual(self.kodi.registry[DEP]["version"], SAVED)          # the registry did catch up
+                self.kodi.refresh_delay = 6                                            # ... but the rollback's will not
+                stale_before_rollback.append(self.kodi.stale_reads)
+                raise frozen_install.ReplacementStateUncertain("the second swap fails")
+            return real_swap(swapper, entry, data)
+
+        with patch.object(frozen_install.AddonSwapper, "swap", swap):
+            result = self.install()
+        self.assertEqual((result.outcome, result.code), ("needs_attention", "REPLACEMENT_FAILED_ROLLED_BACK"),
+                         (result.code, result.message))
+        self.assertGreater(self.kodi.stale_reads, stale_before_rollback[0])           # stale rows were answered
+        self.kodi.settle()
+        for addon_id in (DEP, APP):
+            self.assertEqual(snapshot(self.home / addon_id), before[addon_id], addon_id)
+        self.assertEqual((self.kodi.registry[DEP]["version"], self.kodi.registry[APP]["version"]), ("0.5.0", "2.0.0"))
+        self.assertEqual({DEP, APP} - self.kodi.enabled, set())                       # enabled state restored too
+        self.assertIsNone(ReplacementJournal(self.profile).load())
+
+    def test_a_restore_refreshes_even_when_the_files_were_already_back(self):
+        """A crash after the directories were restored but before Kodi was told leaves the registry on the new copy;
+        'unchanged on disk' must not skip the refresh."""
+        from resources.lib.addon_replacement import AddonSwapper, ReplacementEntry
+        self.lay_down(DEP, "0.5.0")
+        self.start_kodi()
+        entry = ReplacementEntry(DEP, "0.5.0", SAVED, "a" * 64, ReplacementEntry.new_token(), True)
+        rollback = self.profile / "replaced"
+        self.backend.swap_exact(entry, self.saved[DEP], rollback)
+        self.kodi.settle()
+        self.assertEqual(self.kodi.registry[DEP]["version"], SAVED)
+        AddonSwapper(self.home, rollback).restore(entry)                              # files back, Kodi not told
+        self.assertEqual(self.kodi.registry[DEP]["version"], SAVED)
+        self.kodi.refresh_delay = 4
+        restored = self.backend.restore_previous(entry, rollback)
+        self.assertEqual(restored.version, "0.5.0")
+
+    def test_a_registry_that_never_catches_up_still_fails_inside_the_one_deadline(self):
+        self.lay_down(DEP, "0.5.0")
+        self.lay_down(APP, "2.0.0")
+        self.start_kodi()
+        self.kodi.drop_refresh = True
+        started = __import__("time").monotonic()
+        result = self.install()
+        self.assertLess(__import__("time").monotonic() - started, 5 * KodiRuntimeFrozenArtifactBackend._WAIT_TIMEOUT + 5)
+        self.assertEqual((result.outcome, result.code), ("needs_attention", "REPLACEMENT_FAILED_ROLLED_BACK"))
+
+    def test_a_row_that_is_broken_is_not_a_healthy_registration(self):
+        """Kodi 21.3 reports ``broken`` as ``false`` or as a description *string*."""
+        self.lay_down(DEP, "0.5.0")
+        self.start_kodi()
+        self.assertFalse(self.backend.get_addon_details(DEP).broken)
+        self.kodi.broken[DEP] = "Deprecated by its author"
+        self.assertTrue(self.backend.get_addon_details(DEP).broken)
+        self.kodi.broken[DEP] = ""                         # a broken add-on with an empty description is still broken
+        self.assertTrue(self.backend.get_addon_details(DEP).broken)
+
+    def test_a_replacement_that_registers_broken_is_rolled_back(self):
+        self.lay_down(DEP, "0.5.0")
+        self.lay_down(APP, "2.0.0")
+        before = {a: snapshot(self.home / a) for a in (DEP, APP)}
+        self.start_kodi()
+        refreshes = []
+
+        def broken_on_the_first_rescan_only(kodi):
+            refreshes.append(1)
+            kodi.broken.clear()
+            if len(refreshes) == 1:
+                kodi.broken[DEP] = "marked broken by the repository"
+
+        self.kodi.on_refresh = broken_on_the_first_rescan_only
+        result = self.install()
+        self.assertEqual((result.outcome, result.code), ("needs_attention", "REPLACEMENT_FAILED_ROLLED_BACK"),
+                         (result.code, result.message))
+        self.kodi.settle()
+        for addon_id in (DEP, APP):
+            self.assertEqual(snapshot(self.home / addon_id), before[addon_id], addon_id)
+
+
+class NativeSafetyTests(KodiBase):
+    """Review findings on what a scan can see: a stage, a vanished name, a bundled duplicate, a capitalised version."""
+
+    def watch_scans(self):
+        listings = []
+        real = self.kodi.find_addons
+
+        def find(initial=False):
+            listings.append(sorted(p.name for p in self.home.iterdir()))
+            return real(initial)
+
+        self.kodi.find_addons = find
+        return listings
+
+    def test_no_scan_ever_sees_a_stage_or_a_missing_add_on_during_replacement_or_rollback(self):
+        self.lay_down(DEP, "0.5.0")
+        self.lay_down(APP, "2.0.0")
+        self.start_kodi()
+        listings = self.watch_scans()
+        self.kodi.refresh_delay = 3
+        real_swap = frozen_install.AddonSwapper.swap
+
+        def swap(swapper, entry, data):
+            if entry.addon_id == APP:
+                raise frozen_install.ReplacementStateUncertain("the second swap fails")
+            return real_swap(swapper, entry, data)
+
+        with patch.object(frozen_install.AddonSwapper, "swap", swap):
+            result = self.install()
+        self.assertEqual(result.code, "REPLACEMENT_FAILED_ROLLED_BACK", (result.code, result.message))
+        self.kodi.settle()
+        self.assertTrue(listings)
+        for names in listings:
+            self.assertEqual(names, sorted([DEP, APP]), names)      # nothing hidden, nothing missing
+        self.assertEqual(self.kodi.vanished, [])                    # SyncInstalled never saw an id disappear
+
+    def test_a_completed_replacement_never_makes_kodi_forget_an_add_on(self):
+        self.lay_down(DEP, "0.5.0")
+        self.lay_down(APP, "2.0.0")
+        self.start_kodi()
+        self.watch_scans()
+        self.assertEqual(self.install().outcome, "complete")
+        self.kodi.settle()
+        self.assertEqual(self.kodi.vanished, [])
+
+    def test_a_downgrade_below_a_copy_that_ships_inside_kodi_is_refused_not_timed_out(self):
+        """Kodi keeps the HIGHER version of a duplicated id, so the saved (lower) version would never register."""
+        extract(self.application, DEP, "2.0.0")
+        self.lay_down(DEP, "3.0.0")
+        before = snapshot(self.home / DEP)
+        self.start_kodi()
+        self.assertEqual(self.kodi.registry[DEP]["version"], "3.0.0")
+        result = self.install()
+        self.assertEqual((result.outcome, result.code), ("failed", "REPLACEMENT_NOT_PERMITTED"),
+                         (result.code, result.message))
+        self.assertEqual(snapshot(self.home / DEP), before)
+        self.assertIsNone(self.store.inspect())
+
+    def test_the_model_keeps_the_higher_version_of_a_duplicated_id(self):
+        extract(self.application, DEP, "2.0.0")
+        self.lay_down(DEP, "1.0.0")
+        self.start_kodi()
+        self.assertEqual(self.kodi.registry[DEP]["version"], "2.0.0")
+
+    def test_an_add_on_whose_version_has_capitals_is_replaced_though_kodi_reports_it_in_lower_case(self):
+        self.lay_down(DEP, "0.5.0-Beta")
+        self.lay_down(APP, "2.0.0")
+        self.start_kodi()
+        self.assertEqual(self.backend.get_addon_details(DEP).version, "0.5.0-beta")       # normalised by Kodi
+        result = self.install()
+        self.assertEqual(result.outcome, "complete", (result.code, result.message))
+        self.assertEqual(self.kodi.registry[DEP]["version"], SAVED)
+
+
+class NativeActivationTests(KodiBase):
+    """Finding 2: Kodi's ``EnableAddon`` enables the whole dependency closure; holds must not be crossed."""
+
+    def lay_hold_fixture(self):
+        extract(self.home, HELD, "1.0.0")
+        extract(self.home, OTHER, "1.0.0", requires=((HELD, "1.0.0"),))      # unmanaged U imports the held add-on
+        # The OLD application imports U, so enabling it enables U and HELD.
+        extract(self.home, APP, "2.0.0", requires=((DEP, "1.0.0"), (OTHER, "1.0.0")))
+        self.lay_down(DEP, SAVED)
+
+    def plan_and_records(self):
+        from resources.lib.frozen_install import validate_frozen_install_plan
+        from resources.lib.frozen_resolution import default_exact_record
+        plan = validate_frozen_install_plan(self.manifest, self.artifacts, ())
+        return plan, {n.addon_id: default_exact_record(n) for n in plan.executable_install_order}
+
+    def transaction(self):
+        return SimpleNamespace(transaction_id="22222222-2222-4222-8222-222222222222")
+
+    def test_the_model_reproduces_kodis_recursive_enabling(self):
+        self.lay_hold_fixture()
+        self.start_kodi()
+        self.kodi.disabled |= {HELD, OTHER, APP}
+        self.backend.set_addon_enabled(APP, True)                    # the unguarded call D-054 used to make
+        self.assertEqual(set(self.kodi.enabled_as_side_effect), {OTHER, HELD})
+
+    def test_the_closure_is_read_from_kodis_own_account_of_the_installed_imports(self):
+        self.lay_hold_fixture()
+        self.start_kodi()
+        self.assertEqual(self.backend.enable_closure(APP), {APP, DEP, OTHER, HELD})
+        self.assertEqual(self.backend.enable_closure(HELD), {HELD})
+
+    def test_a_start_that_would_enable_a_held_add_on_is_deferred_not_made(self):
+        # The saved application imports the managed dependency, which is held; the application itself is not in the
+        # hold list (a link through an unmanaged add-on would hide it from the plan-derived list).
+        self.lay_down(DEP, SAVED)
+        self.lay_down(APP, "2.0.0")
+        self.start_kodi()
+        self.kodi.disabled.add(DEP)                                  # held: disabled until the lifecycle releases it
+        plan, records = self.plan_and_records()
+        coordinator = self.coordinator()
+        coordinator._replace_installed_versions(self.transaction(), plan, records, (DEP,))
+        self.kodi.settle()
+        self.assertEqual(self.kodi.registry[APP]["version"], SAVED)
+        self.assertNotIn(DEP, self.kodi.enabled)                     # the hold was not crossed
+        self.assertNotIn(APP, self.kodi.enabled)                     # so the application waits for final activation
+        self.assertEqual(self.kodi.enabled_as_side_effect, [])
+
+    def test_the_same_start_without_a_hold_enables_it(self):
+        self.lay_down(DEP, SAVED)
+        self.lay_down(APP, "2.0.0")
+        self.start_kodi()
+        plan, records = self.plan_and_records()
+        self.coordinator()._replace_installed_versions(self.transaction(), plan, records, ())
+        self.kodi.settle()
+        self.assertIn(APP, self.kodi.enabled)
+
+    def test_a_rollback_that_would_enable_a_held_add_on_restores_the_files_and_defers_the_enable(self):
+        self.lay_hold_fixture()
+        before = snapshot(self.home / APP)
+        self.start_kodi()
+        self.kodi.disabled |= {HELD, OTHER}                          # held, and the unmanaged add-on it hangs off
+        plan, records = self.plan_and_records()
+        coordinator = self.coordinator()
+        real_swap = frozen_install.AddonSwapper.swap
+
+        def swap(swapper, entry, data):
+            if entry.addon_id == APP:
+                raise frozen_install.ReplacementStateUncertain("fails after the stop")
+            return real_swap(swapper, entry, data)
+
+        with patch.object(frozen_install.AddonSwapper, "swap", swap):
+            with self.assertRaises(frozen_install.FrozenInstallError) as caught:
+                coordinator._replace_installed_versions(self.transaction(), plan, records, (HELD,))
+        self.assertEqual(caught.exception.code, "REPLACEMENT_ACTIVATION_DEFERRED")
+        self.kodi.settle()
+        self.assertEqual(snapshot(self.home / APP), before)           # the old application is back, byte for byte
+        self.assertNotIn(HELD, self.kodi.enabled)                    # the hold was not crossed
+        self.assertNotIn(OTHER, self.kodi.enabled)
+        self.assertNotIn(APP, self.kodi.enabled)                     # ... so it waits
+        self.assertEqual(self.kodi.enabled_as_side_effect, [])
+        journal = ReplacementJournal(self.profile).load()
+        self.assertIsNotNone(journal)                                # the obligation is kept, not forgotten
+        self.assertTrue(journal.entry(APP).was_enabled)
+        # The hold ends: the same recovery now finishes the job and releases the evidence.
+        outcome = coordinator._rollback_replacements(self.transaction().transaction_id, ())
+        self.assertEqual(outcome, frozen_install._Rollback.PROVEN)
+        self.kodi.settle()
+        self.assertIn(APP, self.kodi.enabled)
+        self.assertIsNone(ReplacementJournal(self.profile).load())
+        self.assertFalse(any((self.profile / "replaced").iterdir()) if (self.profile / "replaced").exists() else False)
+
+    def test_a_closure_that_cannot_be_established_means_no_enable_at_all(self):
+        self.lay_down(DEP, SAVED)
+        self.lay_down(APP, "2.0.0")
+        self.start_kodi()
+        plan, records = self.plan_and_records()
+        with patch.object(self.backend, "enable_closure",
+                          side_effect=frozen_install.FrozenInstallError("the inventory is incomplete")):
+            with self.assertRaises(frozen_install.FrozenInstallError) as caught:
+                self.coordinator()._replace_installed_versions(self.transaction(), plan, records, ())
+        self.assertEqual(caught.exception.code, "REPLACEMENT_ROLLBACK_INCOMPLETE")   # the enable could not be proven safe
+        enables = [p for m, p in self.kodi.rpc_log if m == "Addons.SetAddonEnabled" and p["enabled"]]
+        self.assertEqual(enables, [])                                # not one enable was sent to Kodi
+        self.assertEqual(self.kodi.enabled_as_side_effect, [])
+        self.assertIsNotNone(ReplacementJournal(self.profile).load())   # the evidence stays
+
+
+class NativeDependencyTests(KodiBase):
+    """Finding 3: both ends of Kodi's interval, the saved package's ABI floor, and no silent gaps."""
+
+    def test_the_lower_end_an_importers_minversion_blocks_a_downgrade(self):
+        self.lay_down(DEP, "3.0.0")
+        extract(self.home, OTHER, "1.0.0", requires=((DEP, "9.0.0", False, "3.0.0"),))
+        before = snapshot(self.home / DEP)
+        self.start_kodi()
+        result = self.install()
+        self.assertEqual((result.outcome, result.code), ("failed", "REPLACEMENT_BREAKS_DEPENDENT"))
+        self.assertEqual(snapshot(self.home / DEP), before)
+        self.assertIsNone(self.store.inspect())
+
+    def test_the_upper_end_the_saved_abi_floor_blocks_an_importer_written_for_an_older_abi(self):
+        self.saved_abi[DEP] = "1.0.0"                       # the saved package declares abi 1.0.0
+        self.build_manifest()
+        self.lay_down(DEP, "0.5.0")
+        extract(self.home, OTHER, "1.0.0", requires=((DEP, "0.9.0"),))       # written against 0.9.0 < floor 1.0.0
+        before = snapshot(self.home / DEP)
+        self.start_kodi()
+        result = self.install()
+        self.assertEqual((result.outcome, result.code), ("failed", "REPLACEMENT_BREAKS_DEPENDENT"),
+                         (result.code, result.message))
+        self.assertEqual(snapshot(self.home / DEP), before)
+        self.assertIsNone(self.store.inspect())
+        self.assertEqual(self.policy.calls, [])
+
+    def test_an_importer_written_for_the_floor_or_newer_is_compatible(self):
+        self.saved_abi[DEP] = "1.0.0"
+        self.build_manifest()
+        self.lay_down(DEP, "0.5.0")
+        extract(self.home, OTHER, "1.0.0", requires=((DEP, "1.0.0"),))
+        self.start_kodi()
+        self.kodi.disabled.discard(OTHER)
+        result = self.install()
+        self.assertEqual(result.outcome, "complete", (result.code, result.message))
+
+    def test_the_review_and_the_installer_use_the_same_rule(self):
+        """The planner judges with the same function and the same Kodi facts, so what the review calls blocked the
+        installer refuses, and what it calls fine the installer accepts."""
+        from resources.lib.addon_replacement import assess_replacement, package_abi_floor
+        self.saved_abi[DEP] = "1.0.0"
+        self.build_manifest()
+        self.lay_down(DEP, "0.5.0")
+        extract(self.home, OTHER, "1.0.0", requires=((DEP, "0.9.0"),))
+        self.start_kodi()
+        facts = self.backend.replacement_facts(DEP)
+        self.assertEqual([(d.addon_id, d.min_version, d.version, d.optional) for d in facts.dependents],
+                         [(OTHER, "0.0.0", "0.9.0", False)])           # Kodi's exact shape, with its 0.0.0 default
+        floor = package_abi_floor(self.saved[DEP], DEP, SAVED)
+        self.assertEqual(floor, "1.0.0")
+        self.assertEqual(assess_replacement(DEP, SAVED, facts, (), abi_floor=floor), "replacement_breaks_dependent")
+
+    def refuse_with_inventory(self, mutate):
+        self.lay_down(DEP, "0.5.0")
+        self.lay_down(APP, "2.0.0")
+        before = {a: snapshot(self.home / a) for a in (DEP, APP)}
+        self.start_kodi()
+        real = self.kodi.executeJSONRPC
+
+        def tampered(request):
+            body = json.loads(request)
+            answer = json.loads(real(request))
+            if body["method"] == "Addons.GetAddons":
+                mutate(answer["result"]["addons"])
+            return json.dumps(answer)
+
+        with patch.dict(sys.modules["xbmc"].__dict__, {"executeJSONRPC": tampered}):
+            result = self.install()
+        self.assertEqual((result.outcome, result.code), ("failed", "REPLACEMENT_NOT_PERMITTED"),
+                         (result.code, result.message))
+        for addon_id in (DEP, APP):
+            self.assertEqual(snapshot(self.home / addon_id), before[addon_id])
+        self.assertIsNone(self.store.inspect())                   # refused before any transaction existed
+        self.assertEqual(self.policy.calls, [])
+        self.assertIsNone(ReplacementJournal(self.profile).load())
+
+    def damage_bystander(self, mutate):
+        """Tamper with the entry of the unmanaged bystander only: the replaced add-ons themselves stay well formed, so
+        the refusal can only come from reading *other* add-ons' dependency information strictly."""
+        extract(self.home, OTHER, "1.0.0", requires=((DEP, "1.0.0"),))
+        self.refuse_with_inventory(lambda addons: mutate(next(a for a in addons if a["addonid"] == OTHER)))
+
+    def test_an_installed_add_on_whose_dependencies_are_not_reported_refuses_the_replacement(self):
+        self.damage_bystander(lambda addon: addon.pop("dependencies"))
+
+    def test_a_dependency_entry_missing_its_interval_refuses_the_replacement(self):
+        def damage(addons):
+            for addon in addons:
+                for dep in addon.get("dependencies", ()):
+                    dep.pop("minversion", None)                    # the pre-21 shape: no minversion at all
+        extract(self.home, OTHER, "1.0.0", requires=((DEP, "1.0.0"),))
+        self.refuse_with_inventory(damage)
+
+    def test_a_malformed_dependency_entry_refuses_the_replacement(self):
+        self.damage_bystander(lambda addon: addon.__setitem__("dependencies", ["not an object"]))
+
+    def test_a_non_list_dependency_field_refuses_the_replacement(self):
+        self.damage_bystander(lambda addon: addon.__setitem__("dependencies", {"addonid": "x"}))
+
+    def test_the_facts_are_re_read_from_kodi_right_before_the_first_change(self):
+        """A dependent installed between the review and Apply is caught: the installer asks Kodi again."""
+        self.lay_down(DEP, "3.0.0")
+        self.start_kodi()
+        real = self.backend.replacement_facts
+        calls = []
+
+        def appears_late(addon_id):
+            calls.append(addon_id)
+            if len(calls) == 2:                                    # after the preflight, before the first change
+                extract(self.home, OTHER, "1.0.0", requires=((DEP, "9.0.0", False, "3.0.0"),))
+                self.kodi.find_addons()
+            return real(addon_id)
+
+        with patch.object(self.backend, "replacement_facts", appears_late):
+            result = self.install()
+        self.assertEqual(result.outcome, "needs_attention", (result.code, result.message))
+        self.assertEqual(result.code, "REPLACEMENT_BREAKS_DEPENDENT")
+        self.assertEqual(frozen_install.AddonSwapper(self.home, self.profile / "replaced").installed_version(DEP),
+                         "3.0.0")                                  # nothing was exchanged
 
 
 if __name__ == "__main__":

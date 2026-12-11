@@ -12,8 +12,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   add-on's own data folder are kept. Enabled add-ons are stopped, replaced in dependency order, verified and
   started again; the previous copy is kept until the whole operation is verified, so a failure or an interruption
   restores it. Replacing the skin Kodi is showing stops at a restart boundary before configuration. Build Manager
-  itself, platform-provided add-ons, and downgrades that would break unmanaged software are refused with a reason.
-  A repository version is never substituted. (Not yet qualified in a Kodi session.)
+  itself, platform-provided add-ons, and downgrades that would break unmanaged software (judged with Kodi's own
+  two-ended compatibility rule, including the saved package's ABI floor) are refused with a reason. A repository
+  version is never substituted. Replacement waits for Kodi's asynchronous add-on rescan, never switches on an
+  add-on an activation hold is keeping off, and synchronises files and directories to disk before it records
+  progress. If a replacement fails, Build Status offers Recover: it says which add-on versions will be put back and
+  what may remain, asks once more in a separate confirmation, restores the versions and your Kodi update setting.
+  (Not yet qualified in a Kodi session.)
 - Read-only Build Status: a fresh check of managed add-ons, skin, supported
   settings and private settings, plus pending-restart and needs-attention
   state, shown in a plain-language native page with Check Again and Help.

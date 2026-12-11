@@ -37,7 +37,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, Mapping, Optional, Sequence, Tuple
 
 from resources.lib.a15_observation import (
     observe_acknowledged_publication_completion, observe_publication_roots,
@@ -55,11 +55,14 @@ from resources.lib.addon_replacement import (
     ReplacementNotPermitted,
     ReplacementRecord,
     ReplacementState,
+    activation_closure,
     assess_replacement,
+    package_abi_floor,
 )
 from resources.lib.addons import KodiRuntimeAddonBackend, RepositoryPackage
 from resources.lib.artifacts import ArtifactStore, ArtifactValidationError, validate_addon_zip
 from resources.lib.build_library import LibraryInstallTarget, LibraryError
+from resources.lib.kodi_version import versions_equal
 from resources.lib.build_manager import ActionFailureDiagnostic, ReconcileRequest
 from resources.lib.failure_diagnostics import emit
 from resources.lib.skin import SkinFailureCode
@@ -2037,6 +2040,11 @@ class FrozenArtifactBackend:
         """Read-only facts used to judge a replacement. ``None`` means 'cannot be judged', which never permits one."""
         return None
 
+    def enable_closure(self, addon_id: str) -> FrozenSet[str]:
+        """Every add-on Kodi would switch on if asked to enable ``addon_id`` (it recursively enables the
+        non-optional imports). Raises when that cannot be established: an enable is then not attempted."""
+        raise NotImplementedError
+
     def swap_exact(self, entry: ReplacementEntry, zip_bytes: bytes, rollback_root: Path) -> FrozenInstalledAddon:
         """Make the saved package's version live and keep the previous copy; verify the registered version."""
         raise NotImplementedError
@@ -2078,6 +2086,7 @@ class InMemoryFrozenArtifactBackend(FrozenArtifactBackend):
         self.replace_calls = []
         self.restore_calls = []
         self.discard_calls = []
+        self.imports = {}                    # addon_id -> ((imported id, optional), ...); drives ``enable_closure``
         self.kept = {}                       # token -> (addon_id, version, bytes)
         self.fail_swap = {}                  # addon_id -> exception to raise instead of swapping
         self.fail_restore = {}               # addon_id -> exception to raise instead of restoring
@@ -2094,6 +2103,10 @@ class InMemoryFrozenArtifactBackend(FrozenArtifactBackend):
             replaceable=addon_id not in self.not_replaceable,
             active_skin=addon_id == self.active_skin,
             dependents=tuple(self.dependents.get(addon_id, ())))
+
+    def enable_closure(self, addon_id):
+        graph = {a: tuple(self.imports.get(a, ())) for a in set(self.installed) | set(self.imports)}
+        return activation_closure(addon_id, graph)
 
     def swap_exact(self, entry, zip_bytes, rollback_root):
         current = self.installed.get(entry.addon_id)
@@ -2472,11 +2485,16 @@ class KodiRuntimeFrozenArtifactBackend(FrozenArtifactBackend):
             return None
         if not isinstance(addon.get("enabled"), bool) or not isinstance(addon.get("version"), str):
             raise FrozenInstallError("Kodi returned malformed add-on state")
+        # Kodi 21.3 reports ``broken`` as ``false``, or as the lifecycle description *string* when it is broken
+        # (``AddonsOperations.cpp``): a string, even an empty one, means broken.
+        broken = addon.get("broken", False)
+        if not isinstance(broken, (bool, str)):
+            raise FrozenInstallError("Kodi returned malformed add-on state")
         return FrozenInstalledAddon(
             addon_id=addon_id,
             version=addon["version"],
             enabled=addon["enabled"],
-            broken=addon.get("broken") is True,
+            broken=broken is not False,
         )
 
     def install_exact(self, addon_id: str, version: str, zip_bytes: bytes) -> FrozenInstalledAddon:
@@ -2514,32 +2532,74 @@ class KodiRuntimeFrozenArtifactBackend(FrozenArtifactBackend):
             raise FrozenInstallError("Kodi did not report the active skin")
         return value
 
+    def _installed_imports(self):
+        """Kodi's own account of every installed add-on's imports: ``{addon_id: ((id, minversion, version, optional),
+        ...)}``. Anything missing or malformed raises: a gap here must refuse, never be skipped.
+
+        Kodi 21.3 ``Addons.GetAddons`` with ``dependencies`` answers each add-on with ``addonid``, ``minversion``,
+        ``version`` and ``optional`` per import (``AddonsOperations.cpp``).
+        """
+        response = self._rpc("Addons.GetAddons", {
+            "installed": True, "properties": ["version", "enabled", "installed", "dependencies"]})
+        addons = response.get("result", {}).get("addons") if response.get("error") is None else None
+        if not isinstance(addons, list) or not addons:
+            raise FrozenInstallError("Kodi did not report its installed add-ons")
+        graph = {}
+        for item in addons:
+            if not isinstance(item, Mapping) or not isinstance(item.get("addonid"), str) or not item["addonid"]:
+                raise FrozenInstallError("Kodi reported an add-on without an identity")
+            dependencies = item.get("dependencies")
+            if not isinstance(dependencies, list):
+                raise FrozenInstallError("Kodi did not report the dependencies of an installed add-on")
+            imports = []
+            for dep in dependencies:
+                if (not isinstance(dep, Mapping) or not isinstance(dep.get("addonid"), str) or not dep["addonid"]
+                        or not isinstance(dep.get("minversion"), str) or not isinstance(dep.get("version"), str)
+                        or not isinstance(dep.get("optional"), bool)):
+                    raise FrozenInstallError("Kodi reported a malformed dependency")
+                imports.append((dep["addonid"], dep["minversion"], dep["version"], dep["optional"]))
+            if item["addonid"] in graph:
+                raise FrozenInstallError("Kodi reported an add-on twice")
+            graph[item["addonid"]] = (item.get("enabled") is True, tuple(imports))
+        return graph
+
+    def enable_closure(self, addon_id: str) -> FrozenSet[str]:
+        graph = self._installed_imports()
+        return activation_closure(addon_id, {a: tuple((d, o) for d, _m, _v, o in imports)
+                                             for a, (_enabled, imports) in graph.items()})
+
     def replacement_facts(self, addon_id: str) -> Optional[ReplacementFacts]:
-        """Facts for judging a replacement. Read-only; any gap in knowledge returns ``None`` (never 'permitted')."""
+        """Facts for judging a replacement. Read-only; any gap in knowledge returns ``None`` (never 'permitted').
+
+        Dependents come from Kodi's complete account of what every installed add-on imports; one add-on whose
+        imports Kodi does not report (or reports malformed) makes the whole answer unknown rather than letting it
+        be skipped.
+        """
         try:
             current = self.get_addon_details(addon_id)
             if current is None:
                 return None
             metadata = self.read_installed_metadata(addon_id)
-            inventory = self._inventory().get_installed_addons()
+            graph = self._installed_imports()
+            if addon_id not in graph:
+                return None
             dependents = []
-            for item in inventory:
-                deps = item.get("dependencies")
-                other = item.get("addonid")
-                if other == addon_id or not isinstance(other, str) or not isinstance(deps, list):
+            for other, (enabled, imports) in sorted(graph.items()):
+                if other == addon_id:
                     continue
-                for dep in deps:
-                    if isinstance(dep, Mapping) and dep.get("addonid") == addon_id:
-                        minimum = dep.get("minversion", dep.get("version", ""))
-                        dependents.append(InstalledDependent(
-                            other, item.get("enabled") is True,
-                            minimum if isinstance(minimum, str) else "", dep.get("optional") is True))
+                for dep_id, minversion, version, optional in imports:
+                    if dep_id == addon_id:
+                        dependents.append(InstalledDependent(other, enabled, minversion, version, optional))
             swapper = self._swapper()
             return ReplacementFacts(
                 addon_id, current.version, current.enabled, current.broken,
+                # A copy that also ships inside Kodi makes the add-on platform-provided in effect: Kodi keeps the
+                # HIGHER version of a duplicated id (``FindAddons``), so a saved version below the bundled one would
+                # never be the one it registers.
                 replaceable=(metadata is not None and metadata.origin is InstalledOrigin.HOME
                              and (self._addons_dir() / addon_id).is_dir()
                              and not (self._addons_dir() / addon_id).is_symlink()
+                             and not os.path.lexists(self._application_addons_dir() / addon_id)
                              and swapper.can_keep_previous()),
                 active_skin=self._active_skin_id() == addon_id,
                 dependents=tuple(dependents))
@@ -2567,13 +2627,14 @@ class KodiRuntimeFrozenArtifactBackend(FrozenArtifactBackend):
     def restore_previous(self, entry: ReplacementEntry, rollback_root: Path) -> FrozenInstalledAddon:
         self.assert_mutable_target(entry.addon_id)
         try:
-            outcome = AddonSwapper(self._addons_dir(), rollback_root).restore(entry)
+            AddonSwapper(self._addons_dir(), rollback_root).restore(entry)
         except ReplacementError:
             raise
         except Exception as exc:
             raise FrozenInstallError(f"previous version could not be restored for {entry.addon_id}") from exc
-        if outcome == "restored":
-            self._xbmc().executebuiltin("UpdateLocalAddons")
+        # Refresh whatever the files did: Kodi's registry may still show the replacement (a refresh raised, or a
+        # previous restore crashed after the directories were back), and ``unchanged`` on disk says nothing about it.
+        self._xbmc().executebuiltin("UpdateLocalAddons")
         return self._wait_for_exact(entry.addon_id, entry.from_version)
 
     def discard_previous(self, entry: ReplacementEntry, rollback_root: Path) -> None:
@@ -2627,10 +2688,29 @@ class KodiRuntimeFrozenArtifactBackend(FrozenArtifactBackend):
         raise FrozenInstallError(f"Kodi did not register exact add-on {addon_id}")
 
     def _wait_for_exact(self, addon_id: str, version: str) -> FrozenInstalledAddon:
-        current = self._wait_for_details(addon_id)
-        if current.version != version or current.broken:
-            raise FrozenInstallError(f"Kodi registered the wrong or broken version for {addon_id}")
-        return current
+        """Wait until Kodi's registry shows exactly ``version``, healthy, within the one deadline.
+
+        ``UpdateLocalAddons`` only *posts* the rescan (Python's ``executebuiltin`` does not wait for it), and
+        ``CAddonMgr::FindAddons`` runs later on the application thread. Until then the registry answers from before,
+        so a row that is absent, or still shows another version, is "not yet", not a failure. Only a registry that
+        still disagrees when the deadline passes is a failure, and a row that agrees but is broken is one at once.
+        """
+        deadline = time.monotonic() + self._WAIT_TIMEOUT
+        seen = None
+        while True:
+            current = self.get_addon_details(addon_id)
+            if current is not None:
+                if versions_equal(current.version, version):        # Kodi reports versions normalised
+                    if current.broken:
+                        raise FrozenInstallError(f"Kodi registered a broken version for {addon_id}")
+                    return current
+                seen = current
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(self._WAIT_INTERVAL)
+        if seen is None:
+            raise FrozenInstallError(f"Kodi did not register exact add-on {addon_id}")
+        raise FrozenInstallError(f"Kodi's registry still shows another version of {addon_id}")
 
 
 @dataclass(frozen=True)
@@ -2836,6 +2916,86 @@ def load_transaction_manifest(transaction, manifest_loader=_default_manifest_loa
     return manifest_loader(transaction.manifest_path)
 
 
+# D-054: a replacement transaction that ended in Needs Attention and that the user may finish from Build Status.
+REPLACEMENT_RECOVERY_CODES = frozenset({
+    "REPLACEMENT_FAILED_ROLLED_BACK",             # a replacement failed and was undone; the transaction stays open
+    "REPLACEMENT_ROLLBACK_INCOMPLETE",            # ... but undoing it could not be proven; the evidence is kept
+    "REPLACEMENT_RECOVERED_AFTER_INTERRUPTION",   # a process died mid-replacement; the next startup undid it
+    "REPLACEMENT_ACTIVATION_DEFERRED",            # undone, except re-enabling an add-on a hold stood in front of
+    "REPLACEMENT_RECOVERY_PENDING",               # the user started a recovery that did not finish: still offered
+})
+
+
+@dataclass(frozen=True)
+class ReplacementRecoveryItem:
+    """One add-on a recovery restores: put back at ``from_version`` (the replacement installed ``to_version``)."""
+
+    addon_id: str
+    from_version: str
+    to_version: str
+    restored: bool            # already back on disk; only its enabled state remains
+    active_skin: bool = False  # Kodi is showing this add-on: it is restored in place, so Kodi should be restarted
+
+
+@dataclass(frozen=True)
+class ReplacementRecoveryOffer:
+    """What the Recover action in Build Status would do, bound to the exact transaction it was read from."""
+
+    transaction_id: str
+    status_code: str
+    items: Tuple[ReplacementRecoveryItem, ...] = ()
+
+
+def recovery_offer_for(transaction, journal) -> Optional[ReplacementRecoveryOffer]:
+    """The recovery on offer for ``transaction``, or ``None``. A pure decision: it reads, it never writes.
+
+    Eligible when the durable transaction needs attention and a replacement is part of why: either its status is one
+    of the replacement failures, or the replacement journal of *this* transaction still lists add-ons that were
+    replaced and not yet committed (a later configuration or validation failure leaves exactly that). Nothing else
+    may forbid an ordinary abandon: no skin approval protocol, no publication ownership, no unreleased activation
+    hold. Those restrictions are the ones ``abandon`` enforces; here they only decide whether the action is offered
+    at all.
+    """
+    if (transaction is None or transaction.phase is not FrozenInstallPhase.NEEDS_ATTENTION
+            or transaction.skin_approval is not None
+            or (transaction.activation_hold_ids and not transaction.activation_hold_released)):
+        return None
+    items = ()
+    if journal is not None:
+        try:
+            record = journal.load()
+        except ReplacementError:
+            return None                # an unreadable journal needs more than this action can promise
+        if record is not None and record.transaction_id == transaction.transaction_id:
+            items = tuple(ReplacementRecoveryItem(
+                e.addon_id, e.from_version, e.to_version, e.state is ReplacementState.ROLLED_BACK, e.active_skin)
+                for e in record.entries if e.state is not ReplacementState.COMMITTED)
+    if transaction.status_code not in REPLACEMENT_RECOVERY_CODES and not items:
+        return None
+    return ReplacementRecoveryOffer(transaction.transaction_id, transaction.status_code, items)
+
+
+def read_replacement_recovery_offer(root: Optional[Path] = None) -> Optional[ReplacementRecoveryOffer]:
+    """``recovery_offer_for`` for Build Status: no lock, nothing created, any failure is simply 'no offer'.
+
+    Uses the same read-only snapshot of the durable transaction that Build Status itself uses, so merely opening the
+    page can never create the transaction directory or its lock file.
+    """
+    base = Path(root) if root is not None else default_frozen_install_root()
+    try:
+        return recovery_offer_for(FrozenInstallStore.read_snapshot(base), ReplacementJournal(base))
+    except Exception:
+        return None
+
+
+class _Rollback(str, Enum):
+    """How far undoing this operation's replacements got."""
+
+    PROVEN = "proven"          # every directory, version and enabled state is back and proven; evidence released
+    DEFERRED = "deferred"      # everything is back except re-enabling an add-on a hold stands in front of
+    INCOMPLETE = "incomplete"  # something could not be proven; the journal and kept copies are the evidence
+
+
 class FrozenInstallCoordinator:
     """Coordinate exact software, existing configuration, restart, and release."""
 
@@ -2948,24 +3108,34 @@ class FrozenInstallCoordinator:
                 continue
             target = record.resolved_version or node.version
             current = self.installer.get_addon_details(node.addon_id)
-            if current is None or current.broken or current.version == target:
+            if current is None or current.broken or versions_equal(current.version, target):
                 continue
             items.append((node, record, target, current))
         return items
 
     def _assess_replacements(self, plan, items):
-        """Judge every candidate with the rule the review used; raises before anything is changed."""
+        """Judge every candidate with the rule the review used; raises before anything is changed.
+
+        Fresh facts for each candidate: the installed state and what every installed add-on imports, from Kodi, and
+        the saved package's own ABI floor, from the exact bytes that would be extracted. Facts that cannot be read
+        refuse; they are never assumed harmless.
+        """
         managed = set(plan.nodes)
         facts = {}
-        for node, _record, target, current in items:
+        for node, record, target, current in items:
             fact = self.installer.replacement_facts(node.addon_id)
-            code = assess_replacement(node.addon_id, target, fact, managed)
+            try:
+                abi_floor = package_abi_floor(
+                    self.artifact_store.read_bytes(record.artifact_sha256), node.addon_id, target)
+            except Exception:
+                abi_floor = None
+            code = assess_replacement(node.addon_id, target, fact, managed, abi_floor=abi_floor)
             if code == "replacement_breaks_dependent":
-                raise ReplacementBreaksDependent("an add-on outside this build needs the installed version")
-            if code is not None or fact.version != current.version or fact.broken:
+                raise ReplacementBreaksDependent("an add-on outside this build would no longer work with the saved version")
+            if code is not None or not versions_equal(fact.version, current.version) or fact.broken:
                 raise ReplacementNotPermitted("this add-on cannot be replaced safely")
             try:     # identifiers and versions must be journalable; found now, not after the first change
-                ReplacementEntry(node.addon_id, current.version, target, _record.artifact_sha256,
+                ReplacementEntry(node.addon_id, current.version, target, record.artifact_sha256,
                                  "0" * 32, current.enabled)
             except ReplacementError as exc:
                 raise ReplacementNotPermitted("this add-on's versions cannot be recorded safely") from exc
@@ -2979,6 +3149,16 @@ class FrozenInstallCoordinator:
             self._assess_replacements(plan, items)
         return items
 
+    def _current_holds(self, hold_ids=()) -> FrozenSet[str]:
+        """Every add-on whose activation is held right now: this operation's plan-derived holds plus the durable
+        Install and Create holds. Unreadable hold state raises (fail closed)."""
+        return frozenset(hold_ids) | active_activation_hold_ids(self.store)
+
+    def _would_cross_hold(self, addon_id: str, holds: FrozenSet[str]) -> bool:
+        """Would enabling ``addon_id`` switch on a held add-on? Kodi enables the whole non-optional dependency
+        closure, so the add-on's own id is not enough; a closure that cannot be established raises."""
+        return bool(holds & self.installer.enable_closure(addon_id))
+
     def _replace_installed_versions(self, transaction, plan, record_map, hold_ids):
         """Exchange each differing installed add-on for its exact saved version. Returns ``True`` if the active skin
         was replaced (a restart boundary is then required before configuration).
@@ -2986,8 +3166,10 @@ class FrozenInstallCoordinator:
         Order: plan and journal everything first; stop (disable) enabled add-ons dependents-first; exchange in
         dependency order with the active skin last (it cannot be stopped, so it changes as late as possible);
         verify each registered version; then restore the enabled state each add-on had, unless the build wants it
-        off or it is held. A failure at any point restores every add-on changed so far and reports whether that
-        succeeded; nothing is left half-done silently.
+        off, it is held, or enabling it would also enable a held add-on (Kodi enables dependencies recursively):
+        such an add-on is left disabled and the final activation, after the hold ends, enables it as the build says.
+        A failure at any point restores every add-on changed so far and reports whether that succeeded; nothing is
+        left half-done silently.
         """
         items = self._replacement_candidates(plan, record_map)
         if not items:
@@ -3001,14 +3183,20 @@ class FrozenInstallCoordinator:
             record = None
         record = record or ReplacementRecord(transaction.transaction_id)
         for node, rec, target, current in items:
+            previous = record.entry(node.addon_id)
+            if previous is not None and previous.state is ReplacementState.ROLLED_BACK:
+                try:       # an earlier, undone attempt of this same operation: its kept copy is no longer evidence
+                    self.installer.discard_previous(previous, self.rollback_root)
+                except Exception:
+                    pass
             record = record.with_entry(ReplacementEntry(
                 node.addon_id, current.version, target, rec.artifact_sha256, ReplacementEntry.new_token(),
                 current.enabled, facts[node.addon_id].active_skin))
-        journal.save(record)
         ordered = [i for i in items if not facts[i[0].addon_id].active_skin] + [
             i for i in items if facts[i[0].addon_id].active_skin]
         by_id = {i[0].addon_id: i for i in items}
         try:
+            journal.save(record)      # inside the guard: a journal that cannot be made durable leaves a recoverable state
             for node, _rec, _target, current in reversed(ordered):
                 if current.enabled and not facts[node.addon_id].active_skin:
                     stopped = self.installer.set_addon_enabled(node.addon_id, False)
@@ -3020,40 +3208,53 @@ class FrozenInstallCoordinator:
                 journal.save(record)
                 data = self.artifact_store.read_bytes(rec.artifact_sha256)
                 installed = self.installer.swap_exact(record.entry(node.addon_id), data, self.rollback_root)
-                if (installed.addon_id != node.addon_id or installed.version != target or installed.broken):
+                if (installed.addon_id != node.addon_id or not versions_equal(installed.version, target) or installed.broken):
                     raise FrozenInstallError("replaced add-on did not verify at its saved version")
                 record = record.with_entry(replace(record.entry(node.addon_id), state=ReplacementState.VERIFIED))
                 journal.save(record)
+            holds = None
             for node, _rec, _target, current in ordered:
                 if (current.enabled and node.desired_enabled and node.addon_id not in hold_ids
                         and not facts[node.addon_id].active_skin):
+                    if holds is None:
+                        holds = self._current_holds(hold_ids)      # read only when an add-on actually needs enabling
+                    if self._would_cross_hold(node.addon_id, holds):
+                        continue          # deferred: finalisation enables it once the hold has ended
                     started = self.installer.set_addon_enabled(node.addon_id, True)
-                    if started.version != by_id[node.addon_id][2] or not started.enabled:
+                    if not versions_equal(started.version, by_id[node.addon_id][2]) or not started.enabled:
                         raise FrozenInstallError("a replaced add-on could not be restarted")
         except Exception as exc:
-            rolled = self._rollback_replacements(transaction.transaction_id)
+            outcome = self._rollback_replacements(transaction.transaction_id, hold_ids)
             error = FrozenInstallError("exact replacement failed")
-            error.code = ("REPLACEMENT_FAILED_ROLLED_BACK" if rolled else "REPLACEMENT_ROLLBACK_INCOMPLETE")
+            error.code = {_Rollback.PROVEN: "REPLACEMENT_FAILED_ROLLED_BACK",
+                          _Rollback.DEFERRED: "REPLACEMENT_ACTIVATION_DEFERRED"}.get(
+                              outcome, "REPLACEMENT_ROLLBACK_INCOMPLETE")
             raise error from exc
         return any(e.active_skin for e in record.entries if e.state is ReplacementState.VERIFIED)
 
-    def _rollback_replacements(self, transaction_id: str) -> bool:
-        """Put every add-on *this operation* changed back, then restore its enabled state. ``True`` only if all of
-        it is proven; the journal and kept copies are removed only then (otherwise they are the evidence).
+    def _rollback_replacements(self, transaction_id: str, hold_ids=()) -> "_Rollback":
+        """Put every add-on *this operation* changed back, then restore its enabled state.
+
+        ``PROVEN`` only if all of it is proven; the journal and kept copies are removed only then (otherwise they
+        are the evidence). ``DEFERRED`` means every directory and version is back but re-enabling an add-on would
+        also enable a held one (Kodi enables dependencies recursively); that add-on stays disabled, the journal
+        keeps the fact that it was enabled, and a later attempt (after the hold) finishes it. Never silently
+        dropped, never forced across the hold.
 
         A journal that belongs to another operation (a finished one whose cleanup was lost) is never rolled back:
-        undoing a completed operation would silently revert what it accomplished.
+        undoing a completed operation would silently revert what it accomplished. ``COMMITTED`` entries are the
+        same: the operation was verified.
         """
         try:
             record = self.replacement_journal.load()
         except ReplacementError:
-            return False
+            return _Rollback.INCOMPLETE
         if record is None or record.transaction_id != transaction_id:
-            return True
+            return _Rollback.PROVEN
         proven = True
         for entry in reversed(record.entries):
             try:
-                if entry.state is ReplacementState.ROLLED_BACK:
+                if entry.state in (ReplacementState.ROLLED_BACK, ReplacementState.COMMITTED):
                     continue
                 if entry.state is not ReplacementState.PLANNED:
                     self.installer.restore_previous(entry, self.rollback_root)
@@ -3061,20 +3262,35 @@ class FrozenInstallCoordinator:
                 self.replacement_journal.save(record)
             except Exception:
                 proven = False
+        deferred = False
+        try:
+            holds = self._current_holds(hold_ids)
+        except Exception:
+            holds = None
         for entry in record.entries:
             if entry.active_skin or entry.state is not ReplacementState.ROLLED_BACK:
                 continue
             try:
                 current = self.installer.get_addon_details(entry.addon_id)
-                if current is None or current.version != entry.from_version:
+                if current is None or not versions_equal(current.version, entry.from_version):
                     proven = False
                 elif current.enabled is not entry.was_enabled:
+                    if entry.was_enabled:
+                        if holds is None:
+                            proven = False
+                            continue
+                        if self._would_cross_hold(entry.addon_id, holds):
+                            deferred = True
+                            continue
                     self.installer.set_addon_enabled(entry.addon_id, entry.was_enabled)
             except Exception:
                 proven = False
-        if proven:
-            self._forget_replacements(record)
-        return proven
+        if not proven:
+            return _Rollback.INCOMPLETE
+        if deferred:
+            return _Rollback.DEFERRED
+        self._forget_replacements(record)
+        return _Rollback.PROVEN
 
     def recover_interrupted_replacements(self, *, current_session_id: Optional[str] = None
                                          ) -> Optional[FrozenInstallResult]:
@@ -3083,8 +3299,8 @@ class FrozenInstallCoordinator:
         Applies only to a transaction still in its software phase that belongs to *another* Kodi session (so a
         live operation in this process is never touched) and whose journal is its own. Replaced add-ons are
         restored to their previous versions with the updater still quarantined; the transaction then needs
-        attention (an explicit ``abandon`` finishes it), because other software the operation installed is not
-        undone. Returns ``None`` when there is nothing to recover.
+        attention (an explicit ``abandon``, or the Recover action in Build Status, finishes it), because other
+        software the operation installed is not undone. Returns ``None`` when there is nothing to recover.
         """
         if self.replacement_journal is None:
             return None
@@ -3103,42 +3319,75 @@ class FrozenInstallCoordinator:
         if (session == transaction.originating_kodi_session_id or record is None
                 or record.transaction_id != transaction.transaction_id or not record.entries):
             return None
-        if self._rollback_replacements(transaction.transaction_id):
+        outcome = self._rollback_replacements(transaction.transaction_id)
+        if outcome is _Rollback.PROVEN:
             return self._attention(
                 transaction, "REPLACEMENT_RECOVERED_AFTER_INTERRUPTION",
                 "an interrupted operation was undone for the add-ons it had replaced; abandon it to finish")
+        if outcome is _Rollback.DEFERRED:
+            return self._attention(
+                transaction, "REPLACEMENT_ACTIVATION_DEFERRED",
+                "an interrupted operation's add-ons were restored; some stay disabled while an activation hold lasts")
         return self._attention(
             transaction, "REPLACEMENT_ROLLBACK_INCOMPLETE",
             "an interrupted operation's replaced add-ons could not all be restored; the kept copies were preserved")
 
-    def _forget_replacements(self, record) -> None:
-        """Discard kept copies and the journal after a verified commit or a verified rollback. Best effort: a
-        leftover kept copy lives outside the add-ons directory and is harmless."""
+    def _forget_replacements(self, record) -> bool:
+        """Discard kept copies, then the journal. ``True`` only when both are gone.
+
+        The journal is the index to the evidence, so it goes last and only if every kept copy is gone; if one
+        cannot be removed the journal stays, and the next attempt (a later commit, abandon or recovery) finds it.
+        """
         for entry in record.entries:
             try:
                 self.installer.discard_previous(entry, self.rollback_root)
             except Exception:
-                pass
+                return False
         try:
             self.replacement_journal.clear()
         except Exception:
-            pass
+            return False
+        return True
 
-    def _commit_replacements(self) -> None:
-        """The operation is verified: the previous copies are no longer needed."""
+    def _mark_replacements_committed(self):
+        """Record, durably, that the operation's replacements are verified and final. From this moment nothing is
+        ever undone: not by abandon, not by startup recovery, not by Recover in Build Status. Returns the committed
+        record, or ``None`` when there is nothing to commit or it could not be written (then nothing changed)."""
         try:
             record = self.replacement_journal.load()
         except ReplacementError:
-            return
-        if record is not None and all(e.state in (ReplacementState.VERIFIED, ReplacementState.ROLLED_BACK)
-                                      for e in record.entries):
+            return None
+        if record is None or not all(e.state in (ReplacementState.VERIFIED, ReplacementState.ROLLED_BACK,
+                                                  ReplacementState.COMMITTED) for e in record.entries):
+            return None
+        if any(e.state is ReplacementState.VERIFIED for e in record.entries):
+            try:
+                for entry in record.entries:
+                    if entry.state is ReplacementState.VERIFIED:
+                        record = record.with_entry(replace(entry, state=ReplacementState.COMMITTED))
+                self.replacement_journal.save(record)
+            except Exception:
+                return None
+        return record
+
+    def _commit_replacements(self) -> None:
+        """The operation is verified: the previous copies are no longer needed.
+
+        Three durable steps in this order, so no interruption can leave something that looks undoable: the journal
+        says ``committed`` (``_mark_replacements_committed``, taken as soon as the final state is validated, before
+        the updater policy is restored, so a failure there never offers to undo a verified build), the kept copies
+        go, the journal goes. A failure at any step leaves the committed journal behind, which only ever means
+        "tidy up".
+        """
+        record = self._mark_replacements_committed()
+        if record is not None:
             self._forget_replacements(record)
 
     def _settle_stale_journal(self, record) -> bool:
-        """A journal whose operation is gone: only a fully verified (or fully rolled back) one is a leftover."""
-        if all(e.state in (ReplacementState.VERIFIED, ReplacementState.ROLLED_BACK) for e in record.entries):
-            self._forget_replacements(record)
-            return True
+        """A journal whose operation is gone: only a fully verified, committed or rolled-back one is a leftover."""
+        if all(e.state in (ReplacementState.VERIFIED, ReplacementState.ROLLED_BACK, ReplacementState.COMMITTED)
+               for e in record.entries):
+            return self._forget_replacements(record)
         return False
 
     def _bind_prior_resolution(
@@ -4806,10 +5055,15 @@ class FrozenInstallCoordinator:
                 and transaction.lifecycle_stage in (FrozenLifecycleStage.NONE,
                                                     FrozenLifecycleStage.REPLACEMENT_AWAITING_RESTART))
 
-    def abandon(self, *, acknowledge_restore_failure: bool = False) -> FrozenInstallResult:
+    def abandon(self, *, acknowledge_restore_failure: bool = False,
+                expected_transaction_id: Optional[str] = None) -> FrozenInstallResult:
         transaction = self._safe_inspect()
         if transaction is None:
             return FrozenInstallResult("complete", message="no frozen transaction is active")
+        if expected_transaction_id is not None and transaction.transaction_id != expected_transaction_id:
+            return FrozenInstallResult(
+                "failed", code="REPLACEMENT_RECOVERY_NOT_AVAILABLE",
+                message="the interrupted operation changed; nothing was recovered")
         if transaction.skin_approval is not None:
             return FrozenInstallResult("needs_attention", transaction=transaction,
                 code="SKIN_APPROVAL_EXPLICIT_CANCELLATION_REQUIRED",
@@ -4836,10 +5090,17 @@ class FrozenInstallCoordinator:
         if replaced is not None and replaced.transaction_id != transaction.transaction_id:
             self._settle_stale_journal(replaced)          # a finished operation's leftovers: tidy, never undo
             replaced = None
-        if replaced is not None and not self._rollback_replacements(transaction.transaction_id):
-            return self._attention(
-                transaction, "REPLACEMENT_ROLLBACK_INCOMPLETE",
-                "explicit abandon could not restore every replaced add-on; the kept copies were preserved")
+        if replaced is not None:
+            outcome = self._rollback_replacements(transaction.transaction_id)
+            if outcome is _Rollback.DEFERRED:
+                return self._attention(
+                    transaction, "REPLACEMENT_ACTIVATION_DEFERRED",
+                    "explicit abandon restored the previous versions, but an add-on stays disabled while an "
+                    "activation hold lasts; abandon again once it has ended")
+            if outcome is not _Rollback.PROVEN:
+                return self._attention(
+                    transaction, "REPLACEMENT_ROLLBACK_INCOMPLETE",
+                    "explicit abandon could not restore every replaced add-on; the kept copies were preserved")
         guard = AddonUpdateGuard(self.policy_backend)
         try:
             guard.restore_original(transaction.original_update_policy)
@@ -4853,12 +5114,52 @@ class FrozenInstallCoordinator:
             )
         except Exception:
             return self._attention(transaction, "FROZEN_TRANSACTION_CLEAR_FAILED", "explicit abandon could not clear transaction")
-        if replaced is not None and replaced.entries:
+        if replaced is not None and any(e.state is not ReplacementState.COMMITTED for e in replaced.entries):
             return FrozenInstallResult(
                 "complete",
                 message="frozen installation explicitly abandoned; add-ons it replaced were restored to their "
                         "previous versions; other software was not rolled back")
         return FrozenInstallResult("complete", message="frozen installation explicitly abandoned; software was not rolled back")
+
+    # -- D-054 recovery the user can start (Build Status > Recover) ---------------------------------------------
+
+    def replacement_recovery_offer(self) -> Optional[ReplacementRecoveryOffer]:
+        """Read-only: is there a transaction the user may finish by restoring replaced add-ons, and what would that do?
+
+        See ``recovery_offer_for``: eligibility is decided there, from the durable transaction and the replacement
+        journal, and this reads the transaction through the store. Nothing is changed and no Kodi API is called.
+        """
+        return recovery_offer_for(self._safe_inspect(), self.replacement_journal)
+
+    def recover_failed_replacement(self, offer: ReplacementRecoveryOffer) -> FrozenInstallResult:
+        """Finish the transaction ``offer`` was read from: put back what it replaced, restore the updater policy
+        and clear it. Refuses, changing nothing, if the transaction or what it would restore is no longer what the
+        user was shown.
+
+        This is the ordinary ``abandon`` with every one of its guards; the updater-policy restoration is never
+        waived (``acknowledge_restore_failure`` is not used), so a failure to restore it keeps the transaction
+        open. Before anything is undone the transaction is marked ``REPLACEMENT_RECOVERY_PENDING`` (same phase), so
+        the offer survives every way this can stop part-way, including after the journal that justified it is gone.
+        """
+        not_available = FrozenInstallResult(
+            "failed", code="REPLACEMENT_RECOVERY_NOT_AVAILABLE",
+            message="the interrupted operation changed; nothing was recovered")
+        current = self.replacement_recovery_offer()
+        if (not isinstance(offer, ReplacementRecoveryOffer) or current is None
+                or current.transaction_id != offer.transaction_id or current.items != offer.items):
+            return not_available
+        transaction = self._safe_inspect()
+        if transaction is None or transaction.transaction_id != offer.transaction_id:
+            return not_available
+        if transaction.status_code != "REPLACEMENT_RECOVERY_PENDING":
+            try:
+                self.store.transition_expected(
+                    transaction_id=transaction.transaction_id, expected_phase=FrozenInstallPhase.NEEDS_ATTENTION,
+                    new_phase=FrozenInstallPhase.NEEDS_ATTENTION, status_code="REPLACEMENT_RECOVERY_PENDING",
+                    status_message="a recovery of the replaced add-ons was started and has not finished")
+            except Exception:
+                return not_available
+        return self.abandon(expected_transaction_id=offer.transaction_id)
 
     def _handle_configuration_result(self, transaction, result):
         from resources.lib.private_overlay import PrivateOverlayMetadata
@@ -5204,6 +5505,7 @@ class FrozenInstallCoordinator:
         )
         if attention is not None:
             return attention
+        self._mark_replacements_committed()      # validated: the replacements are final, nothing below may undo them
         transaction = self.store.transition_expected(
             transaction_id=transaction.transaction_id,
             expected_phase=FrozenInstallPhase.VALIDATING,

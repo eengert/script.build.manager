@@ -1632,3 +1632,75 @@ msgstr ""
 msgctxt "#33050"
 msgid "Other software on this device needs an installed version that this build would replace. Nothing was changed."
 msgstr ""
+
+msgctxt "#33051"
+msgid "Recover"
+msgstr ""
+
+msgctxt "#33052"
+msgid "Restore Previous Versions"
+msgstr ""
+
+msgctxt "#33053"
+msgid "A change of add-on versions did not finish. Build Manager can undo what it replaced and restore your Kodi add-on update setting."
+msgstr ""
+
+msgctxt "#33054"
+msgid "%s: back to version %s (the build installed %s)."
+msgstr ""
+
+msgctxt "#33055"
+msgid "%s is already back at version %s."
+msgstr ""
+
+msgctxt "#33056"
+msgid "No add-on needs to be put back. Only the update setting and the unfinished operation remain."
+msgstr ""
+
+msgctxt "#33057"
+msgid "Your Kodi add-on update setting will be restored to what it was before the build started."
+msgstr ""
+
+msgctxt "#33058"
+msgid "Not undone: other add-ons this build installed or switched on, and settings it already applied, stay as they are. Settings and data of the add-ons above are not touched."
+msgstr ""
+
+msgctxt "#33059"
+msgid "Restore the previous add-on versions and your update setting now? Build Manager cannot redo this afterwards."
+msgstr ""
+
+msgctxt "#33060"
+msgid "Done. The previous versions are back and your update setting is restored. If Kodi's skin was restored, restart Kodi. Other changes from the build may remain."
+msgstr ""
+
+msgctxt "#33061"
+msgid "The previous versions are back, but your update setting could not be restored. Nothing else was changed. You can try again from Build Status."
+msgstr ""
+
+msgctxt "#33062"
+msgid "Some add-ons could not be put back. Their earlier copies were kept and nothing was discarded. You can try again from Build Status."
+msgstr ""
+
+msgctxt "#33063"
+msgid "The previous versions are back, but an add-on stays off while another step still holds it. Try again from Build Status when that step has finished."
+msgstr ""
+
+msgctxt "#33064"
+msgid "The situation changed, so nothing was recovered. Open Build Status for a fresh check."
+msgstr ""
+
+msgctxt "#33065"
+msgid "Recovery could not finish. Nothing that is still needed was discarded. You can try again from Build Status."
+msgstr ""
+
+msgctxt "#33066"
+msgid "A version replacement did not finish. Choose Recover to restore the previous versions."
+msgstr ""
+
+msgctxt "#33067"
+msgid "Restore"
+msgstr ""
+
+msgctxt "#33068"
+msgid "The skin Kodi is showing is among these. It is restored in place, so restart Kodi afterwards to load it."
+msgstr ""

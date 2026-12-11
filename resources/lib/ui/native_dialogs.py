@@ -7,6 +7,7 @@ from resources.lib.ui.help_content import SECTIONS
 from resources.lib.ui.models import PageModel, Semantic, SEMANTIC_LABELS
 from resources.lib.ui.plan_view import CHOICE_LABEL, ReviewViewModel, S_CONFIRMATION_SUMMARY
 from resources.lib.ui.plan_view import Text as PlanText
+from resources.lib.ui import recovery_view as recovery
 from resources.lib.ui import repair_view as repair
 from resources.lib.ui.status_view import (
     S_CHECKED_AT, S_ROW, StatusViewModel,
@@ -22,7 +23,8 @@ class _AlreadyRunning:
 
 class NativeDialogs:
     def __init__(self, addon, dialog, settle, status_provider=None, create_provider=None, busy=None, install_provider=None, repair_provider=None, create_dialogs=None, main_select=None,
-                 restart_service=None, result_recorder=None, progress=None, transfer_provider=None):
+                 restart_service=None, result_recorder=None, progress=None, transfer_provider=None,
+                 recovery_provider=None):
         self.addon = addon
         self.dialog = dialog
         self.settle = settle
@@ -34,6 +36,7 @@ class NativeDialogs:
         self.install_provider = install_provider
         self.repair_provider = repair_provider
         self.transfer_provider = transfer_provider      # callable -> build_transfer.TransferService
+        self.recovery_provider = recovery_provider      # callable -> replacement_recovery.ReplacementRecovery (D-054)
         self.main_select = main_select
         self.create_dialogs = create_dialogs
         self.main_selection = 0
@@ -139,12 +142,71 @@ class NativeDialogs:
             from resources.lib.ui.create_dialogs import CreateDialogs
             self.create_dialogs = CreateDialogs(self.addon)
         model = self.check_status()
+        offer = self.recovery_offer()
         while True:
-            action = self.create_dialogs.status(self.status_body(model))
+            body = self.status_body(model)
+            if offer is not None:
+                body = body + '\n\n' + self.text(recovery.S_STATUS_HINT)
+            action = self.create_dialogs.status(body, recover=offer is not None)
             self.settle(200)
-            if action != 'check_again':
+            if action == 'recover' and offer is not None:
+                self.recover_replacement(offer)
+            elif action != 'check_again':
                 return
             model = self.check_status()
+            offer = self.recovery_offer()
+
+    # -- Recover (D-054): finish a replacement that did not complete ------------------------------------------
+
+    def recovery_offer(self):
+        """The recovery on offer, or None. A failure to find out is never an offer."""
+        if self.recovery_provider is None:
+            return None
+        try:
+            return call('status.recovery_offer', lambda: self.recovery_provider().offer())
+        except Exception:
+            return None
+
+    def recovery_text(self, line):
+        template = self.text(line.string_id)
+        try:
+            return template % line.args if line.args else template
+        except (TypeError, ValueError):
+            return template
+
+    def recover_replacement(self, offer):
+        """Say what will be restored and what may remain, then ask once more in a separate final modal.
+
+        Back and Escape change nothing, at either step; only the final modal's explicit Restore proceeds. The
+        coordinator re-proves the same transaction before it does anything, so a stale offer does nothing.
+        """
+        try:
+            body = '\n\n'.join(self.recovery_text(line) for line in recovery.review_lines(offer))
+        except Exception:
+            self._present_ok(self.text(recovery.S_TITLE),
+                             self.text(recovery.RESULT_TEXT[recovery.RecoveryOutcome.FAILED]))
+            return
+        action, _focus = self.information(
+            self.text(recovery.S_TITLE), body,
+            (('recover', self.text(recovery.S_RESTORE)), ('cancel', self.text(recovery.S_BACK))), focus=202)
+        if action != 'recover':
+            return
+        confirmed = self.create_dialogs.confirmation(
+            self.text(recovery.S_CONFIRM_BODY), title_id=recovery.S_TITLE, affirmative_id=recovery.S_RESTORE)
+        self.settle(200)
+        if confirmed is not True:
+            return
+        previous, self._operation_title = self._operation_title, recovery.S_TITLE
+        try:
+            service = self.recovery_provider()
+            outcome = self.execute_install(lambda: service.recover(offer))
+        except Exception:
+            outcome = recovery.RecoveryOutcome.FAILED
+        finally:
+            self._operation_title = previous
+        if not isinstance(outcome, recovery.RecoveryOutcome):
+            outcome = recovery.RecoveryOutcome.FAILED
+        self._present_ok(self.text(recovery.S_TITLE), self.text(recovery.RESULT_TEXT[outcome]))
 
     # -- Review Changes (read-only) -------------------------------------------------------
 

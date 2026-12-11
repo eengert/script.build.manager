@@ -49,7 +49,7 @@ REPO_TYPE = "xbmc.addon.repository"
 PLUGIN_TYPE = "xbmc.python.pluginsource"
 
 
-def make_zip(addon_id, version, *, repository=False, requires=()):
+def make_zip(addon_id, version, *, repository=False, requires=(), abi=None):
     extension = (
         '<extension point="xbmc.addon.repository">'
         '<dir><info>http://127.0.0.1/addons.xml</info>'
@@ -57,8 +57,9 @@ def make_zip(addon_id, version, *, repository=False, requires=()):
         if repository else '<extension point="xbmc.python.pluginsource" library="default.py"/>')
     imports = ''.join('<import addon="%s" version="%s" optional="%s"/>' %
         (e.addon_id, e.min_version, str(e.optional).lower()) for e in requires)
-    xml = ('<addon id="%s" name="%s" version="%s"><requires>%s</requires>%s</addon>'
-           % (addon_id, addon_id, version, imports, extension))
+    compat = '<backwards-compatibility abi="%s"/>' % abi if abi is not None else ''
+    xml = ('<addon id="%s" name="%s" version="%s">%s<requires>%s</requires>%s</addon>'
+           % (addon_id, addon_id, version, compat, imports, extension))
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("%s/addon.xml" % addon_id, xml)
@@ -91,6 +92,7 @@ class PlanHarness(Harness):
         self.broken = set()
         self.not_replaceable = set()
         self.dependents = {}
+        self.abi = {}                           # saved package -> its <backwards-compatibility abi>
         self.node_specs = {}
         self.zips = {}
         self.kodi.addons[REPOSITORY] = ("1.0.0", True)
@@ -117,7 +119,7 @@ class PlanHarness(Harness):
             artifact = None
             if writer is not None:
                 data = make_zip(addon_id, version, repository=kind == REPO_TYPE,
-                                requires=tuple(DependencyEdge(r) for r in requires))
+                                requires=tuple(DependencyEdge(r) for r in requires), abi=self.abi.get(addon_id))
                 artifact = writer.import_zip(data, expected_addon_id=addon_id,
                                              expected_version=version)
                 self.zips[addon_id] = artifact
@@ -335,6 +337,51 @@ class PlanContent(PlanBase):
         plan = h.plan()
         self.assertEqual(plan.state, PlanState.CHANGES_READY)
         self.assertEqual(self.row(plan, MODULE).action, SoftwareAction.REPLACE_EXACT)
+
+    def test_13j_the_upper_end_of_kodis_interval_blocks_an_importer_older_than_the_saved_abi_floor(self):
+        h = PlanHarness(self)
+        h.abi[MODULE] = "2.0.0"                                # the saved package declares its ABI floor
+        h.set_graph()
+        h.save_overlay()
+        h.kodi.addons[MODULE] = ("3.0.0", True)
+        h.dependents[MODULE] = (InstalledDependent("plugin.unmanaged", True, "", "1.5.0"),)   # written for 1.5.0
+        plan = h.plan()
+        self.assertEqual(plan.state, PlanState.BLOCKED)
+        self.assertEqual(self.codes(plan), {(BlockerCode.REPLACEMENT_BREAKS_DEPENDENT, MODULE)})
+        h.dependents[MODULE] = (InstalledDependent("plugin.unmanaged", True, "", "2.0.0"),)   # floor met
+        self.assertEqual(self.row(h.plan(), MODULE).action, SoftwareAction.REPLACE_EXACT)
+
+    def test_13k_every_fact_the_judgement_used_binds_the_review(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("3.0.0", True)
+        h.dependents[MODULE] = (InstalledDependent("plugin.unmanaged", True, "1.0.0", "2.0.0"),)
+        target = h.plan_target()
+        review = h.plan(target).review
+        self.assertEqual(h.validate(target, review).freshness, ReviewFreshness.CURRENT)
+        variants = {
+            "a new dependent": (InstalledDependent("plugin.unmanaged", True, "1.0.0", "2.0.0"),
+                                InstalledDependent("plugin.another", True, "", "2.0.0")),
+            "the lower end moved": (InstalledDependent("plugin.unmanaged", True, "1.5.0", "2.0.0"),),
+            "the upper end moved": (InstalledDependent("plugin.unmanaged", True, "1.0.0", "3.0.0"),),
+            "optional changed": (InstalledDependent("plugin.unmanaged", True, "1.0.0", "2.0.0", optional=True),),
+        }
+        for label, dependents in variants.items():
+            with self.subTest(label):
+                h.dependents[MODULE] = dependents
+                self.assertEqual(h.validate(target, review).freshness, ReviewFreshness.STALE, label)
+        h.dependents[MODULE] = (InstalledDependent("plugin.unmanaged", True, "1.0.0", "2.0.0"),)
+        self.assertEqual(h.validate(target, review).freshness, ReviewFreshness.CURRENT)
+        h.abi[MODULE] = "2.0.0"                                # a different saved package (and floor)
+        h.set_graph()
+        self.assertEqual(h.validate(target, review).freshness, ReviewFreshness.STALE)
+
+    def test_13l_a_saved_package_whose_abi_floor_cannot_be_read_leaves_the_plan_incomplete(self):
+        h = self.current()
+        h.kodi.addons[MODULE] = ("3.0.0", True)
+        with patch("resources.lib.plan.package_abi_floor", side_effect=ValueError("unreadable")):
+            plan = h.plan()
+        self.assertEqual(plan.state, PlanState.INCOMPLETE)
+        self.assertEqual(self.row(plan, MODULE).action, SoftwareAction.UNAVAILABLE)
 
     def test_13g_a_platform_or_non_mutable_addon_is_never_replaced(self):
         h = self.current()
