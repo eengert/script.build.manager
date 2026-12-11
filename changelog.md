@@ -22,6 +22,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   needs a choice, what is blocked, and whether an earlier review is still
   valid. It changes nothing and offers no Apply action.
 
+## [0.1.5] — 2026-12-11
+
+### Changed
+- The Build Transfer Folder picker now lists existing Kodi File Manager sources
+  (including SMB and NFS shares) through Kodi's native files source constraint.
+  The setting is still writable and optional, and saved values are preserved.
+
 ## [0.1.4] — 2026-12-10
 
 ### Added
