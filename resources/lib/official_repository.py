@@ -334,15 +334,22 @@ def _redirect_target(current: str, location: object, tail: Tuple[str, ...], quer
     # A named scheme must be HTTPS with a host. Otherwise urljoin would silently rebase the hop onto the current host.
     if named.scheme and (named.scheme != "https" or not named.netloc):
         raise RepositoryArtifactRefusal("official repository redirect is invalid")
-    # Refuse traversal in the Location as sent, before urljoin can quietly normalise it away.
-    if named.path:
-        _check_segments(tuple(named.path[1:].split("/") if named.path.startswith("/") else named.path.split("/")))
+    # Refuse traversal in the Location as sent, before urljoin can quietly normalise it away. A bare website root
+    # ("https://host/") has no segments to check; it is judged below, after the authority checks.
+    website_root = named.scheme in ("", "https") and named.path in ("", "/")
+    if named.path and not website_root:
+        walked = named.path[:-1] if named.path.endswith("/") else named.path       # a directory-style path is judged below
+        _check_segments(tuple(walked[1:].split("/") if walked.startswith("/") else walked.split("/")))
     target = urllib.parse.urljoin(current, location)
     parts = urllib.parse.urlsplit(target)
+    # Hard refusals first and unchanged: not HTTPS, credentials, query/fragment, bad port, address literal, odd host.
     _check_https_authority(parts, queries=queries)
-    decoded = _check_path(parts.path, directory=False)
-    if decoded[-len(tail):] != tail:
-        raise RepositoryArtifactRefusal("official repository redirect changed the archive name")
+    if website_root or parts.path in ("", "/"):
+        # D-045 availability: a redirect to a site's front page delivers no file. Nothing is fetched from it.
+        raise RepositoryArtifactUnavailable("official repository redirected to an unrelated location")
+    decoded = _check_path(parts.path, directory=parts.path.endswith("/"))      # characters/segments stay hard
+    if parts.path.endswith("/") or decoded[-len(tail):] != tail:
+        raise RepositoryArtifactUnavailable("official repository redirected to an unrelated location")
     return target
 
 

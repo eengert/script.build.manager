@@ -178,6 +178,19 @@ _REFUSAL_RULES = (
     ("unapproved address", "NETWORK", fc.D_TRANSFER),
     ("response ", "NETWORK", fc.D_TRANSFER),
     ("ambiguous", "SOURCE_REFUSED", fc.D_AMBIGUOUS),
+    # Specific explanations instead of the generic refusal (fixed sentences; the message is only matched).
+    ("redirected to an unrelated", "NETWORK", fc.D_REDIRECT_UNRELATED),
+    ("official repository URL", "SOURCE_REFUSED", fc.D_URL_REFUSED),
+    ("official index is invalid", "SOURCE_REFUSED", fc.D_INDEX_INVALID),
+    ("repository configuration", "SOURCE_REFUSED", fc.D_REPO_CONFIG),
+    ("bundled repository", "SOURCE_REFUSED", fc.D_REPO_CONFIG),
+    ("repository datadir", "SOURCE_REFUSED", fc.D_REPO_CONFIG),
+    ("repository index", "SOURCE_REFUSED", fc.D_REPO_CONFIG),
+    ("repository must declare", "SOURCE_REFUSED", fc.D_REPO_CONFIG),
+    ("is not a repository", "SOURCE_REFUSED", fc.D_REPO_CONFIG),
+    ("names another add-on", "SOURCE_REFUSED", fc.D_REPO_CONFIG),
+    ("exact add-on identity", "SOURCE_REFUSED", fc.D_IDENTITY_INVALID),
+    ("platform-provided add-ons", "SOURCE_REFUSED", fc.D_PLATFORM_NEVER),
 )
 _LOCAL_RULES = (
     ("changed during", fc.D_CONTENT_CHANGED),
@@ -198,7 +211,10 @@ def classify_refusal(exc) -> Tuple[str, str]:
     authored = isinstance(exc, (RepositoryArtifactRefusal, LocalCaptureRefusal))
     message = str(exc) if authored else ""
     if isinstance(exc, RepositoryArtifactUnavailable):
-        return "NETWORK", fc.D_DNS if "resolved" in message else fc.D_UNAVAILABLE
+        text = str(exc)
+        if "unrelated location" in text:
+            return "NETWORK", fc.D_REDIRECT_UNRELATED
+        return "NETWORK", fc.D_DNS if "resolved" in message or "resolved" in text else fc.D_UNAVAILABLE
     if authored and "stored or cached package" in message:
         return "CONTENT_MISMATCH", fc.D_DIFF_PACKAGE
     if authored and "differs from the" in message:
@@ -211,6 +227,8 @@ def classify_refusal(exc) -> Tuple[str, str]:
     for needle, detail in _LOCAL_RULES:
         if needle in message:
             return "SOURCE_REFUSED", detail
+    if "installed add-on" in message:
+        return "SOURCE_REFUSED", fc.D_INSTALLED_UNSAFE
     return "SOURCE_REFUSED", fc.D_REFUSED
 
 
