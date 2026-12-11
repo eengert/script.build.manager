@@ -5,7 +5,7 @@
       <group id="1">
         <setting id="build_transfer_folder" type="path" label="32140" help="32141">
           <level>0</level><default/>
-          <constraints><allowempty>true</allowempty><writable>true</writable></constraints>
+          <constraints><sources><source>files</source></sources><allowempty>true</allowempty><writable>true</writable></constraints>
           <control type="button" format="path"><heading>32140</heading></control>
         </setting>
         <setting id="notify_operation_finished" type="boolean" label="32142" help="32143">
