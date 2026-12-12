@@ -1,4 +1,10 @@
-# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-11)
+# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-12)
+
+## December 12 checkpoint — D-054 held recovery completion (local Codex candidate)
+
+- Current worktree is `agent/codex`. This candidate follows `9083f7ea623f1a74ce87fc49cc25a8d0ede84987` and supersedes the December 11 Claude candidate checkpoints below.
+- Build Status offers **Continue Saved Install** after held restoration. It retries the same saved software under the existing hold and updater quarantine. After a complete Kodi restart, the existing lifecycle checks registry readiness and verifies private resources before releasing the hold, restoring the updater policy, and clearing the transaction.
+- Offline evidence covers the terminal lifecycle, stale confirmation, a changed restored version, an enabled held add-on, a cleanup failure, and interruption after claiming the retry. Independent re-review and native qualification remain open.
 
 ## December 11 checkpoint — D-054 correction: independent review NOT PASS, five blockers corrected locally (not released)
 
@@ -340,8 +346,8 @@ Post-beta or optional: a protocol-qualified repeat of the restart UX run (only i
 
 - **Manual relay** (D-025): ChatGPT plans and reviews, Eric relays one bounded prompt at a time, and Claude or Codex executes exactly that prompt and reports back. No agent selects the next project task.
 - ai-supervisor is retired cold storage. Do not start, resume, reinstall, or depend on it.
-- Working lane: **Claude**, `agent/claude`, worktree `/Users/eengert/Documents/Kodi/worktrees/script.build.manager-claude` (Agent Handoff endpoints, D-026). Confirm live ownership with the status command below before relying on the lane.
-- No push, release, or `matrix` integration by default. All `agent/claude` commits after `origin/agent/claude` are local and unpushed.
+- Working lane: **Codex**, `agent/codex`, worktree `/Users/eengert/Documents/Kodi/worktrees/script.build.manager-codex` (Agent Handoff endpoints, D-026). Confirm live ownership with the status command below before relying on the lane.
+- No push, release, or `matrix` integration by default. All `agent/codex` commits after `origin/agent/codex` are local and unpushed.
 
 ## Live Agent Handoff status (read first)
 

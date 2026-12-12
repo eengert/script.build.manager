@@ -493,6 +493,120 @@ class VerifiedInstallTests(RecoveryBase):
         self.assertEqual(coordinator.abandon().code, "HELD_LIFECYCLE_CANNOT_BE_ABANDONED")
 
 
+    def test_held_recovery_retries_exact_install_and_finishes_after_restart(self):
+        from resources.lib.private_overlay import PrivateOverlayMetadata
+        from resources.lib.startup import StartupClassification, StartupStatus
+        from tests.test_frozen_replacement import SESSION_A, SESSION_B
+
+        self.install_old(dep="0.5.0")
+        self.backend.fail_swap[DEP] = RuntimeError("swap failed")
+        self.backend.fail_restore[DEP] = RuntimeError("restore failed")
+        profile = SimpleNamespace(config=SimpleNamespace(
+            structured_private_resources=(SimpleNamespace(owner_addon_id=APP, configure_before_activation=True),),
+            private_settings=(),
+        ))
+        overlay = PrivateOverlayMetadata("held-overlay", "sha256:" + "8" * 64, False, True)
+        sessions = [SESSION_A]
+        terminal_session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        configured = []
+
+        def configure(request):
+            self.assertEqual(sessions[0], terminal_session)
+            self.assertFalse(self.backend.installed[APP].enabled)
+            self.assertFalse(self.store.inspect().activation_hold_released)
+            self.assertEqual(self.policy.policy, AddonUpdatePolicy.NEVER_CHECK)
+            configured.append(request)
+            private = SimpleNamespace(succeeded=True, resource_results=(SimpleNamespace(succeeded=True),))
+            action = SimpleNamespace(owner_result=SimpleNamespace(private_result=private))
+            return SimpleNamespace(outcome="complete", reconcile_result=SimpleNamespace(
+                success=True, private_overlay=overlay, action_results=(action,)))
+
+        coordinator = self.coordinator()
+        coordinator.session_id_provider = lambda: sessions[0]
+        coordinator.configuration_runner = configure
+        with (
+            patch.object(frozen_install.FrozenInstallCoordinator, "_configuration_profile", return_value=profile),
+            patch.object(frozen_install.FrozenInstallCoordinator, "_check_private_ownership_compatibility"),
+            patch.object(frozen_install.FrozenInstallCoordinator, "_private_overlay_metadata",
+                         return_value=(overlay.overlay_id, overlay.fingerprint, overlay.required)),
+        ):
+            initial = coordinator.install(self.manifest, manifest_path="/fixture.json",
+                configuration_manifest_path="/configuration.json", device_profile_id="test")
+            self.assertEqual(initial.code, "REPLACEMENT_ROLLBACK_INCOMPLETE", initial)
+            restore = coordinator.replacement_recovery_offer()
+            self.backend.fail_restore.clear()
+            self.assertEqual(coordinator.recover_failed_replacement(restore).code, "REPLACEMENT_HELD_RESTORED")
+            continuation = coordinator.replacement_recovery_offer()
+            self.assertIsNotNone(continuation)
+            self.assertTrue(continuation.continue_install)
+            self.assertEqual(coordinator.recover_failed_replacement(restore).code,
+                             "REPLACEMENT_RECOVERY_NOT_AVAILABLE")
+
+            # Drift in the restored version must leave the same reviewed offer in place.
+            old = self.backend.installed[DEP]
+            self.backend.installed[DEP] = replace(old, version="0.6.0")
+            self.assertEqual(coordinator.recover_failed_replacement(continuation).code,
+                             "REPLACEMENT_RECOVERY_NOT_AVAILABLE")
+            self.assertEqual(coordinator.replacement_recovery_offer(), continuation)
+            self.backend.installed[DEP] = old
+            self.backend.installed[APP] = FrozenInstalledAddon(APP, "1.0.0", True)
+            self.assertEqual(coordinator.recover_failed_replacement(continuation).code,
+                             "REPLACEMENT_RECOVERY_NOT_AVAILABLE")
+            del self.backend.installed[APP]
+            with patch.object(self.backend, "discard_previous", side_effect=OSError("cleanup sync failed")):
+                self.assertEqual(coordinator.recover_failed_replacement(continuation).code,
+                                 "REPLACEMENT_RECOVERY_NOT_AVAILABLE")
+            self.assertEqual(coordinator.replacement_recovery_offer(), continuation)
+
+            # A crash after the retry claim still has the old rolled-back
+            # journal, so startup can reconstruct a fresh recovery offer.
+            with patch.object(coordinator, "_replace_installed_versions", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    coordinator.recover_failed_replacement(continuation)
+            self.assertTrue(all(entry.state is ReplacementState.ROLLED_BACK for entry in self.journal().entries))
+            self.assertEqual(coordinator.abandon().code, "HELD_LIFECYCLE_CANNOT_BE_ABANDONED")
+            sessions[0] = SESSION_B
+            recovered = coordinator.recover_interrupted_replacements()
+            self.assertEqual(recovered.code, "REPLACEMENT_RECOVERED_AFTER_INTERRUPTION")
+            restore = coordinator.replacement_recovery_offer()
+            self.assertFalse(restore.continue_install)
+            self.assertEqual(coordinator.recover_failed_replacement(restore).code, "REPLACEMENT_HELD_RESTORED")
+            continuation = coordinator.replacement_recovery_offer()
+
+            self.backend.fail_swap.clear()
+            staged = coordinator.recover_failed_replacement(continuation)
+            self.assertEqual(staged.outcome, "awaiting_restart", staged)
+            self.assertEqual(staged.transaction.transaction_id, initial.transaction.transaction_id)
+            self.assertFalse(staged.transaction.activation_hold_released)
+            self.assertEqual(self.policy.policy, AddonUpdatePolicy.NEVER_CHECK)
+            self.assertEqual(coordinator.resume_after_restart().code, "SAME_SESSION")
+            self.assertEqual(configured, [])
+
+            sessions[0] = terminal_session
+
+            def startup():
+                return frozen_install.run_frozen_install_startup(
+                    bm020_status=StartupStatus(StartupClassification.NO_TRANSACTION),
+                    store=self.store, artifact_store=self.artifacts, policy_backend=self.policy,
+                    installer=self.backend, registry_backend=coordinator.registry_backend,
+                    manifest_loader=lambda _: self.manifest, session_id_provider=lambda: sessions[0],
+                    configuration_runner=configure)
+
+            self.policy.fail_after = len(self.policy.calls)
+            with patch.object(frozen_install, "default_frozen_install_root", return_value=self.store.root):
+                self.assertEqual(startup().code, "UPDATE_POLICY_RESTORE_FAILED")
+                self.assertEqual(self.store.inspect().phase, FrozenInstallPhase.FINALIZING)
+                self.assertEqual(self.policy.policy, AddonUpdatePolicy.NEVER_CHECK)
+                self.assertIsNotNone(self.journal())
+                self.policy.fail_after = None
+                finished = startup()
+            self.assertEqual(finished.outcome, "complete", finished)
+        self.assertEqual(len(configured), 1)
+        self.assertTrue(self.backend.installed[APP].enabled)
+        self.assertEqual(self.versions(DEP, APP), {DEP: "1.0.0", APP: "1.0.0"})
+        self.assertCommitted()
+        self.assertIsNone(coordinator.replacement_recovery_offer())
+
     def test_finalization_fence_requires_a_fresh_barrier_on_retry(self):
         self.install_old(dep="0.5.0", app="2.0.0")
         store_type = frozen_install.FrozenInstallStore
@@ -754,6 +868,21 @@ class StatusRecoveryUiTests(unittest.TestCase):
         self.assertEqual(pages[2].body, STRINGS[recovery_view.S_HELD_CONFIRM])
         self.assertEqual(pages[2].focus, 202)
         self.assertEqual(calls, [])
+
+    def test_continue_saved_install_requires_its_own_confirmation(self):
+        offer = replace(self.OFFER, held_ids=(HELD,), status_code="REPLACEMENT_HELD_RESTORED",
+                        items=tuple(replace(item, restored=True) for item in self.OFFER.items))
+        script = ['recover', 'recover', 'cancel', 'cancel']
+        pages, calls, _ = self.run_ui(script, offer=offer)
+        self.assertIn(STRINGS[recovery_view.S_CONTINUE_HINT], pages[0].body)
+        self.assertIn(STRINGS[recovery_view.S_CONTINUE_REVIEW], pages[1].body)
+        self.assertEqual(pages[2].body, STRINGS[recovery_view.S_CONTINUE_CONFIRM])
+        self.assertEqual(pages[2].focus, 202)
+        self.assertEqual(calls, [])
+        _, calls, dialog = self.run_ui(['recover', 'recover', 'confirm', 'cancel'], offer=offer,
+                                       outcome=RecoveryOutcome.RESTART_REQUIRED)
+        self.assertEqual(calls, [offer])
+        self.assertIn(STRINGS[recovery_view.RESULT_TEXT[RecoveryOutcome.RESTART_REQUIRED]], dialog.ok_calls[0])
 
     def test_back_at_the_review_changes_nothing(self):
         for dismissal in ('cancel', -1):

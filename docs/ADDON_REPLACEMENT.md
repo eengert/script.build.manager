@@ -182,8 +182,8 @@ Until now only an internal `abandon` could finish a replacement that failed, and
 **Build Status** now shows **Recover** (Recover / Check Again / Back; initial focus stays on Check Again) when a
 recovery is on offer, with one line of explanation on the page. It is offered only when the durable transaction needs
 attention, a replacement is part of why (a replacement failure status, or an uncommitted replacement journal of that
-transaction), and nothing forbids an ordinary abandon: no skin approval protocol, no durable publication ownership, no
-unreleased activation hold. Reading the offer takes no lock and creates nothing.
+transaction), and there is no skin approval protocol or durable publication owner. An unreleased activation hold
+requires the guarded continuation described below. Reading the offer takes no lock and creates nothing.
 
 Choosing Recover opens a review (Back focused first) that says what will be restored and what may remain:
 
@@ -203,6 +203,15 @@ the transaction stays open and Recover can be chosen again. If Kodi's active ski
 in place, and the review (and the result) tell the person to restart Kodi. The result is one of: restored; versions back but the update setting not restored; some add-ons
 not put back (evidence kept); put back except an add-on a hold still keeps disabled; changed since the offer; failed.
 No file is edited and no internal API is called by the person.
+
+### Recovery with an activation hold
+
+For a replacement failure during software staging, **Restore** can put the previous versions back while the
+transaction, activation hold, updater quarantine, and journal stay in place. Then **Recover** offers
+**Continue Saved Install** with its own confirmation. Build Manager checks the exact saved source, restored versions,
+and disabled held add-ons before staging the saved software again. A complete Kodi restart runs the existing registry,
+configuration, and private-resource checks before final activation and updater-policy restoration. A restart during
+restaging returns to guarded replacement recovery. Ordinary abandon remains unavailable while the hold is active.
 
 ## Limits
 

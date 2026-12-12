@@ -2321,7 +2321,7 @@ class FrozenInstallTest(unittest.TestCase):
                          ["_finalize", "_finish_replacement_finalization", "abandon"])
         self.assertEqual(
             sorted(calls.get("verify_quarantined", [])),
-            ["ensure_frozen_install_guard", "install", "recover_failed_replacement",
+            ["_claim_held_replacement_retry", "ensure_frozen_install_guard", "install", "recover_failed_replacement",
              "resume_after_restart", "retry_held_quiescence", "run_frozen_install_startup"],
         )
 

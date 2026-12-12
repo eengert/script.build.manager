@@ -19,6 +19,7 @@ class RecoveryOutcome(str, Enum):
     DEFERRED = "deferred"                         # put back, except an add-on a hold still keeps disabled
     NOT_AVAILABLE = "not_available"               # the transaction changed since the offer; nothing was done
     HELD_RESTORED = "held_restored"              # versions back; hold and updater quarantine remain
+    RESTART_REQUIRED = "restart_required"
     FAILED = "failed"                             # anything else; nothing is discarded that could still be needed
 
 S_RECOVER = 33051                 # action on Build Status
@@ -35,6 +36,10 @@ S_STATUS_HINT = 33066             # one line on the Build Status page
 S_RESTART_SKIN = 33068            # Kodi's own skin is among the add-ons: restart Kodi after restoring it
 S_HELD_POLICY = 33069
 S_HELD_CONFIRM = 33070
+S_CONTINUE = 33072
+S_CONTINUE_REVIEW = 33073
+S_CONTINUE_CONFIRM = 33074
+S_CONTINUE_HINT = 33076
 S_MORE_ITEMS = 32494              # "…and %d more"
 S_BACK = 32113
 
@@ -46,10 +51,11 @@ RESULT_TEXT = {
     RecoveryOutcome.NOT_AVAILABLE: 33064,
     RecoveryOutcome.FAILED: 33065,
     RecoveryOutcome.HELD_RESTORED: 33071,
+    RecoveryOutcome.RESTART_REQUIRED: 33075,
 }
 RECOVERY_TEXT_IDS = frozenset(
     [S_RECOVER, S_TITLE, S_INTRO, S_WILL_RESTORE, S_ALREADY_BACK, S_NOTHING_TO_PUT_BACK, S_POLICY_LINE,
-     S_NOT_UNDONE, S_CONFIRM_BODY, S_HELD_POLICY, S_HELD_CONFIRM, S_RESTORE, S_STATUS_HINT, S_RESTART_SKIN, S_MORE_ITEMS, S_BACK] + list(RESULT_TEXT.values()))
+     S_CONTINUE_REVIEW, S_NOT_UNDONE, S_CONFIRM_BODY, S_HELD_POLICY, S_HELD_CONFIRM, S_RESTORE, S_STATUS_HINT, S_RESTART_SKIN, S_MORE_ITEMS, S_BACK] + list(RESULT_TEXT.values()))
 MAX_LISTED = 12
 
 
@@ -77,6 +83,8 @@ def _listable(item):
 
 def review_lines(offer):
     """What the review page lists, in order: the intent, each add-on, the update setting, and what is not undone."""
+    if getattr(offer, "continue_install", False):
+        return (Line(S_CONTINUE_REVIEW), Line(S_HELD_POLICY))
     lines = [Line(S_INTRO)]
     items = tuple(offer.items)
     if not items:

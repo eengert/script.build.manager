@@ -22,6 +22,7 @@ if TYPE_CHECKING:               # the heavy installer is imported only when a co
 _CODE_OUTCOME = {
     "UPDATE_POLICY_RESTORE_FAILED": RecoveryOutcome.POLICY_NOT_RESTORED,
     "REPLACEMENT_ROLLBACK_INCOMPLETE": RecoveryOutcome.INCOMPLETE,
+    "REPLACEMENT_HELD_RETRY_FAILED": RecoveryOutcome.FAILED,
     "REPLACEMENT_ACTIVATION_DEFERRED": RecoveryOutcome.DEFERRED,
     "REPLACEMENT_HELD_RESTORED": RecoveryOutcome.HELD_RESTORED,
     "REPLACEMENT_RECOVERY_NOT_AVAILABLE": RecoveryOutcome.NOT_AVAILABLE,
@@ -56,6 +57,8 @@ class ReplacementRecovery:
             return RecoveryOutcome.FAILED
         if getattr(result, "outcome", "") == "complete":
             return RecoveryOutcome.RESTORED
+        if getattr(result, "outcome", "") == "awaiting_restart":
+            return RecoveryOutcome.RESTART_REQUIRED
         return _CODE_OUTCOME.get(getattr(result, "code", ""), RecoveryOutcome.FAILED)
 
 
@@ -70,8 +73,10 @@ def runtime_replacement_recovery() -> ReplacementRecovery:
         from resources.lib.frozen_install import (
             FrozenInstallCoordinator, FrozenInstallStore, KodiRuntimeFrozenArtifactBackend,
             _default_policy_backend, default_frozen_install_root)
+        from resources.lib.restart_coordinator import RestartCoordinator
         return FrozenInstallCoordinator(
             store=FrozenInstallStore(),
             artifact_store=ArtifactStore(default_frozen_install_root() / "frozen-artifacts"),
-            policy_backend=_default_policy_backend(), installer=KodiRuntimeFrozenArtifactBackend())
+            policy_backend=_default_policy_backend(), installer=KodiRuntimeFrozenArtifactBackend(),
+            configuration_runner=RestartCoordinator().reconcile)
     return ReplacementRecovery(coordinator, offer_reader)

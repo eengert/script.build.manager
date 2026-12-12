@@ -192,3 +192,10 @@ while retaining the transaction and journal. A restore may have to leave
 some add-ons disabled because enabling them would also enable held
 dependencies. The existing activation-hold and abandon rules still govern the
 lifecycle.
+
+After restoration, Build Status offers **Recover → Continue Saved Install**.
+The confirmation binds the same transaction and reviewed software. Build
+Manager checks the restored versions and stages the saved versions with the
+hold and updater quarantine in force. A full Kodi restart then runs the usual
+registry and private-resource checks before allowing activation and final
+updater-policy restoration.

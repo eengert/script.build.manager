@@ -1714,5 +1714,25 @@ msgid "Restore the previous versions and keep the activation hold and updater pr
 msgstr ""
 
 msgctxt "#33071"
-msgid "Previous versions were restored. The build still needs attention, and activation and updater protections remain in place."
+msgid "Previous versions were restored. Choose Recover again to continue the saved install with activation and updater protections in place."
+msgstr ""
+
+msgctxt "#33072"
+msgid "Continue Saved Install"
+msgstr ""
+
+msgctxt "#33073"
+msgid "Retry the saved software versions. After Kodi restarts, Build Manager will continue configuration and verify the build before restoring the updater setting."
+msgstr ""
+
+msgctxt "#33074"
+msgid "Retry the saved install with the activation hold in place?"
+msgstr ""
+
+msgctxt "#33075"
+msgid "Saved software is ready. Restart Kodi completely to continue the install."
+msgstr ""
+
+msgctxt "#33076"
+msgid "Previous versions are restored. Choose Recover to continue the saved install."
 msgstr ""

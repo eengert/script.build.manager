@@ -146,7 +146,8 @@ class NativeDialogs:
         while True:
             body = self.status_body(model)
             if offer is not None:
-                body = body + '\n\n' + self.text(recovery.S_STATUS_HINT)
+                hint = recovery.S_CONTINUE_HINT if getattr(offer, 'continue_install', False) else recovery.S_STATUS_HINT
+                body = body + '\n\n' + self.text(hint)
             action = self.create_dialogs.status(body, recover=offer is not None)
             self.settle(200)
             if action == 'recover' and offer is not None:
@@ -186,18 +187,25 @@ class NativeDialogs:
             self._present_ok(self.text(recovery.S_TITLE),
                              self.text(recovery.RESULT_TEXT[recovery.RecoveryOutcome.FAILED]))
             return
+        continuing = getattr(offer, 'continue_install', False)
+        action_id = recovery.S_CONTINUE if continuing else recovery.S_RESTORE
+        title_id = recovery.S_CONTINUE if continuing else recovery.S_TITLE
         action, _focus = self.information(
-            self.text(recovery.S_TITLE), body,
-            (('recover', self.text(recovery.S_RESTORE)), ('cancel', self.text(recovery.S_BACK))), focus=202)
+            self.text(title_id), body,
+            (('recover', self.text(action_id)), ('cancel', self.text(recovery.S_BACK))), focus=202)
         if action != 'recover':
             return
-        confirmation = recovery.S_HELD_CONFIRM if getattr(offer, 'held', False) else recovery.S_CONFIRM_BODY
+        confirmation = recovery.S_CONFIRM_BODY
+        if continuing:
+            confirmation = recovery.S_CONTINUE_CONFIRM
+        elif getattr(offer, 'held', False):
+            confirmation = recovery.S_HELD_CONFIRM
         confirmed = self.create_dialogs.confirmation(
-            self.text(confirmation), title_id=recovery.S_TITLE, affirmative_id=recovery.S_RESTORE)
+            self.text(confirmation), title_id=title_id, affirmative_id=action_id)
         self.settle(200)
         if confirmed is not True:
             return
-        previous, self._operation_title = self._operation_title, recovery.S_TITLE
+        previous, self._operation_title = self._operation_title, title_id
         try:
             service = self.recovery_provider()
             outcome = self.execute_install(lambda: service.recover(offer))
@@ -207,7 +215,7 @@ class NativeDialogs:
             self._operation_title = previous
         if not isinstance(outcome, recovery.RecoveryOutcome):
             outcome = recovery.RecoveryOutcome.FAILED
-        self._present_ok(self.text(recovery.S_TITLE), self.text(recovery.RESULT_TEXT[outcome]))
+        self._present_ok(self.text(title_id), self.text(recovery.RESULT_TEXT[outcome]))
 
     # -- Review Changes (read-only) -------------------------------------------------------
 

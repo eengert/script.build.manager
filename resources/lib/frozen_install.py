@@ -1015,7 +1015,8 @@ class FrozenInstallStore:
     def _write_unlocked(self, transaction: FrozenInstallTransaction) -> None:
         replacement_fence = transaction.phase is FrozenInstallPhase.FINALIZING or (
             transaction.phase is FrozenInstallPhase.COMPLETE and transaction.status_code == "REPLACEMENT_FINALIZED")
-        sync = self._fsync_directory_strict if replacement_fence else self._fsync_directory
+        strict = replacement_fence or transaction.status_code == "REPLACEMENT_HELD_RETRY_RUNNING"
+        sync = self._fsync_directory_strict if strict else self._fsync_directory
         write_lifecycle_record(self.transaction_path, transaction.to_dict(), self._read_unlocked, sync)
 
     def _fsync_directory_strict(self) -> None:
@@ -2968,6 +2969,10 @@ class ReplacementRecoveryOffer:
     def held(self) -> bool:
         return bool(self.held_ids)
 
+    @property
+    def continue_install(self) -> bool:
+        return self.held and self.status_code == "REPLACEMENT_HELD_RESTORED"
+
 
 def recovery_offer_for(transaction, journal) -> Optional[ReplacementRecoveryOffer]:
     """The recovery on offer for ``transaction``, or ``None``. A pure decision: it reads, it never writes.
@@ -2977,7 +2982,7 @@ def recovery_offer_for(transaction, journal) -> Optional[ReplacementRecoveryOffe
     replaced and not yet committed (a later configuration or validation failure leaves exactly that). Nothing else
     may forbid an ordinary abandon: no skin approval protocol, no publication ownership, no unreleased activation
     hold. A transaction's own unreleased hold can instead offer software restoration while retaining
-    the owner, hold and updater quarantine.
+    the owner, hold and updater quarantine. Once restored, the offer continues the same saved install.
     """
     if (transaction is None or transaction.phase is not FrozenInstallPhase.NEEDS_ATTENTION
             or transaction.skin_approval is not None):
@@ -2987,7 +2992,8 @@ def recovery_offer_for(transaction, journal) -> Optional[ReplacementRecoveryOffe
                  or not transaction.updater_guard_required
                  or transaction.status_code not in {
                     "REPLACEMENT_FAILED_ROLLED_BACK", "REPLACEMENT_ROLLBACK_INCOMPLETE",
-                    "REPLACEMENT_ACTIVATION_DEFERRED"}):
+                    "REPLACEMENT_ACTIVATION_DEFERRED", "REPLACEMENT_RECOVERED_AFTER_INTERRUPTION",
+                    "REPLACEMENT_HELD_RESTORED", "REPLACEMENT_HELD_RETRY_FAILED"}):
         return None
     items = ()
     if journal is not None:
@@ -3002,6 +3008,9 @@ def recovery_offer_for(transaction, journal) -> Optional[ReplacementRecoveryOffe
                 e.addon_id, e.from_version, e.to_version, e.state is ReplacementState.ROLLED_BACK, e.active_skin)
                 for e in record.entries if e.state is not ReplacementState.COMMITTED)
     if held and (not items or any(item.active_skin for item in items)):
+        return None
+    if transaction.status_code == "REPLACEMENT_HELD_RESTORED" and (
+            not held or not all(item.restored for item in items)):
         return None
     if transaction.status_code not in REPLACEMENT_RECOVERY_CODES and not items:
         return None
@@ -3209,6 +3218,10 @@ class FrozenInstallCoordinator:
         if not items:
             return False
         facts = self._assess_replacements(plan, items)
+        held_retry = getattr(transaction, "status_code", "") == "REPLACEMENT_HELD_RETRY_RUNNING"
+        if held_retry and any(
+                fact.active_skin for fact in facts.values()):
+            raise ReplacementNotPermitted("active skin cannot be replaced during held recovery")
         journal = self.replacement_journal
         record = journal.load()
         if record is not None and record.transaction_id != transaction.transaction_id:
@@ -3218,7 +3231,7 @@ class FrozenInstallCoordinator:
         record = record or ReplacementRecord(transaction.transaction_id)
         for node, rec, target, current in items:
             previous = record.entry(node.addon_id)
-            if previous is not None and previous.state is ReplacementState.ROLLED_BACK:
+            if not held_retry and previous is not None and previous.state is ReplacementState.ROLLED_BACK:
                 try:       # an earlier, undone attempt of this same operation: its kept copy is no longer evidence
                     self.installer.discard_previous(previous, self.rollback_root)
                 except Exception:
@@ -3776,6 +3789,8 @@ class FrozenInstallCoordinator:
         standalone_target=None,
         review=None,
         plan_service=None,
+        _held_replacement_retry=None,
+        _quiescence_owner=None,
     ) -> FrozenInstallResult:
         configuration_runner = self.configuration_runner
         from resources.lib.capture_lifecycle import require_no_capture
@@ -3918,8 +3933,20 @@ class FrozenInstallCoordinator:
             return FrozenInstallResult("needs_attention", transaction=active,
                 code="LEGACY_REPOSITORY_PREPARATION_INCOMPLETE",
                 message="legacy unprepared repository resolution requires explicit recovery; evidence retained")
+        held_retry = _held_replacement_retry is not None
         active_resume = False
-        if active is not None and active.lifecycle_stage in (
+        if held_retry:
+            if (active != _held_replacement_retry or active.status_code != "REPLACEMENT_HELD_RESTORED"
+                    or active.library_target != library_target or active.manifest_path != manifest_path
+                    or active.configuration_manifest_path != configuration_manifest_path
+                    or active.device_profile_id != device_profile_id
+                    or active.build_id != manifest.build_id or active.manifest_fingerprint != manifest.fingerprint()
+                    or active.install_plan_fingerprint != install_plan_fingerprint(manifest, policies)
+                    or active.lifecycle_restart_count >= 3):
+                return FrozenInstallResult("needs_attention", transaction=active,
+                    code="REPLACEMENT_RECOVERY_NOT_AVAILABLE")
+            active_resume = True
+        if active is not None and active.phase is FrozenInstallPhase.AWAITING_RESTART and active.lifecycle_stage in (
                 FrozenLifecycleStage.QUIESCENCE_AWAITING_RESTART,
                 FrozenLifecycleStage.REPLACEMENT_AWAITING_RESTART):
             skipped_active = tuple(
@@ -3932,7 +3959,8 @@ class FrozenInstallCoordinator:
                 and active.configuration_manifest_path == (configuration_manifest_path or manifest_path)
                 and active.library_target == library_target
                 and active.device_profile_id == device_profile_id
-                and active.prior_resolution_fingerprint == prior_fingerprint
+                and (active.prior_resolution_fingerprint == prior_fingerprint
+                     or active == _quiescence_owner)
             ):
                 if session_id == active.originating_kodi_session_id:
                     return FrozenInstallResult(
@@ -4168,7 +4196,11 @@ class FrozenInstallCoordinator:
 
         # D-054: judge every version replacement now, read-only, with the rule the review used.
         try:
-            self._preflight_replacements(resolved_plan, records)
+            candidates = self._preflight_replacements(resolved_plan, records)
+            if held_retry and (hold_ids != active.activation_hold_ids or any(
+                    self.installer.replacement_facts(node.addon_id).active_skin
+                    for node, *_ in candidates)):
+                raise ReplacementNotPermitted("held retry activation scope changed")
         except ReplacementError as exc:
             return FrozenInstallResult(
                 "failed", code=exc.code,
@@ -4256,7 +4288,14 @@ class FrozenInstallCoordinator:
         resolution_manifest = None
         guard = AddonUpdateGuard(self.policy_backend)
         try:
-            if active_resume:
+            if held_retry:
+                try:
+                    transaction = self._claim_held_replacement_retry(transaction, session_id)
+                except Exception:
+                    return FrozenInstallResult("needs_attention", transaction=transaction,
+                        code="REPLACEMENT_RECOVERY_NOT_AVAILABLE",
+                        message="held software retry could not verify its recovery evidence")
+            elif active_resume:
                 # Post-restart continuation: verify only, never write.
                 guard.verify_quarantined()
                 transaction = self.store.transition_expected(
@@ -4431,7 +4470,7 @@ class FrozenInstallCoordinator:
             # boundary before calling any structured-resource initializer.
             # This also covers installers that report disabled after a reload
             # but may have started an extension transiently during discovery.
-            if hold_ids and not active_resume:
+            if hold_ids and (not active_resume or held_retry):
                 return self._await_quiescence_restart(
                     transaction,
                     session_id,
@@ -4491,6 +4530,9 @@ class FrozenInstallCoordinator:
             failure_code = getattr(exc, "code", "") or (
                 f"FROZEN_INSTALL_{type(exc).__name__.upper()}"
             )
+            if (held_retry and failure_code not in {"REPLACEMENT_FAILED_ROLLED_BACK", "REPLACEMENT_ROLLBACK_INCOMPLETE",
+                                             "REPLACEMENT_ACTIVATION_DEFERRED"}):
+                failure_code = "REPLACEMENT_HELD_RETRY_FAILED"
             safe_detail = getattr(exc, "safe_detail", "")
             safe_detail_valid = (
                 isinstance(safe_detail, str)
@@ -5082,6 +5124,7 @@ class FrozenInstallCoordinator:
                     install_policies=transaction.policies,
                     interactive=False,
                     transaction_access=transaction_access,
+                    _quiescence_owner=transaction,
                 )
             if transaction.lifecycle_stage is FrozenLifecycleStage.CONFIGURATION_AWAITING_RESTART:
                 if not self._private_resource_results_verified(bm020_result):
@@ -5253,6 +5296,33 @@ class FrozenInstallCoordinator:
         """
         return recovery_offer_for(self._safe_inspect(), self.replacement_journal)
 
+    def _claim_held_replacement_retry(self, expected, session):
+        with self.store.locked_recovery_access() as store:
+            transaction = store.inspect()
+            offer = recovery_offer_for(transaction, self.replacement_journal)
+            if transaction != expected or offer is None or not offer.continue_install:
+                raise FrozenInstallStateConflict("held retry ownership changed")
+            AddonUpdateGuard(self.policy_backend).verify_quarantined()
+            for addon_id in transaction.activation_hold_ids:
+                addon = self.installer.get_addon_details(addon_id)
+                if addon is not None and addon.enabled is not False:
+                    raise FrozenInstallStateConflict("held add-on became enabled")
+            record = self.replacement_journal.load()
+            for entry in record.entries:
+                addon = self.installer.get_addon_details(entry.addon_id)
+                if addon is None or addon.broken or not versions_equal(addon.version, entry.from_version):
+                    raise FrozenInstallStateConflict("restored replacement version changed")
+            self.replacement_journal._sync()
+            for entry in record.entries:
+                self.installer.discard_previous(entry, self.rollback_root)
+            return store.transition_expected(
+                transaction_id=transaction.transaction_id,
+                expected_phase=FrozenInstallPhase.NEEDS_ATTENTION,
+                new_phase=FrozenInstallPhase.INSTALLING_SOFTWARE,
+                originating_kodi_session_id=session,
+                status_code="REPLACEMENT_HELD_RETRY_RUNNING",
+            )
+
     def recover_failed_replacement(self, offer: ReplacementRecoveryOffer) -> FrozenInstallResult:
         """Restore the reviewed replacements if the transaction and recovery scope still match.
 
@@ -5269,8 +5339,29 @@ class FrozenInstallCoordinator:
         current = self.replacement_recovery_offer()
         if (not isinstance(offer, ReplacementRecoveryOffer) or current is None
                 or current.transaction_id != offer.transaction_id or current.items != offer.items
-                or current.held_ids != offer.held_ids):
+                or current.held_ids != offer.held_ids
+                or current.continue_install != offer.continue_install):
             return not_available
+        if current.continue_install:
+            try:
+                transaction = self.store.inspect()
+                if recovery_offer_for(transaction, self.replacement_journal) != offer:
+                    return not_available
+                from resources.lib.transaction import TransactionStore
+                restart_store = TransactionStore(str(self.store.root))
+                with restart_store.locked_access() as access:
+                    if access.inspect() is not None:
+                        return not_available
+                    manifest = load_transaction_manifest(transaction, self.manifest_loader)
+                    return self.install(
+                        manifest, manifest_path=transaction.manifest_path,
+                        configuration_manifest_path=transaction.configuration_manifest_path,
+                        device_profile_id=transaction.device_profile_id,
+                        library_target=transaction.library_target,
+                        install_policies=transaction.policies, interactive=False,
+                        transaction_access=access, _held_replacement_retry=transaction)
+            except Exception:
+                return not_available
         if current.held:
             try:
                 with self.store.locked_recovery_access() as store:
