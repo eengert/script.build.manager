@@ -71,6 +71,7 @@ class SoftwareAction(str, Enum):
     ENABLE = "enable"
     DISABLE = "disable"
     ACCEPTED_SKIP = "accepted_skip"
+    ACCEPT_INSTALLED = "accept_installed"      # record a compatible version in the applied resolution
     DECISION = "decision"                        # saved package missing; the user chooses
     REPLACE_EXACT = "replace_exact"              # the saved version replaces a different installed one (D-054)
     DIFFERENT_VERSION = "different_version"      # blocked: kept for old evidence; the planner no longer emits it
@@ -84,6 +85,7 @@ class SoftwareAction(str, Enum):
 CHANGE_ACTIONS = frozenset({
     SoftwareAction.INSTALL_EXACT, SoftwareAction.INSTALL_REPOSITORY,
     SoftwareAction.ENABLE, SoftwareAction.DISABLE, SoftwareAction.REPLACE_EXACT,
+    SoftwareAction.ACCEPT_INSTALLED,
 })
 BLOCKING_ACTIONS = frozenset({
     SoftwareAction.DIFFERENT_VERSION, SoftwareAction.BROKEN, SoftwareAction.PACKAGE_MISSING,
@@ -444,6 +446,7 @@ class BuildPlan:
     blockers: Tuple[PlanBlocker, ...] = ()
     gaps: Tuple[CheckGap, ...] = ()
     review: Optional[ReviewIdentity] = None
+    retained_fingerprint: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require(isinstance(self.state, PlanState), "unsupported plan state")
@@ -461,6 +464,8 @@ class BuildPlan:
                  and all(isinstance(g, CheckGap) for g in self.gaps)
                  and len(set(self.gaps)) == len(self.gaps), "unsupported plan gaps")
         _require(self.review is None or isinstance(self.review, ReviewIdentity), "unsupported review")
+        _require(self.retained_fingerprint is None or (isinstance(self.retained_fingerprint, str)
+                 and _SHA256.fullmatch(self.retained_fingerprint)), "unsupported retained software identity")
         for row in self.software:      # a blocked row needs its matching blocker
             code = _ACTION_BLOCKER.get(row.action)
             if code is not None:

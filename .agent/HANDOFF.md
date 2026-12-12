@@ -1,3 +1,9 @@
+# D-055 compatibility-first installation — 2026-12-12
+
+- Baseline `7294da854b6b7e7b39976fac7240c6bd87465162`. Install and Update / Repair retain compatible software and bind the actual versions to the applied resolution. Required exchanges continue through D-054 recovery and holds.
+- Test.app was outside this assignment. Independent review and an authorized native run against Eric's imported build remain open. See the D-055 decision and the project handoff.
+- Final checks passed for 48 targeted regressions and eight host probes. Broader suite limitations and self-review evidence are recorded in `.qualification-evidence/d055-compatibility-20261212/VALIDATION.md`.
+
 # D-054 held recovery completion — 2026-12-12
 
 - Candidate follows `9083f7ea623f1a74ce87fc49cc25a8d0ede84987`. Build Status now offers a confirmed continuation after held replacement restoration.

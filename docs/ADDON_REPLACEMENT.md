@@ -1,12 +1,14 @@
-# Exact-version replacement of installed add-ons (D-054)
+# Required replacement of incompatible installed add-ons (D-055 and D-054)
 
-Until D-054, Install Build and Update / Repair refused every managed add-on whose installed version differed from
-the saved one (`DIFFERENT_VERSION_INSTALLED`, "G6"). Importing a build onto a device that already had other versions
-of TMDb Helper, InfoTagger, jurialmunkey common, Skin Variables or Arctic Fuse 3 was therefore impossible.
+Install Build and Update / Repair keep healthy, compatible installed add-ons. The compatibility check uses the
+selected software's dependency and ABI requirements, the declared add-on type, and version-sensitive configuration
+and private-resource requirements. A retained managed add-on is recorded with its registered version, origin and
+`addon.xml` digest in the applied resolution. The saved build and artifact remain intact.
 
-The saved build is authoritative: an installed add-on whose version differs is replaced by the **exact saved
-package**, whether that is an upgrade or a downgrade. A repository is never consulted and a newer repository
-version is never substituted.
+When software is missing or the selected graph needs a replacement, the saved package supplies the install
+bytes. Repository updates do not trigger replacement. Existing explicit missing-artifact fallback remains available
+under its existing policy. The exchange, rollback, durability and restart procedure below applies to replacements
+required by compatibility.
 
 Owners: `resources/lib/addon_replacement.py` (facts, safety rule, journal, directory swap), the planner
 (`plan.py`, `plan_model.py`, `ui/plan_view.py`) for the review, and `frozen_install.py` for the order of operations,
@@ -14,9 +16,10 @@ quiescence, the restart boundary, verification, rollback and recovery.
 
 ## What the review shows
 
-A differing version is a **`REPLACE_EXACT`** row carrying both versions, for example
+An incompatible installed version with a permitted saved replacement is a **`REPLACE_EXACT`** row carrying both versions, for example
 "Upgrade Skin Variables from version 1.0.0 to the saved version 1.1.0" or "Downgrade ... ". The installed version is
-part of the review identity, so a review is stale if Kodi's version changes before Apply. If the active skin would
+part of the review identity, so a review is stale if Kodi's version changes before Apply. An accepted installed
+version is shown with its actual version. If the active skin would
 be replaced, the review also shows the restart line.
 
 A replacement is **blocked** (reason shown, no Apply, nothing changed) when `assess_replacement` says so. The review

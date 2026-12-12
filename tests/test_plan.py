@@ -17,6 +17,7 @@ from resources.lib.addon_replacement import InstalledDependent, ReplacementFacts
 from resources.lib.artifacts import ArtifactStore
 from resources.lib.frozen import (
     AddonCaptureNode, CaptureStatus, DependencyEdge, FrozenBuildManifest, ProvenanceStatus,
+    InstalledMetadata, InstalledOrigin,
 )
 from resources.lib.frozen_install import FrozenInstalledAddon, FrozenInstallPhase
 from resources.lib.frozen_resolution import (
@@ -257,6 +258,27 @@ class PlanBase(unittest.TestCase):
 # -- what would change -----------------------------------------------------------------------
 
 class PlanContent(PlanBase):
+    def test_compatible_version_review_records_installed_version_and_stales_on_descriptor_change(self):
+        h = self.current(with_private=False)
+        h.kodi.addons[DEMO] = ("5.0.0", True)
+        from resources.lib.addon_zip import validated_root
+        backend = SyntheticBuiltinBackend()
+        backend.get_addon_details = h.details
+        package = make_zip(DEMO, "5.0.0", requires=(DependencyEdge(MODULE),))
+        xml = validated_root(package, DEMO, "5.0.0").xml_bytes
+        backend.platform_metadata[DEMO] = InstalledMetadata(xml, InstalledOrigin.HOME)
+        service = BuildPlanService(h.plan_owners(platform_backend=backend))
+        target = h.plan_target()
+        with h.instrumented():
+            plan = service.preview(target)
+            self.assertEqual(plan.state, PlanState.CHANGES_READY, plan.to_safe_dict())
+            self.assertEqual((self.row(plan, DEMO).action, self.row(plan, DEMO).version),
+                             (SoftwareAction.ACCEPT_INSTALLED, "5.0.0"))
+            self.assertIsNotNone(plan.retained_fingerprint)
+            backend.platform_metadata[DEMO] = InstalledMetadata(xml + b"\n", InstalledOrigin.HOME)
+            self.assertEqual(service.validate(target, plan.review).freshness, ReviewFreshness.STALE)
+        h.assert_untouched()
+
     def test_10_no_drift_is_no_changes(self):
         plan = self.current().plan()
         self.assertEqual(plan.state, PlanState.NO_CHANGES, plan.to_safe_dict())
@@ -1228,7 +1250,7 @@ class Contract(unittest.TestCase):
         from dataclasses import fields
         import resources.lib.plan_model as model
         allowed_text = {"addon_id", "display_name", "version", "installed_version", "skin_id", "current_skin_id",
-                        "checked_at"}
+                        "checked_at", "retained_fingerprint"}
         for cls in (model.SoftwareRow, model.PlanBlocker, model.SkinPlan, model.SettingsPlan,
                     model.PrivatePlan, model.RestartPlan, model.BuildPlan, model.ReviewCheck,
                     model.ReviewIdentity):

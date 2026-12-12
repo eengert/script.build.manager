@@ -1736,3 +1736,7 @@ msgstr ""
 msgctxt "#33076"
 msgid "Previous versions are restored. Choose Recover to continue the saved install."
 msgstr ""
+
+msgctxt "#33077"
+msgid "Keep installed %s and record it as compatible"
+msgstr ""

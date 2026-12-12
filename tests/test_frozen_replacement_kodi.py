@@ -30,6 +30,7 @@ from tests.test_frozen_install import FakePolicy, SESSION_A, SESSION_B, _zip
 from tests.test_frozen_replacement import APP, DEP, OTHER, SKIN
 
 SAVED = "1.0.0"
+INCOMPATIBLE_IMPORT = ("script.module.bm054.unavailable", "1.0.0")
 
 
 class RuntimeBackend(KodiRuntimeFrozenArtifactBackend):
@@ -107,11 +108,11 @@ class KodiBase(unittest.TestCase):
                                                         source="test")
             self.saved[addon_id] = data
         nodes = [
-            AddonCaptureNode(DEP, SAVED, "xbmc.python.module", True, ProvenanceStatus.VERIFIED_REPOSITORY,
+            AddonCaptureNode(DEP, SAVED, "xbmc.python.pluginsource", True, ProvenanceStatus.VERIFIED_REPOSITORY,
                              artifact=metas[DEP]),
             AddonCaptureNode(APP, SAVED, "xbmc.python.pluginsource", True, ProvenanceStatus.VERIFIED_REPOSITORY,
                              artifact=metas[APP], dependency_edges=(DependencyEdge(DEP, "1.0.0", False, (APP,)),)),
-            AddonCaptureNode(SKIN, SAVED, "xbmc.gui.skin", True, ProvenanceStatus.VERIFIED_REPOSITORY,
+            AddonCaptureNode(SKIN, SAVED, "xbmc.python.pluginsource", True, ProvenanceStatus.VERIFIED_REPOSITORY,
                              artifact=metas[SKIN]),
             AddonCaptureNode("xbmc.python", "3.0.1", "system", True, ProvenanceStatus.UNKNOWN, system=True),
         ]
@@ -121,6 +122,9 @@ class KodiBase(unittest.TestCase):
 
     def lay_down(self, addon_id, version, **kwargs):
         requires = {APP: ((DEP, "1.0.0"),)}.get(addon_id, ())
+        if addon_id in (APP, DEP, SKIN) and version != SAVED:
+            # Replacement safety tests need an actual incompatibility under D-055.
+            requires += (INCOMPATIBLE_IMPORT,)
         extract(self.home, addon_id, version, requires=requires, extra={"resources/lib/old_only.py": b"" + (
             ("old %s %s\n" % (addon_id, version)).encode())} | kwargs.get("extra", {}))
         # The add-on's own settings and data (in ``userdata/addon_data``) are never part of a replacement.
@@ -722,7 +726,7 @@ class NativeDependencyTests(KodiBase):
 
         def appears_late(addon_id):
             calls.append(addon_id)
-            if len(calls) == 2:                                    # after the preflight, before the first change
+            if len(calls) == 3:                                    # after selection and preflight, before the first exchange
                 extract(self.home, OTHER, "1.0.0", requires=((DEP, "9.0.0", False, "3.0.0"),))
                 self.kodi.find_addons()
             return real(addon_id)

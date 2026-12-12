@@ -20,6 +20,8 @@ Build Manager is declarative desired-state provisioning/reconciliation. It is no
 
 ## D-003 — Exact frozen artifacts
 
+D-055 revises install-time version selection. This decision remains authoritative for saved artifact integrity and unmodified build content.
+
 Frozen software uses immutable exact ZIP artifacts identified by SHA-256. Installed add-on directories are not repackaged to manufacture missing frozen artifacts.
 
 ## D-004 — Explicit fallback for unavailable exact artifacts
@@ -488,6 +490,8 @@ Not verified: the release gate re-ran only the metadata and repository tests; th
 
 ## D-054 — Exact-version replacement of installed add-ons in Install Build and Update / Repair (2026-12-11; 0.1.8; unreleased)
 
+D-055 revises when an exchange is necessary. The exchange, durability, restart and recovery requirements below still apply when compatibility requires one.
+
 **Blocker.** Eric's native Test.app installation of his imported 58-add-on MacBook build was stopped by `DIFFERENT_VERSION_INSTALLED` (TMDb Helper, InfoTagger, jurialmunkey common, Skin Variables, Arctic Fuse 3). The documented G6 limitation became a product blocker.
 
 **Decision.** The saved build is authoritative: a managed add-on whose installed version differs from the saved one is replaced by the **exact saved package**, upgrade or downgrade, in both Install Build and Update / Repair. A repository version is never substituted and `install_exact` still never replaces anything. Design and limits: `docs/ADDON_REPLACEMENT.md`.
@@ -533,3 +537,12 @@ retry re-establishes both directory barriers even when the old version is
 already live. Build Status can retry restoration under the transaction's own
 software activation hold with the updater quarantined. Ownership, the hold,
 and the recovery journal remain in place after that restore.
+
+## D-055 — Compatibility-first Install and Update / Repair (2026-12-12)
+
+Eric clarified that a saved build's captured versions are recovery inputs. Installed add-ons can be updated normally after applying a build. This supersedes D-003 and D-054 wherever they require replacing otherwise compatible installed software to match a captured version. D-054's replacement, restart and recovery protections still govern required exchanges.
+
+- Keep a healthy installed version when its verified metadata, dependency intervals, selected skin and declared configuration/resource requirements are compatible. Version order alone supplies no reason to replace software. Compatible Kodi-provided components remain in place, including portable copies whose ID also ships with Kodi. Bundle-owned software remains immutable.
+- Install missing add-ons from verified saved artifacts. Use a verified saved package for a required compatible replacement, subject to the existing protections for dependents, platform files, services, restart, activation holds and updater policy. Existing explicit fallback procedures for unavailable artifacts remain available under their existing admission rules. An available repository update supplies no reason to fetch a package.
+- Keep the saved build, captured versions, and artifact identities intact. Record retained managed add-ons with the actual registered version and verified installed descriptor identity in the applied resolution. Update / Repair re-evaluates current compatibility and can accept a subsequent compatible version with the existing review and confirmation. It does not downgrade or upgrade solely to reproduce the original applied or captured version.
+- The December 12 native evidence identified three bundle-only controllers and two scraper IDs with both bundled and portable copies. Their IDs carry no special policy. The same origin, metadata, compatibility, and protection checks apply to every add-on. The offline tests exercise the five version relationships. Native qualification of the revised candidate remains open.

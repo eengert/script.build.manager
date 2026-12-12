@@ -40,6 +40,7 @@ class Recoverability(str, Enum):
 
 class InstallResolution(str, Enum):
     EXACT = "exact"
+    RETAINED = "retained"
     REPOSITORY_CURRENT = "repository_current"
     SKIPPED = "skipped"
 
@@ -401,6 +402,8 @@ class InstallResolutionRecord:
     resolved_version: str = ""
     artifact_sha256: str = ""
     artifact_size: Optional[int] = None
+    installed_metadata_sha256: str = ""
+    installed_origin: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.addon_id, str) or not _ADDON_ID.fullmatch(self.addon_id):
@@ -426,6 +429,13 @@ class InstallResolutionRecord:
                 raise FrozenResolutionError("exact resolution identity is inconsistent")
             if not _SHA256.fullmatch(self.artifact_sha256) or self.artifact_size is None:
                 raise FrozenResolutionError("exact resolution artifact identity is incomplete")
+        elif self.resolution is InstallResolution.RETAINED:
+            if (self.state is not ResolutionState.INSTALLED or not self.resolved_version
+                    or self.repository_id or self.artifact_sha256 or self.artifact_size is not None
+                    or not isinstance(self.installed_metadata_sha256, str)
+                    or not _SHA256.fullmatch(self.installed_metadata_sha256)
+                    or self.installed_origin not in ("home", "application")):
+                raise FrozenResolutionError("retained software identity is incomplete")
         elif self.resolution is InstallResolution.REPOSITORY_CURRENT:
             if not self.repository_id:
                 raise FrozenResolutionError("repository resolution has no repository identity")
@@ -446,6 +456,9 @@ class InstallResolutionRecord:
                 raise FrozenResolutionError("skipped resolution carries install artifact data")
             if self.state is not ResolutionState.SKIPPED:
                 raise FrozenResolutionError("skipped resolution state is inconsistent")
+        if self.resolution is not InstallResolution.RETAINED and (self.installed_metadata_sha256 != ""
+                                                                 or self.installed_origin != ""):
+            raise FrozenResolutionError("unexpected installed metadata identity")
         if self.artifact_size is not None and (
             isinstance(self.artifact_size, bool)
             or not isinstance(self.artifact_size, int)
@@ -454,7 +467,7 @@ class InstallResolutionRecord:
             raise FrozenResolutionError("resolution artifact size is invalid")
 
     def semantic_dict(self) -> dict:
-        return {
+        value = {
             "addon_id": self.addon_id,
             "captured_version": self.captured_version,
             "resolution": self.resolution.value,
@@ -464,6 +477,10 @@ class InstallResolutionRecord:
             "artifact_sha256": self.artifact_sha256 or None,
             "artifact_size": self.artifact_size,
         }
+        if self.resolution is InstallResolution.RETAINED:
+            value["installed_metadata_sha256"] = self.installed_metadata_sha256
+            value["installed_origin"] = self.installed_origin
+        return value
 
     def to_dict(self) -> dict:
         value = self.semantic_dict()
@@ -476,6 +493,8 @@ class InstallResolutionRecord:
             "addon_id", "captured_version", "resolution", "state", "repository_id",
             "resolved_version", "artifact_sha256", "artifact_size", "desired_enabled",
         }
+        if isinstance(value, dict) and value.get("resolution") == InstallResolution.RETAINED.value:
+            expected.update(("installed_metadata_sha256", "installed_origin"))
         if not isinstance(value, dict) or set(value) != expected:
             raise FrozenResolutionError("resolution record fields are unsupported")
         try:
@@ -489,6 +508,8 @@ class InstallResolutionRecord:
                 resolved_version=value["resolved_version"] or "",
                 artifact_sha256=value["artifact_sha256"] or "",
                 artifact_size=value["artifact_size"],
+                installed_metadata_sha256=value.get("installed_metadata_sha256", ""),
+                installed_origin=value.get("installed_origin", ""),
             )
         except (TypeError, ValueError) as exc:
             raise FrozenResolutionError("resolution record contains invalid values") from exc
@@ -547,7 +568,7 @@ def resolved_software_fingerprint(
                 raise FrozenResolutionError("resolution changed captured desired enabled state")
             rows.append({"addon_id": record.addon_id, "state": "intentionally_skipped"})
         else:
-            if not record.resolved_version or not record.artifact_sha256:
+            if not record.resolved_version or not (record.artifact_sha256 or record.installed_metadata_sha256):
                 raise FrozenResolutionError("resolved software identity is incomplete")
             if record.desired_enabled is not node.desired_enabled:
                 raise FrozenResolutionError("resolution changed captured desired enabled state")
@@ -556,12 +577,19 @@ def resolved_software_fingerprint(
                 "state": "installed",
                 "version": record.resolved_version,
                 "enabled": record.desired_enabled,
-                "artifact_sha256": record.artifact_sha256,
+                **_resolved_byte_identity(record),
             })
     return _canonical_digest({
         "source_software_fingerprint": manifest.fingerprint(),
         "addons": rows,
     })
+
+
+def _resolved_byte_identity(record):
+    if record.resolution is InstallResolution.RETAINED:
+        return {"installed_metadata_sha256": record.installed_metadata_sha256,
+                "installed_origin": record.installed_origin}
+    return {"artifact_sha256": record.artifact_sha256}
 
 
 def _resolved_fingerprint_from_records(
@@ -573,14 +601,14 @@ def _resolved_fingerprint_from_records(
         if record.resolution is InstallResolution.SKIPPED:
             rows.append({"addon_id": record.addon_id, "state": "intentionally_skipped"})
             continue
-        if not record.resolved_version or not record.artifact_sha256:
+        if not record.resolved_version or not (record.artifact_sha256 or record.installed_metadata_sha256):
             raise FrozenResolutionError("resolved software identity is incomplete")
         rows.append({
             "addon_id": record.addon_id,
             "state": "installed",
             "version": record.resolved_version,
             "enabled": record.desired_enabled,
-            "artifact_sha256": record.artifact_sha256,
+            **_resolved_byte_identity(record),
         })
     return _canonical_digest({"source_software_fingerprint": source_fingerprint, "addons": rows})
 

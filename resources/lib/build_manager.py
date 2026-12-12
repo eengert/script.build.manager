@@ -870,10 +870,22 @@ class BuildManager:
                 *((desired.skin,) if desired.skin is not None else ()),
                 *(desired.config.managed_settings if desired.config else ()),
                 *(desired.config.private_settings if desired.config else ())))
-            from resources.lib.platform_policy import mutation_targets, reject_platform_mutations, reject_backend_platform_targets
+            from resources.lib.platform_policy import (
+                mutation_targets, preserve_retained_platform_addons, reject_platform_mutations,
+                reject_backend_platform_targets,
+            )
             platform_ids = {n.addon_id for n in library_frozen.addons if n.platform_provided} if library_frozen else set()
             reject_platform_mutations(desired, platform_ids, effective)
             if self._owners.platform_backend is not None:
+                if library_frozen is not None:
+                    from resources.lib.frozen_install import _retained_metadata
+                    retained = {r.addon_id: r for r in request.install_resolutions
+                                if r.resolution is InstallResolution.RETAINED and r.installed_origin == "application"}
+                    nodes = {n.addon_id: n for n in library_frozen.addons}
+                    for aid, record in retained.items():
+                        if _retained_metadata(nodes[aid], self._owners.platform_backend, record) is None:
+                            raise ValueError("retained installed software changed before reconciliation")
+                    desired = preserve_retained_platform_addons(desired, retained.values(), effective)
                 reject_backend_platform_targets(self._owners.platform_backend, mutation_targets(desired, effective))
             private_prepared = None
             if desired.private_overlay is not None:

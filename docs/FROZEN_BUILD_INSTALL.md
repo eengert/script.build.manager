@@ -1,37 +1,36 @@
 # BM-022 Frozen Build Installation
 
-BM-022 installs a complete BM-021B frozen build from its immutable artifact
-store. It is deliberately separate from repository resolution: the manifest
-selects the exact add-on version and SHA-256 artifact, and the installer does
-not ask Kodi to choose a newer repository version.
+BM-022 reconciles a saved build using its immutable artifact store and
+compatible installed software. Under D-055 the manifest's captured version
+and SHA-256 identify the saved artifact used for missing software or a
+required replacement. An available repository update does not trigger either.
 
 ## Safety boundary
 
-The installer accepts only a typed schema-v1 manifest whose capture status is
-`COMPLETE`. Every installed non-system node must have a matching
-artifact-store record, verified ZIP identity, exact version, size, and SHA-256
-digest, even when its incoming dependency edges are optional. An optional
+The installer validates the typed frozen manifest. Each saved package used
+for installation or replacement must have a matching artifact-store record,
+verified ZIP identity, exact version, size, and SHA-256 digest. An optional
 dependency captured as absent is represented by a node with
 `capture_status: missing`, disabled desired state, and no artifact; the
 validator retains that node for graph
 validation but excludes it from the installation order. System dependencies
-remain declarations only. Missing artifacts for installed nodes, malformed
-ZIPs, duplicate nodes, invalid edges, cycles, and an existing wrong-version or
-broken installation fail closed before the next mutation.
+remain declarations only. Missing required software without a usable artifact
+or an explicit fallback, malformed ZIPs, duplicate nodes, invalid edges,
+cycles, and broken installations fail closed before the next mutation.
 
-Capture marks a manifest complete only when these same conditions hold, but
-the installer validates them independently. An optional edge never excuses a
-missing artifact for a node that was installed and included in the captured
-software state.
+Capture still requires exact artifacts for installed managed software to
+mark the saved build complete. Local compatibility and explicit install-time
+fallback do not modify that captured state.
 
 Kodi 21 does not expose a non-interactive exact local-package install API for
 this workflow. BM-022 therefore reuses Build Manager's previously reviewed
 staged-package boundary: extract into a same-filesystem temporary directory,
 validate the add-on identity and version, atomically rename into the Kodi
 add-ons directory, request `UpdateLocalAddons`, and verify the registered
-version and health. Existing exact healthy versions are idempotently reused.
-`install_exact` still never replaces anything. A different installed version is replaced only through the
-reviewed, journalled path of D-054 (`ADDON_REPLACEMENT.md`), always with the exact saved package.
+version and health. Compatible existing versions are retained, and their
+actual registered versions are recorded in the applied resolution.
+Required replacements use the reviewed, journalled D-054 procedure described
+in [Required replacement of incompatible installed add-ons](ADDON_REPLACEMENT.md).
 
 ## Transaction and updater quarantine
 
@@ -47,7 +46,7 @@ original policy, persists the transaction, sets `NEVER_CHECK` once, and reads it
 back. That is the only quarantine write. After a process restart `NEVER_CHECK` is
 only **verified** before BM-020 startup/resume (startup, the quiescence
 continuation, and the held retry all read the setting and never write it) and
-remains active until final exact-state validation completes. Only then is the
+remains active until final validation of the selected versions and state is complete. Only then is the
 original policy restored and the frozen transaction cleared. Explicit abandon
 restores the policy and clears the transaction, but does not pretend to roll
 back installed software.
@@ -73,8 +72,8 @@ command `open -g "/Applications/Kodi Build Manager Test.app" --args -p` →
 identify the portable process → continue with the verify-only resume.
 
 BM-020 remains the owner of the ordinary configuration and restart transaction.
-BM-022 calls the existing Build Manager reconciliation path after the exact
-software graph is installed, records the restart handoff, and permits frozen
+BM-022 calls the existing Build Manager reconciliation path after resolving
+the software graph, records the restart handoff, and permits frozen
 finalization only after a new Kodi session has successfully resumed BM-020.
 
 ## Disposable proof

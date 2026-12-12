@@ -19,7 +19,7 @@ installer would refuse or fail:
   software stage would leave behind;
 * settings, private data, and pending-operation state come from the same
   read-only views Build Status uses;
-* a different installed version is a ``REPLACE_EXACT`` row (D-054): the exact saved package replaces it,
+* an incompatible installed version can be a ``REPLACE_EXACT`` row: the exact saved package replaces it,
   judged by the same ``assess_replacement`` rule the installer applies, so a replacement that would be
   refused (Build Manager itself, a platform add-on, an unmanaged dependent that needs the installed version)
   is ``BLOCKED`` here instead of failing after the updater guard is engaged. A *broken* installation is still
@@ -228,7 +228,7 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _hold_ids(nodes, desired: ResolvedBuild) -> Tuple[str, ...]:
+def _hold_ids(nodes, desired: ResolvedBuild, extra_dependencies=None) -> Tuple[str, ...]:
     """Add-ons the installer holds disabled until pre-activation resources are configured."""
     config = desired.config
     declarations = tuple(
@@ -242,10 +242,12 @@ def _hold_ids(nodes, desired: ResolvedBuild) -> Tuple[str, ...]:
     if not held.issubset(install_ids):
         raise ValueError("pre-activation resource owner is not in the frozen software graph")
     changed = True
+    extra_dependencies = extra_dependencies or {}
     while changed:
         changed = False
         for node in nodes:
-            if node.addon_id not in held and any(edge.addon_id in held for edge in node.dependency_edges):
+            if node.addon_id not in held and (any(edge.addon_id in held for edge in node.dependency_edges)
+                                             or held.intersection(extra_dependencies.get(node.addon_id, ()))):
                 held.add(node.addon_id)
                 changed = True
     return tuple(sorted(held))
@@ -459,7 +461,7 @@ class BuildPlanService:
             return self._unchecked(now, gaps, blockers), material
         actual_map = {addon.addon_id: addon for addon in actual.addons}
 
-        software = self._software(target, desired, frozen, records, actual, actual_map,
+        software = self._software(target, desired, frozen, records, actual, actual_map, effective,
                                   gaps, blockers, material)
         skipped_records = tuple(software.skipped.values())
         try:
@@ -517,6 +519,7 @@ class BuildPlanService:
             state=state, checked_at=now, software=rows, skin=skin, settings=settings,
             private=private, restart=restart,
             blockers=tuple(self._unique_blockers(blockers)), gaps=tuple(gaps),
+            retained_fingerprint=getattr(software, "retained_fingerprint", None),
         )
         material[IdentityComponent.ACTIONS] = plan.identity_material()
         return plan, material
@@ -533,7 +536,7 @@ class BuildPlanService:
 
     # -- software stage -----------------------------------------------------
 
-    def _software(self, target, desired, frozen, records, actual, actual_map,
+    def _software(self, target, desired, frozen, records, actual, actual_map, effective_config,
                   gaps, blockers, material) -> _Software:
         o = self._o
         sw = _Software()
@@ -556,6 +559,16 @@ class BuildPlanService:
             summary = summarize_frozen_recoverability(frozen, o.artifact_store, policies)
             policy_digest = policy_fingerprint(frozen, policies)
             plan_digest = install_plan_fingerprint(frozen, policies)
+            from resources.lib.frozen_install import select_compatible_installed
+            selected = select_compatible_installed(
+                frozen, o.artifact_store, o.platform_backend, prior, desired, effective_config)
+            from resources.lib.frozen_resolution import resolution_fingerprint
+            if callable(getattr(o.platform_backend, "read_installed_metadata", None)):
+                sw.retained_fingerprint = resolution_fingerprint(tuple(selected.values()))
+            newly_retained = {aid for aid, record in selected.items() if prior.get(aid) != record}
+            prior = {aid: record for aid, record in prior.items()
+                     if record.resolution is not InstallResolution.RETAINED}
+            prior.update(selected)
         except Exception as exc:
             self._log_failure("software", exc)
             blockers.append(PlanBlocker(BlockerCode.SOFTWARE_PLAN_INVALID))
@@ -584,7 +597,10 @@ class BuildPlanService:
 
             # 1. which outcome does the plan assume for this add-on?
             kind, version = "", node.version
-            if record is not None and record.resolution is InstallResolution.SKIPPED:
+            if record is not None and record.resolution is InstallResolution.RETAINED:
+                kind, version = "retained", record.resolved_version
+                artifacts.append(["retained", aid, record.installed_origin, record.installed_metadata_sha256])
+            elif record is not None and record.resolution is InstallResolution.SKIPPED:
                 kind = "skip_recorded"
             elif record is not None:
                 kind, version = "recorded", record.resolved_version or node.version
@@ -634,7 +650,7 @@ class BuildPlanService:
                     put(aid, SoftwareAction.ACCEPTED_SKIP, node.version)
                 continue
 
-            # 3. everything else must end at the exact version, enabled as the build says
+            # 3. Each selected version must be healthy and enabled as the build says.
             sw.target_version[aid] = version
             if installed is None:
                 if kind == "repository_chosen":
@@ -659,6 +675,9 @@ class BuildPlanService:
                 put(aid, SoftwareAction.UNAVAILABLE)
             elif detail.broken:
                 block(aid, SoftwareAction.BROKEN, BlockerCode.INSTALLED_ADDON_BROKEN)
+            elif kind == "retained" and (installed.version != version or detail.version != version):
+                gaps.append(CheckGap.SOFTWARE_UNAVAILABLE)
+                put(aid, SoftwareAction.UNAVAILABLE)
             elif installed.version != version:
                 try:
                     facts = o.replacement_facts(aid) if o.replacement_facts is not None else None
@@ -691,6 +710,8 @@ class BuildPlanService:
             elif installed.enabled is not node.desired_enabled:
                 put(aid, SoftwareAction.ENABLE if node.desired_enabled else SoftwareAction.DISABLE,
                     version)
+            elif aid in newly_retained:
+                put(aid, SoftwareAction.ACCEPT_INSTALLED, version)
             else:
                 put(aid, SoftwareAction.CURRENT, version)
 
@@ -737,7 +758,7 @@ class BuildPlanService:
         self._check_choices(desired, frozen, sw, blockers, prior)
         if not blockers or all(b.code in (BlockerCode.OPERATION_PENDING,
                                           BlockerCode.OPERATION_NEEDS_ATTENTION) for b in blockers):
-            self._validate_graph(desired, frozen, policies, sw, blockers, prior)
+            self._validate_graph(desired, frozen, policies, sw, blockers, prior, effective_config)
         material[IdentityComponent.POLICY]["verified_platform"] = getattr(sw, "platform_identity", None)
         return sw
 
@@ -780,14 +801,17 @@ class BuildPlanService:
             except Exception:
                 blockers.append(PlanBlocker(BlockerCode.CHOICE_CONFLICTS_WITH_BUILD, aid, self._name(aid)))
 
-    def _validate_graph(self, desired, frozen, policies, sw: _Software, blockers, records) -> None:
+    def _validate_graph(self, desired, frozen, policies, sw: _Software, blockers, records, effective) -> None:
         """Dependency graph, skip permissions and activation holds, exactly as the installer checks."""
         try:
+            retained = tuple(aid for aid, record in records.items()
+                             if record.resolution is InstallResolution.RETAINED)
             plan = validate_frozen_install_plan(
-                frozen, self._o.artifact_store, policies, skipped=tuple(sorted(sw.skipped)))
+                frozen, self._o.artifact_store, policies, skipped=tuple(sorted(sw.skipped)), retained=retained)
             from resources.lib.frozen_install import verify_platform_requirements, _planned_versions, _repository_required_addon_ids
-            from resources.lib.platform_policy import reject_platform_mutations
+            from resources.lib.platform_policy import preserve_retained_platform_addons, reject_platform_mutations
             reject_platform_mutations(desired, {n.addon_id for n in frozen.addons if n.platform_provided})
+            preserve_retained_platform_addons(desired, records.values(), effective)
             # This is an honest unresolved preview, never execution admission.
             # Structural/exact validation above still runs; unavailable package
             # requirements cannot be asserted until preparation and a new review.
@@ -819,9 +843,11 @@ class BuildPlanService:
             if extra_dependencies:
                 plan = validate_frozen_install_plan(
                     frozen, self._o.artifact_store, policies, skipped=tuple(sorted(skipped)),
-                    extra_dependencies=extra_dependencies)
+                    extra_dependencies=extra_dependencies, retained=retained)
             sw.install_order = tuple(node.addon_id for node in plan.executable_install_order)
-            sw.hold_ids = _hold_ids(plan.install_order, desired)
+            sw.hold_ids = _hold_ids(plan.install_order, desired, plan.execution_dependencies)
+            if any(aid in sw.hold_ids and records[aid].installed_origin == "application" for aid in retained):
+                raise ValueError("retained Kodi-provided software cannot be held")
         except Exception as exc:
             self._log_failure("graph", exc)
             sw.valid = False

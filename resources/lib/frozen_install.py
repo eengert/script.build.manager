@@ -56,13 +56,14 @@ from resources.lib.addon_replacement import (
     ReplacementRecord,
     ReplacementState,
     activation_closure,
+    artifact_abi_floor,
     assess_replacement,
     package_abi_floor,
 )
 from resources.lib.addons import KodiRuntimeAddonBackend, RepositoryPackage
 from resources.lib.artifacts import ArtifactStore, ArtifactValidationError, validate_addon_zip
 from resources.lib.build_library import LibraryInstallTarget, LibraryError
-from resources.lib.kodi_version import versions_equal
+from resources.lib.kodi_version import meets_version, versions_equal
 from resources.lib.build_manager import ActionFailureDiagnostic, ReconcileRequest
 from resources.lib.failure_diagnostics import emit
 from resources.lib.skin import SkinFailureCode
@@ -84,7 +85,7 @@ from resources.lib.frozen import (
     _builtin_version_satisfies,
     _open_canonical_directory,
 )
-from resources.lib.dependencies import _is_system_dependency, _strict_version_satisfies
+from resources.lib.dependencies import _dependency_version_satisfies, _is_system_dependency, _strict_version_satisfies
 from resources.lib.frozen_resolution import (
     FrozenBuildRecoverabilitySummary,
     FrozenInstallResolutionManifest,
@@ -1131,6 +1132,7 @@ class FrozenManifestPlan:
     nodes: Mapping[str, AddonCaptureNode]
     install_order: Tuple[AddonCaptureNode, ...]
     artifact_dependencies: Optional[Mapping[str, Tuple[DependencyEdge, ...]]] = None
+    execution_dependencies: Optional[Mapping[str, Tuple[str, ...]]] = None
 
     @property
     def executable_install_order(self) -> Tuple[AddonCaptureNode, ...]:
@@ -1152,6 +1154,7 @@ def _validate_frozen_manifest_core(
     recoverable_gaps: frozenset = frozenset(),
     skipped: frozenset = frozenset(),
     repository_dependencies: Optional[Mapping[str, Tuple[str, ...]]] = None,
+    dependency_overrides: frozenset = frozenset(),
 ) -> FrozenManifestPlan:
     """Validate graph/artifacts, allowing only caller-proven install gaps."""
     if not isinstance(manifest, FrozenBuildManifest):
@@ -1267,6 +1270,8 @@ def _validate_frozen_manifest_core(
     edges: Dict[str, set] = {addon_id: set() for addon_id in install_nodes}
     reverse: Dict[str, set] = {addon_id: set() for addon_id in edges}
     for node in install_nodes.values():
+        if node.addon_id in dependency_overrides:
+            continue  # The saved graph was validated above; execution uses the installed descriptor.
         for edge in node.dependency_edges:
             if edge.addon_id not in nodes:
                 if edge.optional:
@@ -1314,7 +1319,8 @@ def _validate_frozen_manifest_core(
                 ready.sort()
     if len(order) != len(edges):
         raise FrozenInstallValidationError("frozen dependency graph contains a cycle")
-    return FrozenManifestPlan(manifest, nodes, tuple(order), MappingProxyType(artifact_dependencies))
+    return FrozenManifestPlan(manifest, nodes, tuple(order), MappingProxyType(artifact_dependencies),
+                              MappingProxyType(dict(repository_dependencies or {})))
 
 
 @dataclass(frozen=True)
@@ -1341,6 +1347,10 @@ class RecoverableFrozenInstallPlan:
     def executable_install_order(self) -> Tuple[AddonCaptureNode, ...]:
         return self.strict_plan.executable_install_order
 
+    @property
+    def execution_dependencies(self):
+        return self.strict_plan.execution_dependencies
+
 
 def validate_frozen_install_plan(
     manifest: FrozenBuildManifest,
@@ -1349,6 +1359,7 @@ def validate_frozen_install_plan(
     *,
     skipped: Sequence[str] = (),
     extra_dependencies: Optional[Mapping[str, Tuple[str, ...]]] = None,
+    retained: Sequence[str] = (),
 ) -> RecoverableFrozenInstallPlan:
     """Validate exact artifacts plus explicit, safe install-time recoveries.
 
@@ -1377,7 +1388,7 @@ def validate_frozen_install_plan(
             )
     blocking = [
         row.addon_id for row in summary.addons
-        if row.recoverability is Recoverability.BLOCKING_UNRECOVERABLE
+        if row.recoverability is Recoverability.BLOCKING_UNRECOVERABLE and row.addon_id not in retained
     ]
     if blocking:
         raise FrozenInstallValidationError(
@@ -1392,18 +1403,20 @@ def validate_frozen_install_plan(
     for addon_id in allowed_gaps:
         row = rows[addon_id]
         policy = effective_policy(addon_id, effective)
-        if row.repository_known and policy.repository_fallback_allowed:
+        if row.addon_id not in retained and row.repository_known and policy.repository_fallback_allowed:
             trusted_repo_dependencies[addon_id] = (row.repository_id,)
     for addon_id, dependency_ids in (extra_dependencies or {}).items():
         trusted_repo_dependencies[addon_id] = tuple(sorted(set(
             trusted_repo_dependencies.get(addon_id, ()) + tuple(dependency_ids)
         )))
+    overrides = {"dependency_overrides": frozenset(retained).intersection(extra_dependencies or ())} if retained else {}
     strict_plan = _validate_frozen_manifest_core(
         manifest,
         store,
         recoverable_gaps=allowed_gaps,
         skipped=frozenset(skipped),
         repository_dependencies=trusted_repo_dependencies,
+        **overrides,
     )
     actions = []
     for node in strict_plan.install_order:
@@ -1542,7 +1555,8 @@ def stored_repository_dependencies(
     )
 
 
-def _check_terminal_record(addon_id, record, node, row, policies, *, allow_uninstalled=False):
+def _check_terminal_record(addon_id, record, node, row, policies, *, allow_uninstalled=False,
+                           allow_missing_exact=False):
     """Rules a terminal resolution record must satisfy before it is trusted.
 
     Shared by restart restoration and prior-outcome reuse so the two cannot drift.
@@ -1551,7 +1565,7 @@ def _check_terminal_record(addon_id, record, node, row, policies, *, allow_unins
         raise FrozenInstallValidationError("durable resolution changed captured version")
     if record.resolution is InstallResolution.EXACT:
         if (
-            not row.exact_artifact_available
+            (not row.exact_artifact_available and not allow_missing_exact)
             or node.artifact is None
             or record.resolved_version != node.version
             or record.artifact_sha256 != node.artifact.sha256
@@ -1620,6 +1634,182 @@ def _admission_dependency_edges(xml_bytes, addon_id):
     interfaces with a backwards-compatible lower ABI bound.
     """
     return _parse_dependency_edges(xml_bytes, addon_id)
+
+
+@dataclass(frozen=True)
+class _CompatibilityMetadata:
+    version: str
+    abi: str
+    imports: tuple
+    edges: tuple
+
+
+def _compatibility_metadata(node, version, xml):
+    from xml.etree import ElementTree
+
+    abi = artifact_abi_floor(xml)
+    root = ElementTree.fromstring(xml)
+    declared_version = root.get("version", "")
+    _check_addon_xml_identity(xml, node.addon_id, declared_version)
+    if not version or not declared_version or not versions_equal(version, declared_version):
+        raise FrozenInstallValidationError("registered version differs from its descriptor")
+    if node.addon_type not in _declared_extension_points(xml, node.addon_id):
+        raise FrozenInstallValidationError("software declares a different add-on type")
+    edges = _admission_dependency_edges(xml, node.addon_id)
+    imports = tuple((item.get("addon"), item.get("minversion", ""), item.get("version", ""))
+                    for item in root.findall("./requires/import")
+                    if item.get("optional", "false").lower() != "true")
+    # Older Kodi descriptors omit minversion. Kodi treats it as 0.0.0.
+    meets_version(version, abi, "", abi)
+    return _CompatibilityMetadata(version, abi, imports, edges)
+
+
+def _retained_metadata(node, backend, record=None):
+    current = backend.get_addon_details(node.addon_id)
+    if current is None or current.broken or current.addon_id != node.addon_id:
+        return None
+    metadata = backend.read_installed_metadata(node.addon_id)
+    if not isinstance(metadata, InstalledMetadata) or not isinstance(metadata.origin, InstalledOrigin):
+        return None
+    info = _compatibility_metadata(node, current.version, metadata.xml_bytes)
+    digest = hashlib.sha256(metadata.xml_bytes).hexdigest()
+    if record is not None and (record.resolved_version != info.version
+                               or record.installed_metadata_sha256 != digest
+                               or record.installed_origin != metadata.origin.value):
+        raise FrozenInstallValidationError("retained software changed after selection")
+    if metadata.origin is InstalledOrigin.APPLICATION and current.enabled is not node.desired_enabled:
+        raise FrozenInstallValidationError("Kodi-provided software has an incompatible activation state")
+    return info, digest, metadata.origin
+
+
+def _saved_compatibility_metadata(node, store, record):
+    from resources.lib.addon_zip import validated_root
+
+    if record is None:
+        if node.artifact is None:
+            return None
+        digest, version, size = node.artifact.sha256, node.version, node.artifact.size
+    else:
+        digest, version, size = record.artifact_sha256, record.resolved_version, record.artifact_size
+    if not digest:
+        return None
+    if not store.artifact_path(digest).exists():
+        return None
+    data = store.read_bytes(digest)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise FrozenInstallValidationError("compatibility candidate artifact identity changed")
+    return _compatibility_metadata(node, version, validated_root(data, node.addon_id, version).xml_bytes)
+
+
+def _retained_configuration_compatible(desired, effective, aid, version):
+    if desired is None or desired.config is None:
+        return True
+    from resources.lib.af3 import AF3_SKIN_ID, AF3PolicyError, validate_configuration_version
+    from resources.lib.private_overlay import PrivateOverlayError, validate_private_overlay_resolution_compatibility
+    try:
+        if aid == AF3_SKIN_ID:
+            validate_configuration_version(effective, {aid: version}, desired.config.private_settings)
+        validate_private_overlay_resolution_compatibility(
+            {aid: version}, desired.config.private_settings, desired.config.structured_private_resources)
+    except (AF3PolicyError, PrivateOverlayError, ValueError):
+        return False
+    return True
+
+
+def select_compatible_installed(manifest, store, backend, prior, desired=None, effective=None):
+    """Prefer the installed graph, switching to saved artifacts only to resolve a conflict."""
+    if not callable(getattr(backend, "read_installed_metadata", None)):
+        return {}
+    nodes = {n.addon_id: n for n in manifest.addons
+             if not n.system and not n.is_absent_optional_dependency}
+    retained = {}
+    for aid, node in sorted(nodes.items()):
+        record = prior.get(aid)
+        if node.platform_provided or (record and record.resolution is InstallResolution.SKIPPED):
+            continue
+        current = backend.get_addon_details(aid)
+        fallback_version = record.resolved_version if record else node.version
+        if current is None or current.broken:
+            continue
+        if (current.version == fallback_version and not isinstance(backend, KodiRuntimeFrozenArtifactBackend)
+                and (not record or record.resolution is not InstallResolution.RETAINED)):
+            continue
+        evidence = _retained_metadata(node, backend)
+        if evidence is None:
+            if isinstance(backend, KodiRuntimeFrozenArtifactBackend):
+                raise FrozenInstallValidationError("installed compatibility metadata is unavailable")
+            continue
+        info, digest, origin = evidence
+        if (info.version == node.version
+                or _retained_configuration_compatible(desired, effective, aid, info.version)):
+            retained[aid] = (info, InstallResolutionRecord(
+                aid, node.version, InstallResolution.RETAINED, ResolutionState.INSTALLED,
+                desired_enabled=node.desired_enabled, resolved_version=info.version,
+                installed_metadata_sha256=digest, installed_origin=origin.value))
+    if not retained:
+        return {}
+
+    saved = {}
+    def saved_info(aid):
+        if aid not in saved:
+            node = nodes[aid]
+            record = prior.get(aid)
+            if record and record.resolution is InstallResolution.SKIPPED:
+                saved[aid] = None
+            elif node.platform_provided:
+                evidence = _retained_metadata(node, backend)
+                saved[aid] = evidence[0] if evidence else None
+            else:
+                saved[aid] = _saved_compatibility_metadata(
+                    node, store, None if record and record.resolution is InstallResolution.RETAINED else record)
+        return saved[aid]
+
+    def conflict(selected):
+        for aid, node in sorted(nodes.items()):
+            if (aid not in selected and not node.platform_provided
+                    and (aid not in prior or prior[aid].resolution is not InstallResolution.REPOSITORY_CURRENT)
+                    and not any(not edge.optional and edge.addon_id in selected for edge in node.dependency_edges)):
+                continue
+            current = retained[aid][0] if aid in selected else saved_info(aid)
+            if current is None:
+                continue
+            for child, minimum, interface in current.imports:
+                if _is_system_dependency(child) or (aid not in selected and child not in selected):
+                    continue
+                target = (retained[child][0] if child in selected
+                          else saved_info(child) if child in nodes else None)
+                if (target is None or not _dependency_version_satisfies(target.version, interface)
+                        or not meets_version(target.version, target.abi, minimum, interface)):
+                    return tuple(candidate for candidate in (child, aid) if candidate in selected)
+        return ()
+
+    # Breadth first, so the first compatible solution changes the fewest installed versions.
+    from collections import deque
+    initial = frozenset(retained)
+    queue = deque([initial])
+    visited = {initial}
+    exchange_refusals = {}
+    while queue:
+        selected = queue.popleft()
+        failed = conflict(selected)
+        if not failed:
+            return {aid: retained[aid][1] for aid in sorted(selected)}
+        for aid in failed:
+            candidate = selected - {aid}
+            if aid not in exchange_refusals:
+                package = saved_info(aid)
+                facts = backend.replacement_facts(aid) if package is not None else None
+                exchange_refusals[aid] = (assess_replacement(aid, package.version, facts, nodes, abi_floor=package.abi)
+                                          if facts and facts.version == retained[aid][0].version
+                                          else "replacement_not_permitted")
+            if candidate not in visited and exchange_refusals[aid] is None:
+                if len(visited) == 256:
+                    raise FrozenInstallValidationError("installed compatibility could not be resolved safely")
+                visited.add(candidate)
+                queue.append(candidate)
+    if "replacement_breaks_dependent" in exchange_refusals.values():
+        raise ReplacementBreaksDependent("the compatible saved replacement would break a dependent")
+    raise ReplacementNotPermitted("no permitted replacement satisfies the dependency graph")
 
 
 # Passive registration evidence is deliberately limited to this reviewed macOS
@@ -1740,7 +1930,7 @@ class VerifiedPlatformVersions(dict):
         self.builtin_identity = []
 
 
-def _verify_builtin_closure(plan, installer, required, verified, target_edges, skipped):
+def _verify_builtin_closure(plan, installer, required, verified, target_edges, skipped, retained=frozenset()):
     """Prove every incoming interface interval and target-declared builtin child.
 
     A Boolean verifier alone cannot bind identity/ABI/closure/freshness. The
@@ -1757,7 +1947,9 @@ def _verify_builtin_closure(plan, installer, required, verified, target_edges, s
         if node.system:
             if not _is_system_dependency(aid):
                 raise _platform_unsatisfied("unrecognized system classification")
-        edges = tuple(node.dependency_edges) + tuple(target_edges.get(aid, ()))
+        edges = tuple(target_edges.get(aid, ()))
+        if aid not in retained:
+            edges = tuple(node.dependency_edges) + edges
         graph[aid] = {e.addon_id for e in edges if not e.optional}
         pending.extend(e for e in edges if not e.optional and _is_system_dependency(e.addon_id))
     # A disconnected system requirement still needs proof, but do not invent an
@@ -1900,9 +2092,20 @@ def verify_platform_requirements(
     for node in plan.manifest.addons:
         if node.system or node.platform_provided or node.is_absent_optional_dependency or node.addon_id in skipped:
             continue
+        record = resolutions.get(node.addon_id)
+        if record is not None and record.resolution is InstallResolution.RETAINED:
+            evidence = _retained_metadata(node, installer, record)
+            if evidence is None:
+                raise _platform_unsatisfied("retained installed software is unavailable")
+            retained_edges = evidence[0].edges
+            target_requirements[node.addon_id] = retained_edges
+            verified.dependencies[node.addon_id] = tuple(
+                edge.addon_id for edge in retained_edges
+                if not edge.optional and not _is_system_dependency(edge.addon_id))
+            promote(edge.addon_id for edge in retained_edges if not edge.optional)
+            continue
         exact_edges = None if bound is None else bound.get(node.addon_id)
         if exact_edges is None:
-            record = resolutions.get(node.addon_id)
             if (record is None or record.resolution is not InstallResolution.REPOSITORY_CURRENT
                     or node.addon_id not in target_requirements):
                 raise _platform_unsatisfied("exact artifact requirements are unavailable: " + node.addon_id)
@@ -1949,14 +2152,15 @@ def verify_platform_requirements(
         promote(edge.addon_id for edge in target_edges
                 if not edge.optional and not _is_system_dependency(edge.addon_id))
 
-    _verify_builtin_closure(plan, installer, required, verified, target_requirements, skipped)
+    retained = {aid for aid, record in resolutions.items() if record.resolution is InstallResolution.RETAINED}
+    _verify_builtin_closure(plan, installer, required, verified, target_requirements, skipped, retained)
 
     # All promotions are now known. A newly required managed parent can impose
     # a stricter captured minimum on a platform node already inspected above.
     for parent in plan.nodes.values():
         if parent.system or parent.is_absent_optional_dependency or parent.addon_id not in required:
             continue
-        for edge in parent.dependency_edges:
+        for edge in target_requirements[parent.addon_id] if parent.addon_id in retained else parent.dependency_edges:
             if not edge.optional and edge.addon_id in verified:
                 if not _strict_version_satisfies(verified[edge.addon_id], edge.min_version):
                     raise _platform_unsatisfied(
@@ -1991,7 +2195,9 @@ def verify_platform_requirements(
                     f"{addon_id} on the target requires {edge.addon_id} {edge.min_version}, which this build does not provide"
                 )
     # Target metadata contributes real graph edges, including cycles through managed nodes.
-    graph = {n.addon_id: set(n.required_dependency_ids) for n in plan.nodes.values()
+    graph = {n.addon_id: (set(verified.dependencies[n.addon_id]) if n.addon_id in retained
+                         else set(n.required_dependency_ids))
+             for n in plan.nodes.values()
              if not n.system and not n.is_absent_optional_dependency and n.addon_id not in skipped}
     for aid, children in verified.dependencies.items():
         graph[aid].update(children)
@@ -3104,6 +3310,7 @@ class FrozenInstallCoordinator:
         transaction_access: Optional[object] = None,
         prepared_resolution=None,
         prior_resolution=None,
+        reviewed_retained=None,
     ) -> FrozenInstallResult:
         """Product entry point for an exact library selection reviewed by Plan.
 
@@ -3119,7 +3326,7 @@ class FrozenInstallCoordinator:
                             resolution_choices=resolution_choices, interactive=interactive,
                             transaction_access=transaction_access,
                             prepared_resolution=prepared_resolution,
-                            prior_resolution=prior_resolution)
+                            prior_resolution=prior_resolution, reviewed_retained=reviewed_retained)
 
     def install_prepared(self, target, review, *, plan_service=None):
         """Standalone continuation: present Plan preview, obtain fresh approval,
@@ -3151,6 +3358,10 @@ class FrozenInstallCoordinator:
                 continue
             target = record.resolved_version or node.version
             current = self.installer.get_addon_details(node.addon_id)
+            if record.resolution is InstallResolution.RETAINED:
+                if _retained_metadata(node, self.installer, record) is None:
+                    raise FrozenInstallValidationError("retained installed software is unavailable")
+                continue
             if current is None or current.broken or versions_equal(current.version, target):
                 continue
             items.append((node, record, target, current))
@@ -3521,6 +3732,7 @@ class FrozenInstallCoordinator:
     def _bind_prior_resolution(
         self, library, library_target, device_profile_id, manifest, policies, plan,
         resolution_choices, prepared_resolution, prior_resolution,
+        retained=(),
     ):
         """Bind a prior accepted terminal outcome to this exact applied library target.
 
@@ -3552,14 +3764,14 @@ class FrozenInstallCoordinator:
             if row is None or record.addon_id not in plan.nodes:
                 raise FrozenPriorResolutionError("prior resolution names an add-on outside this build")
             node = plan.nodes[record.addon_id]
-            _check_terminal_record(record.addon_id, record, node, row, policies)
+            _check_terminal_record(record.addon_id, record, node, row, policies,
+                                   allow_missing_exact=record.addon_id in retained)
             current = self.installer.get_addon_details(record.addon_id)
             if record.resolution is InstallResolution.SKIPPED:
                 if current is not None:
                     raise FrozenPriorResolutionError("a recorded skip is now installed")
                 continue
-            # A different installed version is replaced by the recorded exact package (D-054); only a broken
-            # installation is still refused (repairing one stays out of scope).
+            # The selected compatibility outcome may differ from this historical registration.
             if current is not None and current.broken:
                 raise FrozenPriorResolutionError("an installed managed add-on is broken")
         return tuple(sorted(records, key=lambda item: item.addon_id)), fingerprint
@@ -3741,6 +3953,7 @@ class FrozenInstallCoordinator:
                 "pre-activation resource owner is not in the frozen software graph"
             )
         changed = True
+        extra = getattr(plan, "execution_dependencies", None) or {}
         while changed:
             changed = False
             for node in plan.install_order:
@@ -3749,7 +3962,7 @@ class FrozenInstallCoordinator:
                 if any(
                     edge.addon_id in held
                     for edge in node.dependency_edges
-                ):
+                ) or held.intersection(extra.get(node.addon_id, ())):
                     held.add(node.addon_id)
                     changed = True
         platform_ids = {node.addon_id for node in plan.install_order if node.platform_provided}
@@ -3786,6 +3999,7 @@ class FrozenInstallCoordinator:
         resolution_choices: Optional[Mapping[str, ResolutionChoice]] = None,
         prepared_resolution=None,
         prior_resolution=None,
+        reviewed_retained=None,
         standalone_target=None,
         review=None,
         plan_service=None,
@@ -3888,9 +4102,6 @@ class FrozenInstallCoordinator:
             if desired_profile is not None:
                 reject_platform_mutations(desired_profile, {
                     node.addon_id for node in manifest.addons if node.platform_provided})
-            plan = validate_frozen_install_plan(
-                manifest, self.artifact_store, policies
-            )
             prepared_records = ()
             if prepared_resolution is not None:
                 if library_target is None and standalone_target is None:
@@ -3905,10 +4116,35 @@ class FrozenInstallCoordinator:
                     for r in prepared_records
                 )):
                     raise FrozenInstallValidationError("preparation differs from approved choices")
+            from resources.lib.build_identity import IdentityMismatch, bind_resolutions
+            try:
+                previous = bind_resolutions(manifest.build_id, manifest, prior_resolution, policies=policies)
+            except IdentityMismatch as exc:
+                raise FrozenPriorResolutionError("prior resolution does not bind to this build") from exc
+            selection_inputs = {r.addon_id: r for r in (*prepared_records, *previous)}
+            config = getattr(desired_profile, "config", None)
+            effective_config = (library_loader.resolve(config)
+                                if config is not None and (library_target is not None or standalone_target is not None)
+                                else None)
+            if pending_approval is None:
+                try:
+                    retained = select_compatible_installed(
+                        manifest, self.artifact_store, self.installer, selection_inputs, desired_profile, effective_config)
+                except (FrozenInstallError, ReplacementError):
+                    raise
+                except Exception as exc:
+                    raise FrozenInstallValidationError("installed compatibility evidence is unavailable") from exc
+                if reviewed_retained is not None and reviewed_retained != resolution_fingerprint(tuple(retained.values())):
+                    raise FrozenInstallValidationError("installed compatibility changed after approval")
+            else:
+                retained = {r.addon_id: r for r in pending_approval.resolution_records
+                            if r.resolution is InstallResolution.RETAINED}
+            plan = validate_frozen_install_plan(manifest, self.artifact_store, policies, retained=tuple(retained))
             prior_records, prior_fingerprint = (
                 self._bind_prior_resolution(
                     library, library_target, device_profile_id, manifest, policies, plan,
                     resolution_choices, prepared_resolution, prior_resolution,
+                    retained,
                 ) if prior_resolution is not None else ((), "")
             )
             hold_ids = self._activation_hold_ids(plan, desired_profile)
@@ -3917,7 +4153,7 @@ class FrozenInstallCoordinator:
                     "pre-activation resources require a durable configuration runner"
                 )
             session_id = _valid_uuid(self.session_id_provider(), "current_session_id")
-        except (FrozenInstallError, FrozenResolutionError, CaptureError, ValueError, LibraryError) as exc:
+        except (FrozenInstallError, FrozenResolutionError, CaptureError, ValueError, LibraryError, ReplacementError) as exc:
             return FrozenInstallResult(
                 "failed",
                 code=getattr(exc, "code", "FROZEN_MANIFEST_INVALID"),
@@ -3971,13 +4207,8 @@ class FrozenInstallCoordinator:
                 active_resume = True
                 try:
                     plan = validate_frozen_install_plan(
-                        manifest, self.artifact_store, policies, skipped=skipped_active
+                        manifest, self.artifact_store, policies, skipped=skipped_active, retained=tuple(retained)
                     )
-                    hold_ids = self._activation_hold_ids(plan, desired_profile)
-                    if hold_ids != active.activation_hold_ids:
-                        raise FrozenInstallValidationError(
-                            "activation hold graph changed across the restart boundary"
-                        )
                     if any(
                         (current := self.installer.get_addon_details(addon_id)) is None
                         or current.enabled
@@ -4019,8 +4250,11 @@ class FrozenInstallCoordinator:
 
         records: Dict[str, InstallResolutionRecord] = (
             {record.addon_id: record for record in active.resolution_records}
-            if active_resume else {r.addon_id: r for r in (*prepared_records, *prior_records)}
+            if active_resume else {r.addon_id: r for r in (*prepared_records, *prior_records)
+                                   if r.resolution is not InstallResolution.RETAINED}
         )
+        if not active_resume:
+            records.update(retained)
         rows = {row.addon_id: row for row in plan.summary.addons}
         effective = {policy.addon_id: policy for policy in policies}
         for node in plan.executable_install_order:
@@ -4120,11 +4354,11 @@ class FrozenInstallCoordinator:
                 reject_platform_mutations(checked_desired, {
                     node.addon_id for node in checked_manifest.addons if node.platform_provided})
             resolved_plan = validate_frozen_install_plan(
-                checked_manifest, self.artifact_store, checked_policies, skipped=tuple(skipped)
+                checked_manifest, self.artifact_store, checked_policies, skipped=tuple(skipped), retained=tuple(retained)
             )
-            from resources.lib.platform_policy import reject_backend_platform_targets
+            from resources.lib.platform_policy import preserve_retained_platform_addons, reject_backend_platform_targets
             reject_backend_platform_targets(self.installer, {
-                n.addon_id for n in resolved_plan.executable_install_order})
+                n.addon_id for n in resolved_plan.executable_install_order if n.addon_id not in retained})
             # Platform-provided requirements are verified read-only, before any transaction,
             # policy, hold, install or configuration step (D-028).
             platform_versions = verify_platform_requirements(
@@ -4133,6 +4367,7 @@ class FrozenInstallCoordinator:
                 skipped=frozenset(skipped), resolutions=records,
                 required_addon_ids=_repository_required_addon_ids(self.artifact_store, records),
             )
+            preserve_retained_platform_addons(checked_desired, records.values(), effective_config)
             extra_dependencies = {
                 aid: stored_repository_dependencies(
                     self.artifact_store, record, resolved_plan, records, skipped,
@@ -4145,8 +4380,11 @@ class FrozenInstallCoordinator:
             if extra_dependencies:
                 resolved_plan = validate_frozen_install_plan(
                     checked_manifest, self.artifact_store, checked_policies, skipped=tuple(skipped),
-                    extra_dependencies=extra_dependencies)
+                    extra_dependencies=extra_dependencies, retained=tuple(retained))
             hold_ids = self._activation_hold_ids(resolved_plan, checked_desired)
+            if active_resume and hold_ids != active.activation_hold_ids:
+                raise FrozenInstallValidationError("activation hold graph changed across the restart boundary")
+            reject_backend_platform_targets(self.installer, set(hold_ids).intersection(retained))
             if hold_ids and any(
                 record.resolution is InstallResolution.REPOSITORY_CURRENT
                 for record in records.values()
@@ -4181,10 +4419,22 @@ class FrozenInstallCoordinator:
         try:
             (resolved_plan, hold_ids, private_overlay_id, private_overlay_fingerprint,
              private_overlay_required) = validate_execution_material(manifest, desired_profile, policies)
-        except FrozenPlatformRequirementError as exc:
+        except FrozenInstallValidationError as exc:
+            if active_resume and retained:
+                return self._attention(
+                    active, "RESOLVED_VERSION_VALIDATION_FAILED",
+                    "selected software could not be reverified after restart",
+                    recoverability=plan.summary,
+                )
+            if isinstance(exc, FrozenPlatformRequirementError):
+                return FrozenInstallResult(
+                    "failed", code=exc.code,
+                    message="a Kodi-provided add-on required by this build does not satisfy it; nothing was changed",
+                    recoverability=plan.summary,
+                )
             return FrozenInstallResult(
                 "failed", code=exc.code,
-                message="a Kodi-provided add-on required by this build does not satisfy it; nothing was changed",
+                message="selected install resolutions are incompatible with the build graph or owned configuration",
                 recoverability=plan.summary,
             )
         except Exception as exc:
@@ -4426,6 +4676,7 @@ class FrozenInstallCoordinator:
                 policies,
                 skipped=tuple(skipped),
                 extra_dependencies=extra_dependencies,
+                retained=tuple(retained),
             )
             self._check_private_ownership_compatibility(
                 desired_profile, tuple(record_map.values())
@@ -4437,6 +4688,8 @@ class FrozenInstallCoordinator:
                 record = record_map[node.addon_id]
                 if record.resolution is InstallResolution.SKIPPED:
                     continue
+                if record.resolution is InstallResolution.RETAINED:
+                    raise FrozenInstallValidationError("retained installed software changed before execution")
                 if record.resolution is InstallResolution.REPOSITORY_CURRENT and not record.resolved_version:
                     raise FrozenInstallValidationError("repository resolution metadata is incomplete")
                 version = record.resolved_version or node.version
@@ -4588,8 +4841,9 @@ class FrozenInstallCoordinator:
                 record.addon_id for record in records
                 if record.resolution is InstallResolution.SKIPPED
             )
+            retained = tuple(r.addon_id for r in records if r.resolution is InstallResolution.RETAINED)
             plan = validate_frozen_install_plan(
-                manifest, self.artifact_store, policies, skipped=skipped
+                manifest, self.artifact_store, policies, skipped=skipped, retained=retained
             )
             if plan.install_plan_fingerprint != transaction.install_plan_fingerprint:
                 raise FrozenInstallValidationError("install policy changed before restart resume")
@@ -4625,6 +4879,7 @@ class FrozenInstallCoordinator:
                 policies,
                 skipped=skipped,
                 extra_dependencies=extra_dependencies,
+                retained=retained,
             )
         if manifest.fingerprint() != transaction.manifest_fingerprint:
             raise FrozenInstallValidationError("frozen manifest changed before resume")
@@ -4664,7 +4919,10 @@ class FrozenInstallCoordinator:
             if desired is not None:
                 reject_platform_mutations(desired, platform_ids)
         if platform_ids:
-            reject_backend_platform_targets(self.installer, {n.addon_id for n in plan.executable_install_order})
+            reject_backend_platform_targets(
+                self.installer, {n.addon_id for n in plan.executable_install_order
+                                 if n.addon_id not in {r.addon_id for r in records
+                                                      if r.resolution is InstallResolution.RETAINED}})
         resolution_manifest = self._make_resolution_manifest(manifest, transaction, records)
         return plan, records, resolution_manifest
 
@@ -4810,7 +5068,8 @@ class FrozenInstallCoordinator:
             verification_plan = _validate_frozen_manifest_core(
                 manifest, source_store, skipped=skipped,
                 recoverable_gaps=frozenset(r.addon_id for r in current.resolution_records
-                    if r.resolution in (InstallResolution.REPOSITORY_CURRENT, InstallResolution.SKIPPED)))
+                    if r.resolution in (InstallResolution.REPOSITORY_CURRENT, InstallResolution.SKIPPED,
+                                        InstallResolution.RETAINED)))
             verify_platform_requirements(
                 verification_plan, self.installer,
                 planned_versions=_planned_versions(verification_plan, current.resolution_records),
@@ -4820,8 +5079,10 @@ class FrozenInstallCoordinator:
                 required_addon_ids=_repository_required_addon_ids(source_store, current.resolution_records))
 
             source_store = artifact_source_store or self.artifact_store
+            retained_ids = {r.addon_id for r in current.resolution_records if r.resolution is InstallResolution.RETAINED}
             for node in manifest.addons:
-                if node.system or node.is_absent_optional_dependency or node.artifact is None:
+                if (node.system or node.is_absent_optional_dependency or node.artifact is None
+                        or node.addon_id in retained_ids):
                     continue
                 data = source_store.read_bytes(node.artifact.sha256)
                 metadata = self.artifact_store.import_zip(
@@ -4881,20 +5142,12 @@ class FrozenInstallCoordinator:
                 (item for item in records if item.addon_id == _HELD_RETRY_OWNER_ID),
                 None,
             )
-            if (
-                owner_node is None
-                or owner_node.artifact is None
-                or owner_record is None
-                or owner_record.resolution is not InstallResolution.EXACT
-                or owner_record.captured_version != owner_node.version
-                or owner_record.resolved_version != owner_node.version
-                or owner_record.artifact_sha256 != owner_node.artifact.sha256
-                or owner_record.artifact_size != owner_node.artifact.size
-            ):
+            if owner_node is None or owner_record is None or owner_record.resolution not in (
+                    InstallResolution.EXACT, InstallResolution.RETAINED):
                 raise FrozenInstallValidationError(
-                    "held retry owner is not backed by its exact captured artifact"
+                    "held retry owner has no verified software identity"
                 )
-            expected_owner_version = owner_node.version
+            expected_owner_version = owner_record.resolved_version
 
             if restart_store.inspect() is not None:
                 return FrozenInstallResult(
@@ -5715,6 +5968,17 @@ class FrozenInstallCoordinator:
                 )
             resolved_version = record.resolved_version or node.version
             current = self.installer.get_addon_details(node.addon_id)
+            if record.resolution is InstallResolution.RETAINED:
+                try:
+                    if _retained_metadata(node, self.installer, record) is None:
+                        raise FrozenInstallValidationError("retained installed software is unavailable")
+                except Exception:
+                    return self._attention(
+                        transaction, "RESOLVED_VERSION_VALIDATION_FAILED",
+                        "retained installed software could not be reverified",
+                        recoverability=recoverability, resolution_manifest=resolution_manifest,
+                        retain_validation=retain_validation,
+                    )
             if current is None or current.version != resolved_version or current.broken:
                 return self._attention(
                     transaction, "RESOLVED_VERSION_VALIDATION_FAILED",

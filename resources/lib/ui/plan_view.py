@@ -32,6 +32,7 @@ SEMANTIC = {
 }
 S_ADDONS, S_SKIN, S_SETTINGS, S_PRIVATE, S_RESTART = 32610, 32611, 32612, 32613, 32614
 SOFTWARE_LINE = {
+    SoftwareAction.ACCEPT_INSTALLED: 33077,
     SoftwareAction.INSTALL_EXACT: 32620, SoftwareAction.INSTALL_REPOSITORY: 32621,
     SoftwareAction.ENABLE: 32622, SoftwareAction.DISABLE: 32623, SoftwareAction.ACCEPTED_SKIP: 32624,
     SoftwareAction.DECISION: 32625,
@@ -279,7 +280,8 @@ def _software_text(row, repository_current=()):
 
 def _row_name(row):
     """Name, then the saved version when the line installs one: ``Red Light 2.6.8``."""
-    if row.action in (SoftwareAction.INSTALL_EXACT, SoftwareAction.INSTALL_REPOSITORY) and row.version:
+    if row.action in (SoftwareAction.INSTALL_EXACT, SoftwareAction.INSTALL_REPOSITORY,
+                      SoftwareAction.ACCEPT_INSTALLED) and row.version:
         return (row.label + ' ' + row.version)[:140]
     return row.label
 

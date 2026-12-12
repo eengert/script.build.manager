@@ -149,10 +149,12 @@ class UpdateRepairWorkflow:
             operation_id = reserve_result(ui, target)
             def apply():
                 with operation_scope(operation_id):
+                    approval = ({"reviewed_retained": plan.retained_fingerprint}
+                                if plan.retained_fingerprint is not None else {})
                     return self.coordinator_provider().install_target(
                         install_target, prepared_resolution=target.prepared_resolution,
                         prior_resolution=target.install_resolution,
-                        resolution_choices=choices, interactive=False)
+                        resolution_choices=choices, interactive=False, **approval)
             result = ui.execute_install(apply)
             message = result_message(result, target)
             if result.outcome == 'complete' and (choices or _accepted_exceptions(target)):

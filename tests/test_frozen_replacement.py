@@ -15,11 +15,14 @@ from resources.lib.addon_replacement import (
 from resources.lib.artifacts import ArtifactStore
 from resources.lib.frozen import (
     AddonCaptureNode, CaptureStatus, DependencyEdge, FrozenBuildManifest, ProvenanceStatus,
+    InstalledMetadata, InstalledOrigin,
 )
 from resources.lib.frozen_install import (
     FrozenInstallCoordinator, FrozenInstallPhase, FrozenInstallStore, FrozenInstalledAddon,
-    FrozenLifecycleStage, run_frozen_install_startup,
+    FrozenLifecycleStage, run_frozen_install_startup, select_compatible_installed,
 )
+from resources.lib.addon_zip import validated_root
+from resources.lib.frozen_resolution import FrozenInstallResolutionManifest, InstallResolution, resolution_fingerprint
 from resources.lib.startup import StartupClassification, StartupStatus
 from resources.lib.update_guard import AddonUpdatePolicy
 from tests.builtin_evidence import SyntheticBuiltinBackend, close_python
@@ -114,6 +117,112 @@ class Base(unittest.TestCase):
 
     def versions(self, *ids):
         return {a: self.backend.installed[a].version for a in (ids or (DEP, APP, SKIN)) if a in self.backend.installed}
+
+
+class CompatibilityFirstTests(Base):
+    def setUp(self):
+        super().setUp()
+        # These fixtures use the shared plugin ZIP builder for each package.
+        self.manifest = replace(self.manifest, addons=tuple(
+            replace(n, addon_type="xbmc.python.pluginsource") if not n.system else n
+            for n in self.manifest.addons if n.addon_id != SKIN))
+
+    def observe(self, aid, version, *, origin=InstalledOrigin.HOME, requires=(), abi=None):
+        self.backend.installed[aid] = FrozenInstalledAddon(aid, version, True)
+        xml = validated_root(_zip(aid, version, requires=requires, abi=abi), aid, version).xml_bytes
+        self.backend.platform_metadata[aid] = InstalledMetadata(xml, origin)
+
+    def test_retain_older_application_and_newer_home_versions_and_record_actual_identity(self):
+        self.observe(DEP, "0.5.0", origin=InstalledOrigin.APPLICATION)
+        self.observe(APP, "2.0.0", requires=((DEP, "0.5.0", False, "0.5.0"),))
+        result = self.install()
+        self.assertEqual(result.outcome, "complete", result)
+        self.assertEqual(self.versions(DEP, APP), {DEP: "0.5.0", APP: "2.0.0"})
+        self.assertEqual(self.backend.install_calls, [])
+        self.assertEqual(self.backend.replace_calls, [])
+        self.assertEqual(self.backend.repository_calls, [])
+        resolution = FrozenInstallResolutionManifest.from_dict(result.resolution_manifest.to_dict())
+        self.assertEqual({r.addon_id: r.resolved_version for r in resolution.records},
+                         self.versions(DEP, APP))
+        self.assertTrue(all(r.resolution is InstallResolution.RETAINED and not r.artifact_sha256
+                            for r in resolution.records))
+        self.assertCommitted()
+
+    def test_missing_parent_uses_saved_artifact_and_incompatible_abi_forces_dependency_replacement(self):
+        self.observe(DEP, "2.0.0", abi="2.0.0")
+        result = self.install()
+        self.assertEqual(result.outcome, "complete", result)
+        self.assertEqual(self.versions(DEP, APP), {DEP: "1.0.0", APP: "1.0.0"})
+        self.assertEqual(self.backend.install_calls, [APP])
+        self.assertEqual(self.backend.replace_calls, [(DEP, "2.0.0", "1.0.0")])
+        self.assertEqual(self.backend.repository_calls, [])
+        self.assertCommitted()
+
+    def test_a_new_compatible_version_is_reassessed_and_old_review_cannot_apply(self):
+        self.observe(DEP, "2.0.0")
+        self.observe(APP, "1.5.0", requires=((DEP, "1.0.0"),))
+        first = select_compatible_installed(self.manifest, self.artifacts, self.backend, {})
+        reviewed = resolution_fingerprint(tuple(first.values()))
+        self.observe(DEP, "2.1.0")
+        current = select_compatible_installed(self.manifest, self.artifacts, self.backend, first)
+        self.assertEqual(current[DEP].resolved_version, "2.1.0")
+        result = self.install(reviewed_retained=reviewed)
+        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(self.backend.replace_calls, [])
+        self.assertEqual(self.policy.calls, [])
+        self.assertCommitted()
+
+    def test_missing_archive_does_not_trigger_acquisition_for_compatible_installed_copy(self):
+        self.observe(DEP, "2.0.0")
+        dependency = next(node for node in self.manifest.addons if node.addon_id == DEP)
+        self.artifacts.artifact_path(dependency.artifact.sha256).unlink()
+        result = self.install()
+        self.assertEqual(result.outcome, "complete", result)
+        self.assertEqual(self.backend.install_calls, [APP])
+        self.assertEqual(self.backend.repository_calls, [])
+        self.assertEqual(self.backend.replace_calls, [])
+        self.assertCommitted()
+
+    def test_restart_refuses_changed_retained_descriptor_before_configuration(self):
+        skin = next(n for n in self.build_manifest().addons if n.addon_id == SKIN)
+        self.manifest = replace(self.manifest, addons=(*self.manifest.addons, skin))
+        self.observe(DEP, "2.0.0")
+        self.install_old(skin="0.9.0")
+        self.backend.active_skin = SKIN
+        first = self.install()
+        self.assertEqual(first.outcome, "awaiting_restart", first)
+        metadata = self.backend.platform_metadata[DEP]
+        self.backend.platform_metadata[DEP] = replace(metadata, xml_bytes=metadata.xml_bytes + b"\n")
+        with patch.object(FrozenInstallCoordinator, "_configuration_profile", staticmethod(lambda *a: None)):
+            result = self.coordinator(session=SESSION_B).resume_after_restart(current_session_id=SESSION_B)
+        self.assertEqual(result.outcome, "needs_attention", result)
+        self.assertEqual(self.configured, [])
+        self.assertIsNotNone(self.journal())
+        self.assertEqual(self.policy.policy, AddonUpdatePolicy.NEVER_CHECK)
+
+    def test_bundle_only_and_bundled_duplicate_mismatches_can_complete_together(self):
+        versions = {
+            "game.controller.default": ("1.0.42", "1.0.46", InstalledOrigin.APPLICATION),
+            "game.controller.keyboard": ("1.1.43", "1.1.47", InstalledOrigin.APPLICATION),
+            "game.controller.mouse": ("1.0.26", "1.0.30", InstalledOrigin.APPLICATION),
+            "metadata.themoviedb.org.python": ("4.0.0", "3.2.2", InstalledOrigin.HOME),
+            "metadata.tvshows.themoviedb.org.python": ("1.7.14", "1.7.13", InstalledOrigin.HOME),
+        }
+        nodes = []
+        for aid, (saved, current, origin) in versions.items():
+            artifact = self.artifacts.import_zip(_zip(aid, saved), expected_addon_id=aid, expected_version=saved)
+            nodes.append(AddonCaptureNode(aid, saved, "xbmc.python.pluginsource", True,
+                                         ProvenanceStatus.VERIFIED_REPOSITORY, artifact=artifact))
+            self.observe(aid, current, origin=origin)
+        self.backend.not_replaceable.update(versions)
+        self.manifest = replace(self.manifest, addons=tuple(nodes))
+        result = self.install()
+        self.assertEqual(result.outcome, "complete", result)
+        self.assertEqual({r.addon_id: r.resolved_version for r in result.resolution_manifest.records},
+                         {aid: version[1] for aid, version in versions.items()})
+        self.assertEqual(self.backend.install_calls, [])
+        self.assertEqual(self.backend.replace_calls, [])
+        self.assertCommitted()
 
 
 class ReplacementTests(Base):

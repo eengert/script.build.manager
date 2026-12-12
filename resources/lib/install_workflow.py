@@ -109,9 +109,11 @@ class InstallWorkflow:
                 method = coordinator.install_target
                 choices = {aid: ResolutionChoice(c.value) for aid, c in target.choices}
                 with operation_scope(operation_id):
+                    approval = ({"reviewed_retained": plan.retained_fingerprint}
+                                if plan.retained_fingerprint is not None else {})
                     result = call('install.coordinator_invoke', lambda: method(
                         install_target, prepared_resolution=target.prepared_resolution,
-                        resolution_choices=choices, interactive=False))
+                        resolution_choices=choices, interactive=False, **approval))
                 emit('install.coordinator_result')
                 return result
             operation_id = call('install.result_reserve', lambda: reserve_result(ui, target))

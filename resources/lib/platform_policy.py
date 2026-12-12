@@ -30,6 +30,23 @@ def reject_platform_mutations(desired, platform_ids, effective=None):
         raise PlatformMutationError("configuration cannot target platform-provided software")
 
 
+def preserve_retained_platform_addons(desired, records, effective=None):
+    """Permit an already satisfied declaration for a verified, immutable add-on."""
+    from dataclasses import replace
+    from resources.lib.frozen_resolution import InstallResolution
+
+    platform = {record.addon_id: record.desired_enabled for record in records
+                if record.resolution is InstallResolution.RETAINED and record.installed_origin == "application"}
+    if desired is None or not platform:
+        return desired
+    for item in desired.addons:
+        if item.addon_id in platform and platform[item.addon_id] != (item.state == "enabled"):
+            raise PlatformMutationError("Kodi-provided activation state cannot be changed")
+    allowed = replace(desired, addons=tuple(item for item in desired.addons if item.addon_id not in platform))
+    reject_platform_mutations(allowed, platform.keys(), effective)
+    return allowed
+
+
 def reject_backend_platform_targets(backend, targets):
     """Application-origin software stays immutable even without a platform marker."""
     from resources.lib.frozen import InstalledOrigin

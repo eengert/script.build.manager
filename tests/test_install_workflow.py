@@ -559,7 +559,9 @@ class PreparationFlowTests(unittest.TestCase):
         kwargs = executor.install_target.call_args.kwargs
         self.assertIs(kwargs['prepared_resolution'], prepared)
         self.assertEqual(kwargs['resolution_choices'], {DEMO: ResolutionChoice.INSTALL_CURRENT})
-        self.assertEqual(set(kwargs), {'prepared_resolution','resolution_choices','interactive'})
+        from resources.lib.frozen_resolution import resolution_fingerprint
+        self.assertEqual(kwargs['reviewed_retained'], resolution_fingerprint(()))
+        self.assertEqual(set(kwargs), {'prepared_resolution', 'resolution_choices', 'interactive', 'reviewed_retained'})
         self.assertFalse(kwargs['interactive'])
         exact = executor.install_target.call_args.args[0]
         self.assertEqual(exact.source, targets[2].library_source)

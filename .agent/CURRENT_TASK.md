@@ -1,3 +1,7 @@
+# D-055 compatibility-first installation — 2026-12-12
+
+- Implemented against `7294da854b6b7e7b39976fac7240c6bd87465162`. Offline only. The next gate is independent review, followed by separate native authorization if accepted.
+
 # D-054 held recovery completion — 2026-12-12
 
 - Candidate follows `9083f7ea623f1a74ce87fc49cc25a8d0ede84987`. Build Status now offers a confirmed continuation after held replacement restoration.
