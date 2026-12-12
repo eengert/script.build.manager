@@ -204,6 +204,55 @@ class FailedSynchronisationTests(FsCase):
             with self.assertRaises(OSError):
                 self.swapper.restore(item)
 
+    def test_restore_retry_reestablishes_parent_sync_after_exchange(self):
+        data = package(ADDON, "2.0.0")
+        item = entry(data=data)
+        self.swapper.swap(item, data)
+        sync = ar._fsync_durable
+
+        def fail_parent(fd):
+            if os.path.samefile(path_of(fd), self.addons):
+                raise OSError(errno.EIO, "parent sync")
+            sync(fd)
+
+        with patch.object(ar, "_fsync_durable", fail_parent):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "parent sync"):
+                    self.swapper.restore(item)
+        self.assertEqual(self.swapper.restore(item), "unchanged")
+        self.assertEqual(snapshot(self.addons / ADDON), self.original)
+
+
+    def test_restore_retry_reestablishes_kept_directory_sync(self):
+        data = package(ADDON, "2.0.0")
+        item = entry(data=data)
+        self.swapper.swap(item, data)
+        real = ar._fsync_durable
+        barriers = []
+
+        def fail_once(fd):
+            path = path_of(fd)
+            barriers.append(path)
+            if os.path.basename(path) == item.token:
+                raise OSError(errno.EIO, "kept directory sync")
+            real(fd)
+
+        with patch.object(ar, "_fsync_durable", fail_once):
+            with self.assertRaisesRegex(OSError, "kept directory sync"):
+                self.swapper.restore(item)
+        barriers.clear()
+
+        def record(fd):
+            barriers.append(path_of(fd))
+            real(fd)
+
+        with patch.object(ar, "_fsync_durable", record):
+            self.assertEqual(self.swapper.restore(item), "unchanged")
+        self.assertEqual([os.path.basename(path) for path in barriers],
+                         [self.addons.name, item.token])
+        self.assertEqual(snapshot(self.addons / ADDON), self.original)
+
+
     def test_a_half_built_stage_is_removed_by_restore_and_never_mistaken_for_the_old_copy(self):
         item = entry()
         stage = self.keep / item.token / "stage"

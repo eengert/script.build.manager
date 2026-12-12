@@ -140,7 +140,7 @@ STATUS_KEYS = frozenset({
 })
 STATUS_FROZEN_PHASES = frozenset({
     "preparing", "installing_software", "configuring", "awaiting_restart",
-    "resuming", "validating", "needs_attention", "complete", "publication_pending",
+    "resuming", "validating", "finalizing", "needs_attention", "complete", "publication_pending",
 })
 STATUS_LIFECYCLE_STAGES = frozenset({
     "none", "installing_software", "quiescence_awaiting_restart", "configuring",
@@ -807,7 +807,7 @@ def _safe_held_retry_result(result: Any) -> Dict[str, Any]:
     if transaction is not None:
         allowed_phases = {
             "preparing", "installing_software", "configuring",
-            "awaiting_restart", "resuming", "validating", "needs_attention",
+            "awaiting_restart", "resuming", "validating", "finalizing", "needs_attention",
             "complete",
         }
         allowed_lifecycle = {

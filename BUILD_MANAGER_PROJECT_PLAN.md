@@ -27,6 +27,15 @@ Eric accepted the eight beta criteria for the **initial personal macOS beta** an
 
 Initial personal macOS beta qualification is **ACCEPTED**. Published version 0.1.0 at Eengert Repository commit `b80dd28bed7b3a0c4db1854b4090f3c991ec3655`. Direct HTTPS installation in Kodi remains untested and moves to Eric's personal beta testing. All D-035 limitations (deferred, not passed) and every safety requirement are preserved.
 
+### Build Manager 0.1.8 D-054 corrections under review (2026-12-11)
+
+The local candidate addresses three remaining exact-version replacement failures.
+Validated installs keep finalization ownership through commit-marker failures,
+restore retries re-establish directory durability, and Build Status can retry
+software restoration under an existing activation hold. Offline fault coverage
+supports the existing recovery, final validation, and residual-state criteria
+(items 2, 5, and 7). Independent re-review and native validation remain open.
+
 ### Build Manager 0.1.4 published (D-047, 2026-12-10)
 
 Live at distribution commit `462287db`, ZIP SHA-256 `a8015558d7bd2f919b3d0c49df1e7f25db30d5b07ed74dd67dca1aee7377c877`. Native exercise of the new prompts is outstanding.

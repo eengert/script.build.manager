@@ -168,3 +168,27 @@ The tracked readiness is 30 exact frozen artifacts out of 31 installed,
 managed, non-system add-ons, with captured desired state complete. This is
 architecture and fixture evidence only; it does not claim a macOS install
 retry, Kodi test-app launch, tvOS validation, or real-device validation.
+
+## D-054 replacement finalization and recovery
+
+A validated replacement first persists a `FINALIZING` owner. From that
+point rollback and ordinary abandonment are prohibited. Retry confirms the
+owner and exact resolution, makes the replacement commit marker durable,
+persists the resolution, and restores the original updater policy. Only a
+durable cleanup checkpoint authorizes removing kept copies and the
+replacement journal. The completed library owner then follows the existing
+applied-association publication protocol. If a crash precedes the
+finalization fence, a later Kodi session revalidates the owned build under
+quarantine before it can finish.
+
+Restoration synchronizes both affected directories, including when a retry
+finds that the old version is already live. A failed durability barrier
+keeps the rollback unproven and retains recovery evidence.
+
+Build Status recovery for a failed replacement under the transaction's own
+software activation hold rechecks the reviewed offer, current updater
+quarantine and disabled held add-ons. It can restore the previous software
+while retaining the transaction and journal. A restore may have to leave
+some add-ons disabled because enabling them would also enable held
+dependencies. The existing activation-hold and abandon rules still govern the
+lifecycle.

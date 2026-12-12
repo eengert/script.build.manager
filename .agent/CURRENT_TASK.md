@@ -1,3 +1,9 @@
+# D-054 remaining corrections — 2026-12-11
+
+- Baseline `5e71d128003dce51285f12acc26e97887b988925`. Corrected the finalization fence, restore retry durability, and guarded recovery under a software activation hold.
+- All three findings reproduced on baseline source. Local offline evidence: `.qualification-evidence/d054-remaining-20261211/REPORT.md`.
+- Next step is independent review of this commit. Native Kodi and devices were outside this assignment.
+
 # Native AF3 beta workflow — INCONCLUSIVE (2026-11-23)
 
 - One approved portable launch at da9da5988d9a67333d3e0b68fbac7cb99551ae28. Native admission, fallback, manual AF3 Keep and Create passed. Saved build has the exact 15 typed public settings and 17 expected artifacts.

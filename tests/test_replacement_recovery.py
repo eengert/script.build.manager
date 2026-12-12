@@ -372,6 +372,142 @@ class VerifiedInstallTests(RecoveryBase):
         self.assertEqual(self.versions(DEP, APP), {DEP: "1.0.0", APP: "1.0.0"})
 
 
+    def test_failed_commit_marker_cannot_offer_rollback(self):
+        self.install_old(dep="0.5.0", app="2.0.0")
+        self.policy.fail_after = 1
+        save = ReplacementJournal.save
+
+        def refuse_commit(journal, record):
+            if any(e.state is ReplacementState.COMMITTED for e in record.entries):
+                raise OSError("commit marker write failed")
+            return save(journal, record)
+
+        with patch.object(ReplacementJournal, "save", refuse_commit):
+            self.assertEqual(self.install().outcome, "needs_attention")
+        coordinator = self.coordinator()
+        self.assertIsNone(coordinator.replacement_recovery_offer())
+        self.assertEqual(coordinator.abandon().code, "UPDATE_POLICY_RESTORE_FAILED")
+        self.assertEqual(len(self.backend.kept), 2)
+        self.assertIsNone(coordinator.replacement_recovery_offer())
+        self.policy.fail_after = None
+        self.assertEqual(coordinator.abandon().outcome, "complete")
+        self.assertEqual(self.backend.restore_calls, [])
+        self.assertEqual(self.versions(DEP, APP), {DEP: "1.0.0", APP: "1.0.0"})
+
+    def test_finalization_fence_failure_never_makes_validation_rollback_eligible(self):
+        self.install_old(dep="0.5.0", app="2.0.0")
+        transition = self.store.transition_expected
+
+        def fail_fence(**kwargs):
+            if kwargs["new_phase"] is FrozenInstallPhase.FINALIZING:
+                raise OSError("cannot write finalization fence")
+            return transition(**kwargs)
+
+        with patch.object(self.store, "transition_expected", side_effect=fail_fence):
+            self.assertEqual(self.install().code, "REPLACEMENT_FINALIZATION_PENDING")
+        transaction = self.store.inspect()
+        self.assertIs(transaction.phase, FrozenInstallPhase.VALIDATING)
+        self.assertIsNone(self.coordinator().replacement_recovery_offer())
+        self.assertEqual(self.coordinator().abandon().code, "REPLACEMENT_FINALIZATION_PENDING")
+        self.assertEqual(self.backend.restore_calls, [])
+        def startup():
+            return frozen_install.run_frozen_install_startup(
+                bm020_status=None, store=self.store, artifact_store=self.artifacts,
+                policy_backend=self.policy, installer=self.backend, manifest_loader=lambda _: self.manifest,
+                session_id_provider=lambda: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+
+        live = self.backend.installed[APP]
+        self.backend.installed[APP] = replace(live, enabled=False)
+        enable_calls = list(self.backend.enable_calls)
+        self.assertEqual(startup().code, "FINAL_STATE_VALIDATION_FAILED")
+        self.assertEqual(self.store.inspect(), transaction)
+        self.assertEqual(self.backend.enable_calls, enable_calls)
+        self.assertIsNone(self.coordinator().replacement_recovery_offer())
+        self.backend.installed[APP] = live
+
+        result = startup()
+        self.assertEqual(result.outcome, "complete", (result.code, result.message))
+        self.assertCommitted()
+
+    def test_visible_commit_marker_needs_a_barrier_before_cleanup(self):
+        self.install_old(dep="0.5.0", app="2.0.0")
+        journal = ReplacementJournal(self.store.root)
+        sync = ReplacementJournal._sync
+
+        def block_committed(marker):
+            record = marker.load()
+            if record is not None and all(e.state is ReplacementState.COMMITTED for e in record.entries):
+                raise frozen_install.ReplacementJournalError("directory sync failed")
+            sync(marker)
+
+        with patch.object(ReplacementJournal, "_sync", block_committed):
+            self.assertEqual(self.install().code, "REPLACEMENT_FINALIZATION_PENDING")
+            self.assertTrue(all(e.state is ReplacementState.COMMITTED for e in journal.load().entries))
+            self.assertEqual(len(self.backend.kept), 2)
+            self.assertEqual(self.coordinator().abandon().code, "REPLACEMENT_FINALIZATION_PENDING")
+            self.assertEqual(len(self.backend.kept), 2)
+            self.assertEqual(self.policy.policy, AddonUpdatePolicy.NEVER_CHECK)
+        result = self.coordinator().retry_replacement_finalization(self.store.inspect())
+        self.assertEqual(result.outcome, "complete")
+        self.assertCommitted()
+
+    def test_missing_journal_before_cleanup_refuses_to_finalize(self):
+        self.install_old(dep="0.5.0", app="2.0.0")
+        self.policy.fail_after = 1
+        self.assertEqual(self.install().code, "UPDATE_POLICY_RESTORE_FAILED")
+        ReplacementJournal(self.store.root).clear()
+        self.policy.fail_after = None
+        coordinator = self.coordinator()
+        self.assertEqual(coordinator.abandon().code, "REPLACEMENT_FINALIZATION_PENDING")
+        self.assertIs(self.store.inspect().phase, FrozenInstallPhase.FINALIZING)
+        self.assertEqual(len(self.backend.kept), 2)
+        self.assertEqual(self.backend.restore_calls, [])
+
+
+    def test_held_replacement_failure_can_retry_restoration_without_abandon(self):
+        self.failed_with_incomplete_rollback()
+        tx = self.store.inspect()
+        self.store.transition_expected(
+            transaction_id=tx.transaction_id, expected_phase=tx.phase, new_phase=tx.phase,
+            lifecycle_stage=frozen_install.FrozenLifecycleStage.INSTALLING_SOFTWARE,
+            status_code=tx.status_code, activation_hold_ids=(APP,), activation_hold_released=False)
+        self.backend.installed[APP] = replace(self.backend.installed[APP], enabled=False)
+        coordinator = self.coordinator()
+        offer = coordinator.replacement_recovery_offer()
+        self.assertIsNotNone(offer)
+        self.assertTrue(offer.held)
+        self.policy.policy = AddonUpdatePolicy.NOTIFY_ONLY
+        calls = list(self.backend.restore_calls)
+        self.assertEqual(coordinator.recover_failed_replacement(offer).code, "REPLACEMENT_RECOVERY_NOT_AVAILABLE")
+        self.assertEqual(self.backend.restore_calls, calls)
+        self.policy.policy = AddonUpdatePolicy.NEVER_CHECK
+        stale = replace(offer, held_ids=(DEP,))
+        self.assertEqual(coordinator.recover_failed_replacement(stale).code, "REPLACEMENT_RECOVERY_NOT_AVAILABLE")
+        self.assertEqual(self.backend.restore_calls, calls)
+        result = coordinator.recover_failed_replacement(offer)
+        self.assertEqual(result.code, "REPLACEMENT_HELD_RESTORED")
+        self.assertEqual(self.versions(DEP, APP), {DEP: "0.5.0", APP: "2.0.0"})
+        self.assertFalse(self.store.inspect().activation_hold_released)
+        self.assertEqual(self.policy.policy, AddonUpdatePolicy.NEVER_CHECK)
+        self.assertIsNotNone(self.journal())
+        self.assertEqual(coordinator.abandon().code, "HELD_LIFECYCLE_CANNOT_BE_ABANDONED")
+
+
+    def test_finalization_fence_requires_a_fresh_barrier_on_retry(self):
+        self.install_old(dep="0.5.0", app="2.0.0")
+        store_type = frozen_install.FrozenInstallStore
+        with patch.object(store_type, "_fsync_directory_strict", side_effect=OSError("sync unavailable")):
+            self.assertEqual(self.install().code, "REPLACEMENT_FINALIZATION_PENDING")
+            transaction = self.store.inspect()
+            self.assertIs(transaction.phase, FrozenInstallPhase.FINALIZING)
+            self.assertTrue(all(e.state is ReplacementState.VERIFIED for e in self.journal().entries))
+            self.assertEqual(self.coordinator().retry_replacement_finalization(transaction).code,
+                             "REPLACEMENT_FINALIZATION_PENDING")
+            self.assertEqual(len(self.backend.kept), 2)
+        self.assertEqual(self.coordinator().retry_replacement_finalization(transaction).outcome, "complete")
+        self.assertCommitted()
+
+
 class CommitOrderTests(RecoveryBase):
     """Cleanup order: committed journal, then the kept copies, then the journal itself (the index to the evidence)."""
 
@@ -446,6 +582,37 @@ class CommitOrderTests(RecoveryBase):
                 self.assertNotIn("restored to their previous versions", done.message)
                 self.assertIsNone(self.journal())
                 self.assertEqual(self.backend.kept, {})
+
+    def test_cleanup_and_owner_clear_boundaries_recover_without_reapplying(self):
+        for boundary in ("resolution", "unlink", "owner_clear"):
+            with self.subTest(boundary=boundary):
+                self.tearDown()
+                self.setUp()
+                self.install_old(dep="0.5.0", app="2.0.0")
+                original_clear = ReplacementJournal.clear
+
+                def stop_after_unlink(journal):
+                    original_clear(journal)
+                    raise KeyboardInterrupt
+
+                store = frozen_install.FrozenInstallStore
+                scope = {
+                    "resolution": patch.object(store, "save_resolution_manifest", side_effect=KeyboardInterrupt),
+                    "unlink": patch.object(ReplacementJournal, "clear", stop_after_unlink),
+                    "owner_clear": patch.object(store, "clear_expected", side_effect=KeyboardInterrupt),
+                }[boundary]
+                with scope, self.assertRaises(KeyboardInterrupt):
+                    self.install()
+                owner = self.store.inspect()
+                coordinator = self.coordinator()
+                self.assertIsNone(coordinator.replacement_recovery_offer())
+                gate = frozen_install.ensure_frozen_install_guard(store=self.store, policy_backend=self.policy)
+                self.assertEqual(gate.code, "REPLACEMENT_FINALIZATION_PENDING")
+                self.assertEqual(self.store.inspect(), owner)
+                self.assertEqual(coordinator.retry_replacement_finalization(owner).outcome, "complete")
+                self.assertEqual(self.backend.restore_calls, [])
+                self.assertCommitted()
+
 
     def test_a_committed_journal_left_behind_is_only_tidied_by_the_next_operation(self):
         self.install_old(dep="0.5.0")
@@ -577,6 +744,15 @@ class StatusRecoveryUiTests(unittest.TestCase):
                        STRINGS[recovery_view.S_POLICY_LINE], STRINGS[recovery_view.S_NOT_UNDONE]):
             self.assertIn(needle, review.body)
         self.assertLess(review.body.index(DEP), review.body.index(APP))        # what still has to be put back first
+        self.assertEqual(calls, [])
+
+    def test_held_recovery_review_and_confirmation_describe_retained_protections(self):
+        offer = replace(self.OFFER, held_ids=(HELD,))
+        pages, calls, _ = self.run_ui(['recover', 'recover', 'cancel', 'cancel'], offer=offer)
+        self.assertIn(STRINGS[recovery_view.S_HELD_POLICY], pages[1].body)
+        self.assertNotIn(STRINGS[recovery_view.S_POLICY_LINE], pages[1].body)
+        self.assertEqual(pages[2].body, STRINGS[recovery_view.S_HELD_CONFIRM])
+        self.assertEqual(pages[2].focus, 202)
         self.assertEqual(calls, [])
 
     def test_back_at_the_review_changes_nothing(self):

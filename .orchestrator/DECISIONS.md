@@ -524,3 +524,12 @@ Independent review of `54aa60e` (D-054) found five material blockers (274 focuse
 
 **Still not proven natively (Test.app qualification before release):** the registry refresh timing for an in-place version change; that `Addons.GetAddons` lists every installed add-on (including unknown main types) with `dependencies`; service stop before the swap; skin directory exchange; `F_FULLFSYNC`/`RENAME_SWAP` on each platform's add-ons volume; the Recover pages on AF3, Estuary and Default. Known limit: Kodi also enables a replaced add-on's disabled, non-held, non-optional imports; only holds are guarded.
 
+**D-054 final re-review corrections (2026-12-11).** A strictly persisted
+`FINALIZING` owner now fences validated replacements from rollback before the
+commit marker. Kept copies are discarded only after durable commit and cleanup
+markers, resolution persistence, and updater-policy restoration. Startup can
+retry finalization without replaying software or configuration. The restore
+retry re-establishes both directory barriers even when the old version is
+already live. Build Status can retry restoration under the transaction's own
+software activation hold with the updater quarantined. Ownership, the hold,
+and the recovery journal remain in place after that restore.

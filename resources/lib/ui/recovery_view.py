@@ -18,6 +18,7 @@ class RecoveryOutcome(str, Enum):
     INCOMPLETE = "incomplete"                     # something could not be put back; the evidence was kept
     DEFERRED = "deferred"                         # put back, except an add-on a hold still keeps disabled
     NOT_AVAILABLE = "not_available"               # the transaction changed since the offer; nothing was done
+    HELD_RESTORED = "held_restored"              # versions back; hold and updater quarantine remain
     FAILED = "failed"                             # anything else; nothing is discarded that could still be needed
 
 S_RECOVER = 33051                 # action on Build Status
@@ -32,6 +33,8 @@ S_CONFIRM_BODY = 33059
 S_RESTORE = 33067                 # the final confirmation's affirmative action
 S_STATUS_HINT = 33066             # one line on the Build Status page
 S_RESTART_SKIN = 33068            # Kodi's own skin is among the add-ons: restart Kodi after restoring it
+S_HELD_POLICY = 33069
+S_HELD_CONFIRM = 33070
 S_MORE_ITEMS = 32494              # "…and %d more"
 S_BACK = 32113
 
@@ -42,10 +45,11 @@ RESULT_TEXT = {
     RecoveryOutcome.DEFERRED: 33063,
     RecoveryOutcome.NOT_AVAILABLE: 33064,
     RecoveryOutcome.FAILED: 33065,
+    RecoveryOutcome.HELD_RESTORED: 33071,
 }
 RECOVERY_TEXT_IDS = frozenset(
     [S_RECOVER, S_TITLE, S_INTRO, S_WILL_RESTORE, S_ALREADY_BACK, S_NOTHING_TO_PUT_BACK, S_POLICY_LINE,
-     S_NOT_UNDONE, S_CONFIRM_BODY, S_RESTORE, S_STATUS_HINT, S_RESTART_SKIN, S_MORE_ITEMS, S_BACK] + list(RESULT_TEXT.values()))
+     S_NOT_UNDONE, S_CONFIRM_BODY, S_HELD_POLICY, S_HELD_CONFIRM, S_RESTORE, S_STATUS_HINT, S_RESTART_SKIN, S_MORE_ITEMS, S_BACK] + list(RESULT_TEXT.values()))
 MAX_LISTED = 12
 
 
@@ -88,7 +92,7 @@ def review_lines(offer):
     unnamed = len(items) - min(len(named), MAX_LISTED)
     if unnamed > 0:
         lines.append(Line(S_MORE_ITEMS, (min(unnamed, 100000),)))
-    lines.append(Line(S_POLICY_LINE))
+    lines.append(Line(S_HELD_POLICY if getattr(offer, "held", False) else S_POLICY_LINE))
     if any(i.active_skin for i in items):
         lines.append(Line(S_RESTART_SKIN))
     lines.append(Line(S_NOT_UNDONE))

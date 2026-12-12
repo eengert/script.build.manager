@@ -1704,3 +1704,15 @@ msgstr ""
 msgctxt "#33068"
 msgid "The skin Kodi is showing is among these. It is restored in place, so restart Kodi afterwards to load it."
 msgstr ""
+
+msgctxt "#33069"
+msgid "Add-ons protected by the activation hold stay disabled. Automatic updates remain paused."
+msgstr ""
+
+msgctxt "#33070"
+msgid "Restore the previous versions and keep the activation hold and updater protection in place?"
+msgstr ""
+
+msgctxt "#33071"
+msgid "Previous versions were restored. The build still needs attention, and activation and updater protections remain in place."
+msgstr ""

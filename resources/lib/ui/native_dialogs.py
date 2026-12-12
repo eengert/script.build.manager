@@ -191,8 +191,9 @@ class NativeDialogs:
             (('recover', self.text(recovery.S_RESTORE)), ('cancel', self.text(recovery.S_BACK))), focus=202)
         if action != 'recover':
             return
+        confirmation = recovery.S_HELD_CONFIRM if getattr(offer, 'held', False) else recovery.S_CONFIRM_BODY
         confirmed = self.create_dialogs.confirmation(
-            self.text(recovery.S_CONFIRM_BODY), title_id=recovery.S_TITLE, affirmative_id=recovery.S_RESTORE)
+            self.text(confirmation), title_id=recovery.S_TITLE, affirmative_id=recovery.S_RESTORE)
         self.settle(200)
         if confirmed is not True:
             return

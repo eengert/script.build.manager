@@ -1,11 +1,11 @@
 {
   "agent": "codex",
   "active_agent": "codex",
-  "status": "idle",
-  "task": "BM-ITEM4-AF3-NATIVE-BETA",
-  "head": "da9da5988d9a67333d3e0b68fbac7cb99551ae28",
-  "report": ".qualification-evidence/active-af3-native-da9da59/REPORT.md",
-  "next": "Isolate public AF3 CONFIGURE failure in disposable tests",
+  "status": "ready_for_independent_review",
+  "task": "BM-D054-REMAINING-CORRECTIONS",
+  "baseline": "5e71d128003dce51285f12acc26e97887b988925",
+  "report": ".qualification-evidence/d054-remaining-20261211/REPORT.md",
+  "next": "Independently review the local D-054 correction commit",
   "previous_status": {
     "agent": "codex",
     "status": "ready_for_narrow_review",

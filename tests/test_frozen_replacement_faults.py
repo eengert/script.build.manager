@@ -64,6 +64,15 @@ class EveryFault(Base):
             self.assertTrue(active_skin, label)
             self.assertEqual(self.versions(*replaced), {DEP: "1.0.0", APP: "1.0.0", SKIN: "1.0.0"}, label)
             self.assertIsNotNone(self.journal(), label)
+        transaction = self.store.inspect()
+        if transaction is not None and transaction.phase.value == "finalizing":
+            coordinator = self.coordinator()
+            self.assertIsNone(coordinator.replacement_recovery_offer(), label)
+            self.assertEqual(coordinator.retry_replacement_finalization(transaction).outcome, "complete", label)
+            self.assertEqual(self.versions(*replaced), dict.fromkeys(replaced, "1.0.0"), label)
+            self.assertEqual(self.backend.restore_calls, [], label)
+            self.assertCommitted()
+            return total
         # Whatever happened, every add-on is at its saved version (done) or its previous one (undone): never between.
         for addon_id, old in ((DEP, "0.5.0"), (APP, "2.0.0"), (SKIN, "0.9.0")):
             self.assertIn(self.backend.installed[addon_id].version, (old, "1.0.0"), "%s %s" % (label, addon_id))

@@ -162,6 +162,7 @@ class FrozenInstallPhase(str, Enum):
     AWAITING_RESTART = "awaiting_restart"
     RESUMING = "resuming"
     VALIDATING = "validating"
+    FINALIZING = "finalizing"
     NEEDS_ATTENTION = "needs_attention"
     COMPLETE = "complete"
     PUBLICATION_PENDING = "publication_pending"
@@ -854,6 +855,15 @@ class FrozenInstallStore:
                 raise FrozenInstallStateConflict("skin approval requires dedicated state API")
             if current.phase is FrozenInstallPhase.PUBLICATION_PENDING:
                 raise FrozenInstallStateConflict("publication fence cannot be transitioned")
+            if current.phase is FrozenInstallPhase.FINALIZING and not (
+                    new_phase is FrozenInstallPhase.COMPLETE or (
+                        new_phase is FrozenInstallPhase.FINALIZING
+                        and status_code == "REPLACEMENT_CLEANUP_PENDING")):
+                raise FrozenInstallStateConflict("validated replacement finalization cannot regress")
+            if (current.phase is FrozenInstallPhase.COMPLETE
+                    and current.status_code == "REPLACEMENT_FINALIZED"
+                    and new_phase is not FrozenInstallPhase.PUBLICATION_PENDING):
+                raise FrozenInstallStateConflict("finalized replacement cannot regress")
             if new_phase is FrozenInstallPhase.PUBLICATION_PENDING and (
                     current.phase is not FrozenInstallPhase.COMPLETE
                     or current.library_target is None or not current.resolution_fingerprint):
@@ -920,8 +930,7 @@ class FrozenInstallStore:
                 raise FrozenInstallStateConflict("frozen transaction changed before clear")
             if current.skin_approval is not None:
                 raise FrozenInstallStateConflict("skin approval evidence cannot be cleared")
-            if current.phase is FrozenInstallPhase.PUBLICATION_PENDING:
-                raise FrozenInstallStateConflict("publication fence requires publication completion")
+            self._check_clear_allowed(current)
             try:
                 self.transaction_path.unlink()
                 self._fsync_directory()
@@ -970,13 +979,20 @@ class FrozenInstallStore:
             self._fsync_directory()
             return True
 
+    @staticmethod
+    def _check_clear_allowed(transaction):
+        if transaction.phase in (FrozenInstallPhase.FINALIZING, FrozenInstallPhase.PUBLICATION_PENDING) or (
+                transaction.phase is FrozenInstallPhase.COMPLETE
+                and transaction.status_code == "REPLACEMENT_FINALIZED" and transaction.library_target is not None):
+            raise FrozenInstallStateConflict("finalization or publication evidence cannot be cleared")
+
     def clear(self) -> bool:
         with self.locked():
             current = self._read_unlocked()
             if current is not None and current.skin_approval is not None:
                 raise FrozenInstallStateConflict("skin approval evidence cannot be cleared")
-            if current is not None and current.phase is FrozenInstallPhase.PUBLICATION_PENDING:
-                raise FrozenInstallStateConflict("publication fence requires publication completion")
+            if current is not None:
+                self._check_clear_allowed(current)
             try:
                 self.transaction_path.unlink()
                 self._fsync_directory()
@@ -997,8 +1013,10 @@ class FrozenInstallStore:
             raise FrozenInstallPersistenceError("could not read frozen transaction") from exc
 
     def _write_unlocked(self, transaction: FrozenInstallTransaction) -> None:
-        write_lifecycle_record(self.transaction_path, transaction.to_dict(),
-                               self._read_unlocked, self._fsync_directory)
+        replacement_fence = transaction.phase is FrozenInstallPhase.FINALIZING or (
+            transaction.phase is FrozenInstallPhase.COMPLETE and transaction.status_code == "REPLACEMENT_FINALIZED")
+        sync = self._fsync_directory_strict if replacement_fence else self._fsync_directory
+        write_lifecycle_record(self.transaction_path, transaction.to_dict(), self._read_unlocked, sync)
 
     def _fsync_directory_strict(self) -> None:
         """Positive publication authority barrier; no compatibility suppression."""
@@ -2944,6 +2962,11 @@ class ReplacementRecoveryOffer:
     transaction_id: str
     status_code: str
     items: Tuple[ReplacementRecoveryItem, ...] = ()
+    held_ids: Tuple[str, ...] = ()
+
+    @property
+    def held(self) -> bool:
+        return bool(self.held_ids)
 
 
 def recovery_offer_for(transaction, journal) -> Optional[ReplacementRecoveryOffer]:
@@ -2953,12 +2976,18 @@ def recovery_offer_for(transaction, journal) -> Optional[ReplacementRecoveryOffe
     of the replacement failures, or the replacement journal of *this* transaction still lists add-ons that were
     replaced and not yet committed (a later configuration or validation failure leaves exactly that). Nothing else
     may forbid an ordinary abandon: no skin approval protocol, no publication ownership, no unreleased activation
-    hold. Those restrictions are the ones ``abandon`` enforces; here they only decide whether the action is offered
-    at all.
+    hold. A transaction's own unreleased hold can instead offer software restoration while retaining
+    the owner, hold and updater quarantine.
     """
     if (transaction is None or transaction.phase is not FrozenInstallPhase.NEEDS_ATTENTION
-            or transaction.skin_approval is not None
-            or (transaction.activation_hold_ids and not transaction.activation_hold_released)):
+            or transaction.skin_approval is not None):
+        return None
+    held = bool(transaction.activation_hold_ids and not transaction.activation_hold_released)
+    if held and (transaction.lifecycle_stage is not FrozenLifecycleStage.INSTALLING_SOFTWARE
+                 or not transaction.updater_guard_required
+                 or transaction.status_code not in {
+                    "REPLACEMENT_FAILED_ROLLED_BACK", "REPLACEMENT_ROLLBACK_INCOMPLETE",
+                    "REPLACEMENT_ACTIVATION_DEFERRED"}):
         return None
     items = ()
     if journal is not None:
@@ -2967,12 +2996,17 @@ def recovery_offer_for(transaction, journal) -> Optional[ReplacementRecoveryOffe
         except ReplacementError:
             return None                # an unreadable journal needs more than this action can promise
         if record is not None and record.transaction_id == transaction.transaction_id:
+            if held and any(e.state is ReplacementState.COMMITTED for e in record.entries):
+                return None
             items = tuple(ReplacementRecoveryItem(
                 e.addon_id, e.from_version, e.to_version, e.state is ReplacementState.ROLLED_BACK, e.active_skin)
                 for e in record.entries if e.state is not ReplacementState.COMMITTED)
+    if held and (not items or any(item.active_skin for item in items)):
+        return None
     if transaction.status_code not in REPLACEMENT_RECOVERY_CODES and not items:
         return None
-    return ReplacementRecoveryOffer(transaction.transaction_id, transaction.status_code, items)
+    return ReplacementRecoveryOffer(transaction.transaction_id, transaction.status_code, items,
+                                    transaction.activation_hold_ids if held else ())
 
 
 def read_replacement_recovery_offer(root: Optional[Path] = None) -> Optional[ReplacementRecoveryOffer]:
@@ -3232,7 +3266,7 @@ class FrozenInstallCoordinator:
             raise error from exc
         return any(e.active_skin for e in record.entries if e.state is ReplacementState.VERIFIED)
 
-    def _rollback_replacements(self, transaction_id: str, hold_ids=()) -> "_Rollback":
+    def _rollback_replacements(self, transaction_id: str, hold_ids=(), *, held_store=None) -> "_Rollback":
         """Put every add-on *this operation* changed back, then restore its enabled state.
 
         ``PROVEN`` only if all of it is proven; the journal and kept copies are removed only then (otherwise they
@@ -3246,11 +3280,16 @@ class FrozenInstallCoordinator:
         same: the operation was verified.
         """
         try:
+            owner = (held_store or self.store).inspect()
+            if (owner is not None and owner.transaction_id == transaction_id
+                    and owner.phase in (FrozenInstallPhase.VALIDATING, FrozenInstallPhase.FINALIZING,
+                                          FrozenInstallPhase.COMPLETE, FrozenInstallPhase.PUBLICATION_PENDING)):
+                return _Rollback.INCOMPLETE
             record = self.replacement_journal.load()
-        except ReplacementError:
+        except (ReplacementError, FrozenInstallError):
             return _Rollback.INCOMPLETE
         if record is None or record.transaction_id != transaction_id:
-            return _Rollback.PROVEN
+            return _Rollback.INCOMPLETE if held_store is not None else _Rollback.PROVEN
         proven = True
         for entry in reversed(record.entries):
             try:
@@ -3264,7 +3303,8 @@ class FrozenInstallCoordinator:
                 proven = False
         deferred = False
         try:
-            holds = self._current_holds(hold_ids)
+            holds = (self._current_holds(hold_ids) if held_store is None
+                     else frozenset(hold_ids) | active_activation_hold_ids(held_store))
         except Exception:
             holds = None
         for entry in record.entries:
@@ -3287,9 +3327,16 @@ class FrozenInstallCoordinator:
                 proven = False
         if not proven:
             return _Rollback.INCOMPLETE
+        try:
+            self.replacement_journal._sync()
+        except ReplacementError:
+            return _Rollback.INCOMPLETE
         if deferred:
             return _Rollback.DEFERRED
-        self._forget_replacements(record)
+        owns_hold = (owner is not None and owner.transaction_id == transaction_id
+                     and owner.activation_hold_ids and not owner.activation_hold_released)
+        if held_store is None and not owns_hold:
+            self._forget_replacements(record)
         return _Rollback.PROVEN
 
     def recover_interrupted_replacements(self, *, current_session_id: Optional[str] = None
@@ -3349,39 +3396,107 @@ class FrozenInstallCoordinator:
             return False
         return True
 
-    def _mark_replacements_committed(self):
-        """Record, durably, that the operation's replacements are verified and final. From this moment nothing is
-        ever undone: not by abandon, not by startup recovery, not by Recover in Build Status. Returns the committed
-        record, or ``None`` when there is nothing to commit or it could not be written (then nothing changed)."""
+    def _mark_replacements_committed(self, transaction):
+        record = self.replacement_journal.load()
+        if record is None:
+            if transaction.status_code != "REPLACEMENT_CLEANUP_PENDING":
+                raise ReplacementJournalError("replacement commit evidence is missing")
+            # A previous cleanup may have unlinked the journal before its sync.
+            self.replacement_journal._sync()
+            return None
+        if record.transaction_id != transaction.transaction_id or not record.entries or not all(
+            e.state in (ReplacementState.VERIFIED, ReplacementState.ROLLED_BACK, ReplacementState.COMMITTED)
+            for e in record.entries
+        ):
+            raise ReplacementJournalError("replacement finalization evidence does not match")
+        committed = record
+        for entry in record.entries:
+            if entry.state is ReplacementState.VERIFIED:
+                committed = committed.with_entry(replace(entry, state=ReplacementState.COMMITTED))
+        if committed != record:
+            self.replacement_journal.save(committed)
+        else:
+            # The marker can be visible after a failed directory sync.
+            self.replacement_journal._sync()
+        return committed
+
+    def retry_replacement_finalization(self, expected_transaction):
+        """Finish a validated replacement without entering software or configuration again."""
+        return self._run_replacement_finalization(expected_transaction)
+
+    def _run_replacement_finalization(self, expected_transaction, resolution=None):
         try:
-            record = self.replacement_journal.load()
-        except ReplacementError:
-            return None
-        if record is None or not all(e.state in (ReplacementState.VERIFIED, ReplacementState.ROLLED_BACK,
-                                                  ReplacementState.COMMITTED) for e in record.entries):
-            return None
-        if any(e.state is ReplacementState.VERIFIED for e in record.entries):
-            try:
-                for entry in record.entries:
-                    if entry.state is ReplacementState.VERIFIED:
-                        record = record.with_entry(replace(entry, state=ReplacementState.COMMITTED))
-                self.replacement_journal.save(record)
-            except Exception:
-                return None
-        return record
+            with self.store.locked_recovery_access() as store:
+                transaction = store.inspect()
+                if transaction != expected_transaction or not (
+                    transaction.phase is FrozenInstallPhase.FINALIZING
+                    or (transaction.phase is FrozenInstallPhase.COMPLETE
+                        and transaction.status_code == "REPLACEMENT_FINALIZED")
+                ):
+                    raise FrozenInstallStateConflict("replacement finalization ownership changed")
+                if transaction.activation_hold_ids and not transaction.activation_hold_released:
+                    raise FrozenInstallStateConflict("replacement finalization still carries a hold")
+                store._fsync_directory_strict()
+                if resolution is None:
+                    manifest = load_transaction_manifest(transaction, self.manifest_loader)
+                    resolution = self._make_resolution_manifest(manifest, transaction, transaction.resolution_records)
+                if (resolution.source_software_fingerprint != transaction.manifest_fingerprint
+                        or resolution.resolution_fingerprint != transaction.resolution_fingerprint
+                        or resolution.resulting_software_fingerprint != transaction.resolved_software_fingerprint):
+                    raise FrozenInstallStateConflict("validated replacement resolution changed")
+                if transaction.phase is FrozenInstallPhase.COMPLETE:
+                    if self.policy_backend.get_policy() != transaction.original_update_policy:
+                        raise FrozenInstallStateConflict("completed updater restoration is unverified")
+                    result = self._finish_replacement_owner(store, transaction, resolution)
+                else:
+                    result = self._finish_replacement_finalization(store, transaction, resolution)
+            # Publication takes the library writer lock and must not nest it
+            # with the frozen owner lock. COMPLETE carries durable authority.
+            if (result.succeeded and result.transaction is not None
+                    and result.transaction.library_target is not None):
+                from resources.lib.build_library import BuildLibrary
+                library = BuildLibrary(result.transaction.library_target.source.root)
+                return replace(recover_applied_publication(store=self.store, library=library,
+                                                           policy_backend=self.policy_backend),
+                               resolution_manifest=resolution)
+            return result
+        except Exception:
+            return FrozenInstallResult("needs_attention", transaction=expected_transaction,
+                code="REPLACEMENT_FINALIZATION_PENDING",
+                message="validated replacement finalization requires recovery; rollback is prohibited")
 
-    def _commit_replacements(self) -> None:
-        """The operation is verified: the previous copies are no longer needed.
+    def _finish_replacement_finalization(self, store, transaction, resolution):
+        record = self._mark_replacements_committed(transaction)
+        store.save_resolution_manifest(resolution)
+        fd = os.open(store.resolutions_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        store._fsync_directory_strict()
+        try:
+            AddonUpdateGuard(self.policy_backend).restore_original(transaction.original_update_policy)
+        except Exception:
+            return FrozenInstallResult("needs_attention", transaction=transaction,
+                code="UPDATE_POLICY_RESTORE_FAILED", message="original updater policy could not be restored",
+                resolution_manifest=resolution)
+        if transaction.status_code != "REPLACEMENT_CLEANUP_PENDING":
+            transaction = store.transition_expected(transaction_id=transaction.transaction_id,
+                expected_phase=FrozenInstallPhase.FINALIZING, new_phase=FrozenInstallPhase.FINALIZING,
+                status_code="REPLACEMENT_CLEANUP_PENDING")
+        if record is not None and not self._forget_replacements(record):
+            raise ReplacementJournalError("committed replacement cleanup is pending")
+        completed = store.transition_expected(transaction_id=transaction.transaction_id,
+            expected_phase=FrozenInstallPhase.FINALIZING, new_phase=FrozenInstallPhase.COMPLETE,
+            status_code="REPLACEMENT_FINALIZED")
+        return self._finish_replacement_owner(store, completed, resolution)
 
-        Three durable steps in this order, so no interruption can leave something that looks undoable: the journal
-        says ``committed`` (``_mark_replacements_committed``, taken as soon as the final state is validated, before
-        the updater policy is restored, so a failure there never offers to undo a verified build), the kept copies
-        go, the journal goes. A failure at any step leaves the committed journal behind, which only ever means
-        "tidy up".
-        """
-        record = self._mark_replacements_committed()
-        if record is not None:
-            self._forget_replacements(record)
+    def _finish_replacement_owner(self, store, completed, resolution):
+        if completed.library_target is not None:
+            return FrozenInstallResult("complete", transaction=completed, resolution_manifest=resolution)
+        store.clear_expected(transaction_id=completed.transaction_id, expected_phase=FrozenInstallPhase.COMPLETE)
+        return FrozenInstallResult("complete", message="validated replacement finalized",
+                                   resolution_manifest=resolution)
 
     def _settle_stale_journal(self, record) -> bool:
         """A journal whose operation is gone: only a fully verified, committed or rolled-back one is a leftover."""
@@ -5064,6 +5179,10 @@ class FrozenInstallCoordinator:
             return FrozenInstallResult(
                 "failed", code="REPLACEMENT_RECOVERY_NOT_AVAILABLE",
                 message="the interrupted operation changed; nothing was recovered")
+        if transaction.phase is FrozenInstallPhase.FINALIZING or (
+                transaction.phase is FrozenInstallPhase.COMPLETE
+                and transaction.status_code == "REPLACEMENT_FINALIZED"):
+            return self.retry_replacement_finalization(transaction)
         if transaction.skin_approval is not None:
             return FrozenInstallResult("needs_attention", transaction=transaction,
                 code="SKIN_APPROVAL_EXPLICIT_CANCELLATION_REQUIRED",
@@ -5090,6 +5209,9 @@ class FrozenInstallCoordinator:
         if replaced is not None and replaced.transaction_id != transaction.transaction_id:
             self._settle_stale_journal(replaced)          # a finished operation's leftovers: tidy, never undo
             replaced = None
+        if replaced is not None and transaction.phase is FrozenInstallPhase.VALIDATING:
+            return FrozenInstallResult("needs_attention", transaction=transaction,
+                code="REPLACEMENT_FINALIZATION_PENDING", message="replacement validation ownership is retained")
         if replaced is not None:
             outcome = self._rollback_replacements(transaction.transaction_id)
             if outcome is _Rollback.DEFERRED:
@@ -5132,9 +5254,9 @@ class FrozenInstallCoordinator:
         return recovery_offer_for(self._safe_inspect(), self.replacement_journal)
 
     def recover_failed_replacement(self, offer: ReplacementRecoveryOffer) -> FrozenInstallResult:
-        """Finish the transaction ``offer`` was read from: put back what it replaced, restore the updater policy
-        and clear it. Refuses, changing nothing, if the transaction or what it would restore is no longer what the
-        user was shown.
+        """Restore the reviewed replacements if the transaction and recovery scope still match.
+
+        Held recovery leaves the owner, hold and updater quarantine in place.
 
         This is the ordinary ``abandon`` with every one of its guards; the updater-policy restoration is never
         waived (``acknowledge_restore_failure`` is not used), so a failure to restore it keeps the transaction
@@ -5146,8 +5268,35 @@ class FrozenInstallCoordinator:
             message="the interrupted operation changed; nothing was recovered")
         current = self.replacement_recovery_offer()
         if (not isinstance(offer, ReplacementRecoveryOffer) or current is None
-                or current.transaction_id != offer.transaction_id or current.items != offer.items):
+                or current.transaction_id != offer.transaction_id or current.items != offer.items
+                or current.held_ids != offer.held_ids):
             return not_available
+        if current.held:
+            try:
+                with self.store.locked_recovery_access() as store:
+                    transaction = store.inspect()
+                    if recovery_offer_for(transaction, self.replacement_journal) != offer:
+                        return not_available
+                    AddonUpdateGuard(self.policy_backend).verify_quarantined()
+                    for addon_id in transaction.activation_hold_ids:
+                        addon = self.installer.get_addon_details(addon_id)
+                        if addon is not None and addon.enabled is not False:
+                            return not_available
+                    outcome = self._rollback_replacements(transaction.transaction_id,
+                        transaction.activation_hold_ids, held_store=store)
+                    if outcome is _Rollback.INCOMPLETE:
+                        return FrozenInstallResult("needs_attention", transaction=transaction,
+                            code="REPLACEMENT_ROLLBACK_INCOMPLETE", message="held restoration remains incomplete")
+                    transaction = store.transition_expected(
+                        transaction_id=transaction.transaction_id,
+                        expected_phase=FrozenInstallPhase.NEEDS_ATTENTION,
+                        new_phase=FrozenInstallPhase.NEEDS_ATTENTION,
+                        status_code="REPLACEMENT_HELD_RESTORED",
+                        status_message="previous versions restored; activation and updater protections remain")
+                    return FrozenInstallResult("needs_attention", transaction=transaction,
+                        code="REPLACEMENT_HELD_RESTORED", message=transaction.status_message)
+            except Exception:
+                return not_available
         transaction = self._safe_inspect()
         if transaction is None or transaction.transaction_id != offer.transaction_id:
             return not_available
@@ -5378,7 +5527,7 @@ class FrozenInstallCoordinator:
         return updated, None
 
     def _platform_recheck(
-        self, transaction, plan, records, *, recoverability, resolution_manifest,
+        self, transaction, plan, records, *, recoverability, resolution_manifest, retain_validation=False,
     ) -> Optional[FrozenInstallResult]:
         """Read-only platform check before success. A lost requirement fails closed; nothing is repaired (D-028)."""
         try:
@@ -5397,6 +5546,7 @@ class FrozenInstallCoordinator:
                 transaction, exc.code,
                 "a Kodi-provided add-on no longer satisfies this build; Build Manager did not change it",
                 recoverability=recoverability, resolution_manifest=resolution_manifest,
+                retain_validation=retain_validation,
             )
         return None
 
@@ -5410,15 +5560,18 @@ class FrozenInstallCoordinator:
         records,
         resolution_manifest,
         recoverability,
+        retain_validation=False,
     ) -> FrozenInstallResult:
-        transaction = self.store.transition_expected(
-            transaction_id=transaction.transaction_id,
-            expected_phase=transaction.phase,
-            new_phase=FrozenInstallPhase.VALIDATING,
-        )
+        if not retain_validation:
+            transaction = self.store.transition_expected(
+                transaction_id=transaction.transaction_id,
+                expected_phase=transaction.phase,
+                new_phase=FrozenInstallPhase.VALIDATING,
+            )
         attention = self._platform_recheck(
             transaction, plan, records,
             recoverability=recoverability, resolution_manifest=resolution_manifest,
+            retain_validation=retain_validation,
         )
         if attention is not None:
             return attention
@@ -5427,14 +5580,16 @@ class FrozenInstallCoordinator:
                 transaction, "FINAL_VALIDATION_FAILED",
                 "frozen software/configuration validation failed",
                 recoverability=recoverability, resolution_manifest=resolution_manifest,
+                retain_validation=retain_validation,
             )
         if transaction.activation_hold_ids and not transaction.activation_hold_released:
-            if transaction.lifecycle_stage is not FrozenLifecycleStage.PRIVATE_VERIFIED:
+            if retain_validation or transaction.lifecycle_stage is not FrozenLifecycleStage.PRIVATE_VERIFIED:
                 return self._attention(
                     transaction, "PRIVATE_RESOURCE_NOT_VERIFIED",
                     "activation hold cannot be released before private verification",
                     recoverability=recoverability,
                     resolution_manifest=resolution_manifest,
+                    retain_validation=retain_validation,
                 )
             transaction = self.store.transition_expected(
                 transaction_id=transaction.transaction_id,
@@ -5456,6 +5611,7 @@ class FrozenInstallCoordinator:
                         "SKIPPED_ADDON_PRESENT",
                         f"skipped add-on {record.addon_id} is present on the target",
                         recoverability=recoverability, resolution_manifest=resolution_manifest,
+                        retain_validation=retain_validation,
                     )
         for node in plan.executable_install_order:
             record = record_map.get(node.addon_id)
@@ -5464,6 +5620,7 @@ class FrozenInstallCoordinator:
                     transaction, "INSTALL_RESOLUTION_MISSING",
                     "install resolution does not cover the final plan",
                     recoverability=recoverability, resolution_manifest=resolution_manifest,
+                    retain_validation=retain_validation,
                 )
             resolved_version = record.resolved_version or node.version
             current = self.installer.get_addon_details(node.addon_id)
@@ -5472,8 +5629,9 @@ class FrozenInstallCoordinator:
                     transaction, "RESOLVED_VERSION_VALIDATION_FAILED",
                     f"resolved version validation failed for {node.addon_id}",
                     recoverability=recoverability, resolution_manifest=resolution_manifest,
+                    retain_validation=retain_validation,
                 )
-            if current.enabled is not node.desired_enabled:
+            if current.enabled is not node.desired_enabled and not retain_validation:
                 self.installer.set_addon_enabled(node.addon_id, node.desired_enabled)
         for node in plan.executable_install_order:
             record = record_map[node.addon_id]
@@ -5484,6 +5642,7 @@ class FrozenInstallCoordinator:
                     transaction, "FINAL_STATE_VALIDATION_FAILED",
                     f"final frozen state validation failed for {node.addon_id}",
                     recoverability=recoverability, resolution_manifest=resolution_manifest,
+                    retain_validation=retain_validation,
                 )
         computed_resolution_manifest = self._make_resolution_manifest(
             manifest, transaction, tuple(records)
@@ -5498,14 +5657,38 @@ class FrozenInstallCoordinator:
                 transaction, "RESOLUTION_FINGERPRINT_MISMATCH",
                 "install resolution identity changed before completion",
                 recoverability=recoverability, resolution_manifest=resolution_manifest,
+                retain_validation=retain_validation,
             )
         attention = self._platform_recheck(
             transaction, plan, records,
             recoverability=recoverability, resolution_manifest=resolution_manifest,
+            retain_validation=retain_validation,
         )
         if attention is not None:
             return attention
-        self._mark_replacements_committed()      # validated: the replacements are final, nothing below may undo them
+        try:
+            record = self.replacement_journal.load()
+        except ReplacementError:
+            # Retain the validation owner if the replacement evidence is unreadable.
+            return FrozenInstallResult("needs_attention", transaction=transaction,
+                code="REPLACEMENT_FINALIZATION_PENDING", message="replacement evidence could not be read")
+        if record is not None and record.transaction_id == transaction.transaction_id:
+            try:
+                transaction = self.store.transition_expected(
+                    transaction_id=transaction.transaction_id,
+                    expected_phase=FrozenInstallPhase.VALIDATING,
+                    new_phase=FrozenInstallPhase.FINALIZING,
+                    resolution_records=tuple(records),
+                    resolution_fingerprint_value=resolution_manifest.resolution_fingerprint,
+                    resolved_software_fingerprint_value=resolution_manifest.resulting_software_fingerprint)
+            except Exception:
+                return FrozenInstallResult("needs_attention", transaction=transaction,
+                    code="REPLACEMENT_FINALIZATION_PENDING", message="validated replacement fence could not be persisted")
+            result = self._run_replacement_finalization(transaction, resolution_manifest)
+            return replace(result, recoverability=recoverability, resolution_manifest=resolution_manifest)
+        if retain_validation:
+            return self._attention(transaction, "REPLACEMENT_FINALIZATION_PENDING",
+                "replacement validation evidence disappeared", retain_validation=True)
         transaction = self.store.transition_expected(
             transaction_id=transaction.transaction_id,
             expected_phase=FrozenInstallPhase.VALIDATING,
@@ -5532,7 +5715,6 @@ class FrozenInstallCoordinator:
                 "original updater policy could not be restored",
                 recoverability=recoverability, resolution_manifest=resolution_manifest,
             )
-        self._commit_replacements()      # final exact state verified: previous copies are no longer needed
         if transaction.library_target is not None:
             try:
                 from resources.lib.build_library import BuildLibrary
@@ -5576,8 +5758,11 @@ class FrozenInstallCoordinator:
 
     def _attention(
         self, transaction, code: str, message: str, *,
-        recoverability=None, resolution_manifest=None, transaction_updates=None,
+        recoverability=None, resolution_manifest=None, transaction_updates=None, retain_validation=False,
     ) -> FrozenInstallResult:
+        if retain_validation:
+            return FrozenInstallResult("needs_attention", transaction=transaction, code=code, message=message,
+                recoverability=recoverability, resolution_manifest=resolution_manifest)
         try:
             current = self.store.inspect() or transaction
             if current.phase is not FrozenInstallPhase.NEEDS_ATTENTION:
@@ -5782,6 +5967,18 @@ def ensure_frozen_install_guard(
         if startup_observation:
             emit("startup.evidence.guard_frozen_owner_absent")
         return FrozenStartupPrecondition(True)
+    if transaction.phase is FrozenInstallPhase.VALIDATING:
+        try:
+            record = ReplacementJournal(target.root).load()
+        except ReplacementError:
+            return FrozenStartupPrecondition(False, transaction, "REPLACEMENT_FINALIZATION_PENDING")
+        if record is not None and record.transaction_id == transaction.transaction_id:
+            return FrozenStartupPrecondition(False, transaction, "REPLACEMENT_FINALIZATION_PENDING")
+    if (transaction.phase is FrozenInstallPhase.FINALIZING
+            or (transaction.phase is FrozenInstallPhase.COMPLETE
+                and transaction.status_code == "REPLACEMENT_FINALIZED")):
+        return FrozenStartupPrecondition(False, transaction, "REPLACEMENT_FINALIZATION_PENDING",
+                                         "validated replacement finalization requires recovery")
     if transaction.phase in {FrozenInstallPhase.COMPLETE, FrozenInstallPhase.PUBLICATION_PENDING} and transaction.library_target is not None:
         return FrozenStartupPrecondition(False, transaction, "APPLIED_PUBLICATION_PENDING",
                                          "completed association publication requires recovery")
@@ -6179,6 +6376,42 @@ def run_frozen_install_startup(
             code = "SKIN_APPROVAL_PROTECTION_UNVERIFIED"
         return FrozenInstallResult("needs_attention", transaction=pending_approval,
             code=code, message="skin approval state retained; no automatic continuation")
+    if pending_approval is not None and (
+        pending_approval.phase is FrozenInstallPhase.FINALIZING
+        or (pending_approval.phase is FrozenInstallPhase.COMPLETE
+            and pending_approval.status_code == "REPLACEMENT_FINALIZED")
+    ):
+        return FrozenInstallCoordinator(
+            store=target,
+            artifact_store=artifact_store or ArtifactStore(target.root / "frozen-artifacts"),
+            installer=installer or KodiRuntimeFrozenArtifactBackend(),
+            policy_backend=policy_backend or _default_policy_backend(),
+            manifest_loader=manifest_loader,
+        ).retry_replacement_finalization(pending_approval)
+    if pending_approval is not None and pending_approval.phase is FrozenInstallPhase.VALIDATING:
+        try:
+            record = ReplacementJournal(target.root).load()
+            if record is not None and record.transaction_id == pending_approval.transaction_id:
+                coordinator = FrozenInstallCoordinator(
+                    store=target,
+                    artifact_store=artifact_store or ArtifactStore(target.root / "frozen-artifacts"),
+                    installer=installer or KodiRuntimeFrozenArtifactBackend(),
+                    policy_backend=policy_backend or _default_policy_backend(),
+                    manifest_loader=manifest_loader, session_id_provider=session_id_provider,
+                )
+                session = _valid_uuid(coordinator.session_id_provider(), "current_session_id")
+                if session == pending_approval.originating_kodi_session_id:
+                    raise FrozenInstallStateConflict("replacement validation owns the current session")
+                guard = AddonUpdateGuard(coordinator.policy_backend)
+                guard.verify_quarantined()
+                manifest = load_transaction_manifest(pending_approval, manifest_loader)
+                plan, records, resolution = coordinator._restore_resolution(manifest, pending_approval)
+                return coordinator._finalize(pending_approval, plan.strict_plan, guard, manifest=manifest,
+                    records=records, resolution_manifest=resolution, recoverability=plan.summary,
+                    retain_validation=True)
+        except Exception:
+            return FrozenInstallResult("needs_attention", transaction=pending_approval,
+                code="REPLACEMENT_FINALIZATION_PENDING", message="replacement validation requires recovery")
     publication = recover_applied_publication(store=target, policy_backend=policy_backend,
                                                startup_observation=True)
     if publication is not None:

@@ -64,6 +64,53 @@ class PublicationTests(unittest.TestCase):
                          (target.source.entry_id, target.device_profile_id))
         self.assertEqual(applied.resolution_fingerprint, result.resolution_manifest.resolution_fingerprint)
 
+    def test_replacement_finalization_retry_publishes_without_replaying_install(self):
+        from resources.lib.addon_replacement import ReplacementJournal, ReplacementState
+        from resources.lib.frozen_install import FrozenInstalledAddon
+        from tests.test_library_install import DEMO
+
+        prior = self.x.seed_prior_association()
+        target = self.x.target()
+        self.x.backend.installed[DEMO] = FrozenInstalledAddon(DEMO, "0.9.0", True)
+        self.x.backend.artifacts[DEMO] = b"previous software"
+        save = ReplacementJournal.save
+
+        def block_commit(journal, record):
+            if any(entry.state is ReplacementState.COMMITTED for entry in record.entries):
+                raise OSError("commit marker unavailable")
+            save(journal, record)
+
+        with patch.object(ReplacementJournal, "save", block_commit):
+            result = self.install(target)
+        self.assertEqual(result.code, "REPLACEMENT_FINALIZATION_PENDING", result)
+        self.assertEqual(self.library.current_applied_association(), prior)
+        self.assertIsNone(self.library.pending_publication())
+        self.assertEqual(len(self.x.backend.kept), 1)
+        def startup():
+            return run_frozen_install_startup(
+                bm020_status=None, store=self.x.store, policy_backend=self.x.policy,
+                installer=self.x.backend, configuration_runner=forbidden)
+
+        with (
+            patch.object(self.x.backend, "install_exact", side_effect=AssertionError("install replay")),
+            patch.object(self.x.backend, "swap_exact", side_effect=AssertionError("swap replay")),
+            patch.object(self.x.backend, "restore_previous", side_effect=AssertionError("rollback")),
+        ):
+            with patch.object(frozen_install, "recover_applied_publication", side_effect=ProcessInterrupted):
+                with self.assertRaises(ProcessInterrupted):
+                    startup()
+            owner = self.x.store.inspect()
+            self.assertIs(owner.phase, FrozenInstallPhase.COMPLETE)
+            self.assertEqual(self.library.current_applied_association(), prior)
+            with self.assertRaises(frozen_install.FrozenInstallStateConflict):
+                self.x.store.clear()
+            with self.assertRaises(frozen_install.FrozenInstallStateConflict):
+                self.x.store.clear_expected(transaction_id=owner.transaction_id, expected_phase=owner.phase)
+            result = startup()
+        self.assert_complete(target, result)
+        self.assertEqual(self.x.backend.installed[DEMO].version, "1.0.0")
+        self.assertEqual(self.x.backend.kept, {})
+
     def test_canonical_acknowledged_startup_observes_roots_and_completes_without_writes(self):
         target = self.x.target()
         self.assert_complete(target, self.install(target))

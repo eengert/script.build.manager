@@ -687,6 +687,8 @@ class AddonSwapper:
                     # A half-built or complete NEW copy under our own stage name: never the old copy, because
                     # the live name still holds the old one.
                     self._remove(keep_root, _STAGE_NAME)
+                _fsync_durable(parent)
+                if keep_root is not None:
                     _fsync_durable(keep_root)
                 return "unchanged"
             if live is not None and not from_here and not versions_equal(live, entry.to_version):
@@ -745,7 +747,7 @@ class AddonSwapper:
             try:
                 self._remove(root, entry.token)
             except FileNotFoundError:
-                return
+                pass
             _fsync_durable(root)
         finally:
             os.close(root)

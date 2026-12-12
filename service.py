@@ -122,7 +122,7 @@ def main() -> None:
             frozen_result = run_frozen_install_startup(bm020_status=status)
             _settle_presentation(presentation, frozen_result)
             if (frozen_result is not None and frozen_result.succeeded
-                    and status.code == "APPLIED_PUBLICATION_PENDING"):
+                    and status.code in ("APPLIED_PUBLICATION_PENDING", "REPLACEMENT_FINALIZATION_PENDING")):
                 from dataclasses import replace
                 from resources.lib.startup import StartupClassification
                 status = replace(status, classification=StartupClassification.NO_TRANSACTION,

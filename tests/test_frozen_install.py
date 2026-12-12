@@ -2317,10 +2317,12 @@ class FrozenInstallTest(unittest.TestCase):
         for forbidden in ("reassert_required", "reassert", "engage", "set_policy"):
             self.assertNotIn(forbidden, calls, forbidden)
         self.assertEqual(calls.get("engage_with_original"), ["install"])
-        self.assertEqual(sorted(calls.get("restore_original", [])), ["_finalize", "abandon"])
+        self.assertEqual(sorted(calls.get("restore_original", [])),
+                         ["_finalize", "_finish_replacement_finalization", "abandon"])
         self.assertEqual(
             sorted(calls.get("verify_quarantined", [])),
-            ["ensure_frozen_install_guard", "install", "resume_after_restart", "retry_held_quiescence"],
+            ["ensure_frozen_install_guard", "install", "recover_failed_replacement",
+             "resume_after_restart", "retry_held_quiescence", "run_frozen_install_startup"],
         )
 
     def test_explicit_abandon_restores_policy_without_rollback(self):
