@@ -13,7 +13,7 @@ from resources.lib.build_library import LibraryInstallTarget
 from resources.lib.frozen_install import operation_scope
 from resources.lib.frozen_resolution import InstallResolution, ResolutionChoice
 from resources.lib.install_workflow import (
-    reserve_result, result_message, runtime_library_services, settle_library_plan, terminal_outcome)
+    check_preview, reserve_result, result_message, runtime_library_services, settle_library_plan, terminal_outcome)
 from resources.lib.plan_model import PlanState
 from resources.lib.ui import repair_view as view
 
@@ -32,6 +32,9 @@ class _RepairDecisions:
 
     def prepare_install(self, prepare):
         return self._ui.repair_prepare(prepare)
+
+    def check_preview(self, work):
+        return check_preview(self._ui, work)
 
 
 class _Session:
@@ -140,7 +143,9 @@ class UpdateRepairWorkflow:
                 return None
             if ui.repair_approve(session.summary(), model) is not True:
                 return None
-            check = self.plan.validate(target, plan.review)
+            check = check_preview(ui, lambda _stage: self.plan.validate(target, plan.review))
+            if check is None:
+                return None
             if not check.is_current:
                 ui.repair_message(view.S_STALE)
                 continue  # fresh preview and a new explicit approval, never silent approval

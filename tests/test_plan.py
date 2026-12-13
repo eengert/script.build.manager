@@ -6,11 +6,12 @@ import io
 import json
 import os
 import shutil
+import sys
 import unittest
 import zipfile
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from resources.lib import addons, artifacts, frozen_install
 from resources.lib.addon_replacement import InstalledDependent, ReplacementFacts
@@ -818,6 +819,58 @@ class InputsAndOperations(PlanBase):
 
 
 class EdgeCases(PlanBase):
+    def test_af3_preview_defers_only_uninitialized_icon_text_for_verified_replacement(self):
+        from resources.lib.af3 import AF3_ENABLE_ICON_TEXT_KEY as key, AF3_SKIN_ID as skin
+        from resources.lib.config import (
+            ConfigSetting, ConfigSettingType, ConfigTargetKind, ConfigurationInspector,
+            KodiRuntimeConfigurationBackend, ReadOnlyConfigurationBackend,
+        )
+        from resources.lib.manifest import ManagedSettingScope
+        from resources.lib.ui.plan_view import ReviewViewModel
+
+        h = self.current(with_private=False, with_resource=False)
+        h.rebuild(skin_id=skin)
+        h.desired = replace(h.desired, config=replace(
+            h.desired.config, managed_files=(),
+            managed_settings=(ManagedSettingScope(skin, (key,), ConfigTargetKind.SKIN),)))
+        h.effective = replace(h.effective, files=(), settings=(
+            ConfigSetting(skin, key, ConfigSettingType.BOOL, True, "pkg", ConfigTargetKind.SKIN),))
+        h.kodi.skin = skin
+        h.kodi.addons[skin] = ("3.3.12", True)
+        version = Mock(return_value="3.3.12")
+        xbmc = Mock()
+        xbmc.getSkinDir.return_value = skin
+        xbmc.executeJSONRPC.return_value = '{"error":{"code":-32602}}'
+        xbmcvfs = Mock()
+        read = xbmcvfs.File.return_value.read
+        xbmcaddon = Mock()
+        xbmcaddon.Addon.return_value.getAddonInfo = version
+        inspector = ConfigurationInspector(ReadOnlyConfigurationBackend(KodiRuntimeConfigurationBackend()))
+        service = h.plan_service(status=h.owners(configuration_inspector=inspector))
+
+        with patch.dict(sys.modules, {"xbmc": xbmc, "xbmcvfs": xbmcvfs, "xbmcaddon": xbmcaddon}):
+            for saved, xml, expected, diagnostic in (
+                ("3.7.3", "<settings/>", PlanState.CHANGES_READY, None),
+                ("3.7.3", "<settings>", PlanState.INCOMPLETE, 33082),
+                ("3.7.4", "<settings/>", PlanState.INCOMPLETE, 33081),
+                ("3.3.12", "<settings/>", PlanState.INCOMPLETE, None),
+            ):
+                with self.subTest(saved=saved, xml=xml):
+                    h.set_graph(without=(SKIN,), extra=((skin, saved, SKIN_TYPE, ()),))
+                    read.return_value = xml
+                    plan = service.preview(h.plan_target())
+                    self.assertEqual(plan.state, expected)
+                    if expected is PlanState.CHANGES_READY:
+                        self.assertEqual(self.row(plan, skin).action, SoftwareAction.REPLACE_EXACT)
+                        self.assertEqual(plan.settings.changing, 1)
+                    if diagnostic is not None:
+                        lines = [line for section in ReviewViewModel.from_plan(plan).sections
+                                 for line in section.lines]
+                        self.assertIn((diagnostic, f"{skin} / {key}"),
+                                      [(line.string_id, line.name) for line in lines])
+        xbmc.getCondVisibility.assert_not_called()
+        xbmc.executebuiltin.assert_not_called()
+
     def test_an_incomplete_frozen_capture_is_not_a_plan_the_installer_would_accept(self):
         h = self.current()
         h.frozen = replace(h.frozen, capture_status=CaptureStatus.INCOMPLETE_PROVENANCE)
@@ -1250,7 +1303,7 @@ class Contract(unittest.TestCase):
         from dataclasses import fields
         import resources.lib.plan_model as model
         allowed_text = {"addon_id", "display_name", "version", "installed_version", "skin_id", "current_skin_id",
-                        "checked_at", "retained_fingerprint"}
+                        "checked_at", "retained_fingerprint", "read_issues"}
         for cls in (model.SoftwareRow, model.PlanBlocker, model.SkinPlan, model.SettingsPlan,
                     model.PrivatePlan, model.RestartPlan, model.BuildPlan, model.ReviewCheck,
                     model.ReviewIdentity):

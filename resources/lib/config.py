@@ -217,6 +217,14 @@ class ConfigAddonUnavailableError(ConfigBackendError):
     """
 
 
+class ConfigSkinSettingUninitialized(ConfigBackendError):
+    """A well-formed skin settings file has no entry for a typed target."""
+
+    def __init__(self, message: str, *, can_initialize: bool) -> None:
+        super().__init__(message)
+        self.can_initialize = can_initialize
+
+
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
@@ -1375,7 +1383,7 @@ class ConfigurationManager:
         validate_skin_settings({s.target: s for s in effective.settings})
         results: List[ConfigOperationResult] = []
         for setting in effective.settings:
-            results.append(self._apply_setting(setting))
+            results.append(self._apply_setting(setting, allow_initialization=True))
         for config_file in effective.files:
             results.append(self._apply_file(config_file))
         return ConfigApplyResult(
@@ -1409,7 +1417,7 @@ class ConfigurationManager:
 
     # -- settings -----------------------------------------------------------
 
-    def _apply_setting(self, setting: ConfigSetting) -> ConfigOperationResult:
+    def _apply_setting(self, setting: ConfigSetting, *, allow_initialization=False) -> ConfigOperationResult:
         expected = _setting_identity(setting.setting_type, setting.value)
         context = (
             f"{setting.addon_id}/{setting.key}"
@@ -1447,6 +1455,10 @@ class ConfigurationManager:
             current = _check_runtime_value(
                 setting.setting_type, current, context=f"read {context}"
             )
+        except ConfigSkinSettingUninitialized as exc:
+            if not (allow_initialization and exc.can_initialize):
+                return failure(f"could not read {context}: {exc}", None)
+            previous = None
         except ConfigAddonUnavailableError as exc:
             return failure(
                 f"add-on {setting.addon_id!r} is not installed or cannot be "
@@ -1455,10 +1467,10 @@ class ConfigurationManager:
             )
         except ConfigBackendError as exc:
             return failure(f"could not read {context}: {exc}", None)
+        else:
+            previous = _setting_identity(setting.setting_type, current)
 
-        previous = _setting_identity(setting.setting_type, current)
-
-        if values_equal(setting.setting_type, current, setting.value):
+        if previous is not None and values_equal(setting.setting_type, current, setting.value):
             return ConfigOperationResult(
                 kind=ConfigOperationKind.SETTING,
                 package_id=setting.package_id,
@@ -1613,6 +1625,7 @@ class ConfigTargetCheck(str, Enum):
     """Outcome of comparing one managed target with its desired value."""
     MATCHES = "matches"
     DIFFERS = "differs"
+    UNINITIALIZED = "uninitialized"
     UNREADABLE = "unreadable"
 
 
@@ -1621,8 +1634,8 @@ class ConfigInspectionResult:
     """Read-only comparison of desired configuration with current state.
 
     Carries target identities and an outcome per target — never a current or
-    desired value, and never a read-error message (infrastructure failures are
-    only ``UNREADABLE``, which is not evidence of drift).
+    desired value or backend error message. An absent skin entry only requires
+    a write when the runtime backend verifies that it can initialize the entry.
     """
     effective_identity: str = ""
     setting_checks: Tuple[Tuple[Tuple[str, str, str], ConfigTargetCheck], ...] = ()
@@ -1647,7 +1660,7 @@ class ConfigInspectionResult:
 
     @property
     def unreadable(self) -> int:
-        return self._count(ConfigTargetCheck.UNREADABLE)
+        return self._count(ConfigTargetCheck.UNREADABLE) + self._count(ConfigTargetCheck.UNINITIALIZED)
 
     @property
     def validation_state(self) -> ConfigurationValidationState:
@@ -1682,7 +1695,7 @@ class ConfigurationInspector:
         return ConfigInspectionResult(
             effective_identity=effective.identity,
             setting_checks=tuple(
-                (setting.target, self._check_setting(setting))
+                (setting.target, self._check_setting(setting, allow_initialization=True))
                 for setting in effective.settings
             ),
             file_checks=tuple(
@@ -1701,7 +1714,7 @@ class ConfigurationInspector:
             ),
         )
 
-    def _check_setting(self, setting: ConfigSetting) -> ConfigTargetCheck:
+    def _check_setting(self, setting: ConfigSetting, *, allow_initialization=False) -> ConfigTargetCheck:
         read = (
             self._reader.get_setting
             if setting.target_kind is ConfigTargetKind.ADDON
@@ -1713,6 +1726,9 @@ class ConfigurationInspector:
                 read(setting.addon_id, setting.key, setting.setting_type),
                 context="inspect",
             )
+        except ConfigSkinSettingUninitialized as exc:
+            return (ConfigTargetCheck.DIFFERS if allow_initialization and exc.can_initialize
+                    else ConfigTargetCheck.UNINITIALIZED)
         except Exception:
             return ConfigTargetCheck.UNREADABLE
         return (
@@ -1966,8 +1982,12 @@ class KodiRuntimeConfigurationBackend(ConfigurationBackend):
     def get_skin_setting(
         self, addon_id: str, key: str, setting_type: ConfigSettingType
     ) -> object:
+        from resources.lib.skin import SkinSettingUninitialized
+
         try:
             return self._skin_backend().get_setting(addon_id, key, setting_type)
+        except SkinSettingUninitialized as exc:
+            raise ConfigSkinSettingUninitialized(str(exc), can_initialize=exc.can_initialize) from exc
         except ConfigBackendError:
             raise
         except Exception as exc:

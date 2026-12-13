@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from resources.lib.addon_replacement import assess_replacement, package_abi_floor
+from resources.lib.af3 import AF3_SKIN_ID
 from resources.lib.artifacts import ArtifactStore, validate_addon_zip
 from resources.lib.build_identity import (
     IdentityCode,
@@ -472,7 +473,8 @@ class BuildPlanService:
         final_map = self._final_state(frozen, software, actual_map)
         self._stage_two(projected_desired, actual, final_map, frozen, software, gaps, blockers)
         skin = self._skin(desired, actual, software, gaps, blockers, material)
-        settings = self._settings(projected_desired, effective, actual_map, final_map, gaps, material)
+        settings = self._settings(projected_desired, effective, actual_map, final_map,
+                                  gaps, material, af3_row=software.rows.get(AF3_SKIN_ID))
         private = self._private(projected_desired, frozen, actual_map, gaps, blockers, material)
 
         order = {addon_id: index for index, addon_id in enumerate(software.install_order)}
@@ -915,11 +917,14 @@ class BuildPlanService:
         kind = SkinPlanKind.CURRENT if current == skin_id else SkinPlanKind.SWITCH
         return SkinPlan(kind, skin_id, current, name)
 
-    def _settings(self, desired, effective, actual_map, final_map, gaps, material) -> SettingsPlan:
+    def _settings(self, desired, effective, actual_map, final_map, gaps, material, *, af3_row=None) -> SettingsPlan:
         if desired.config is None:
             return SettingsPlan(SettingsPlanKind.NOT_APPLICABLE)
+        from resources.lib.af3 import (
+            AF3_3312_VERSION, AF3_ENABLE_ICON_TEXT_KEY, AF3_ICON_TEXT_VERIFIED_VERSION,
+            AF3PolicyError, AF3TargetVersionError, validate_configuration_version,
+        )
         try:
-            from resources.lib.af3 import AF3PolicyError, AF3TargetVersionError, validate_configuration_version
             validate_configuration_version(effective, {a: item.version for a, item in final_map.items()},
                 desired.config.private_settings)
             inspection = self._o.status.configuration_inspector.inspect(effective)
@@ -935,19 +940,37 @@ class BuildPlanService:
             material[IdentityComponent.CONFIGURATION] = ["unavailable"]
             return SettingsPlan(SettingsPlanKind.UNAVAILABLE)
         differing = waiting = unreadable = 0
-        for (_kind, owner, _key), check in inspection.setting_checks:
+        read_issues = []
+        file_read_failed = False
+        icon_text = ("skin", AF3_SKIN_ID, AF3_ENABLE_ICON_TEXT_KEY)
+        initializes_icon_text = (
+            af3_row is not None
+            and af3_row.action is SoftwareAction.REPLACE_EXACT
+            and af3_row.installed_version == AF3_3312_VERSION
+            and final_map[AF3_SKIN_ID].version == AF3_ICON_TEXT_VERIFIED_VERSION
+            and any(s.target == icon_text and s.setting_type.value == "bool" for s in effective.settings)
+        )
+        for (kind, owner, key), check in inspection.setting_checks:
             if check is ConfigTargetCheck.DIFFERS:
                 differing += 1
-            elif check is ConfigTargetCheck.UNREADABLE:
+            elif check in (ConfigTargetCheck.UNREADABLE, ConfigTargetCheck.UNINITIALIZED):
                 if owner not in actual_map and owner in final_map:
                     waiting += 1            # its owner is installed first, then the setting is written
+                elif (check is ConfigTargetCheck.UNINITIALIZED and initializes_icon_text
+                      and (kind, owner, key) == icon_text):
+                    waiting += 1            # the verified replacement supports this absent boolean
                 else:
                     unreadable += 1
+                    label = f"{owner} / {key}"
+                    if (_ADDON_ID.fullmatch(owner) and len(label) <= 140
+                            and re.fullmatch(r"[A-Za-z0-9._-]+", key)):
+                        read_issues.append((label, check is ConfigTargetCheck.UNINITIALIZED))
         for _destination, check in inspection.file_checks:
             if check is ConfigTargetCheck.DIFFERS:
                 differing += 1
             elif check is ConfigTargetCheck.UNREADABLE:
                 unreadable += 1
+                file_read_failed = True
         material[IdentityComponent.CONFIGURATION] = {
             "effective": effective.identity,
             "settings": sorted([list(t), c.value] for t, c in inspection.setting_checks),
@@ -956,7 +979,8 @@ class BuildPlanService:
         }
         if unreadable:
             gaps.append(CheckGap.CONFIGURATION_UNAVAILABLE)
-            return SettingsPlan(SettingsPlanKind.UNAVAILABLE)
+            return SettingsPlan(SettingsPlanKind.UNAVAILABLE, read_issues=tuple(read_issues),
+                                file_read_failed=file_read_failed)
         if differing + waiting:
             return SettingsPlan(SettingsPlanKind.CHANGES, differing + waiting)
         return SettingsPlan(SettingsPlanKind.CURRENT)

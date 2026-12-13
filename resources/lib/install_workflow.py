@@ -11,7 +11,12 @@ from resources.lib.status_model import OperationKind
 from resources.lib.ui.plan_view import ReviewViewModel
 
 
-def settle_library_plan(ui, service, preparation, target):
+def check_preview(ui, work):
+    presenter = getattr(type(ui), 'check_preview', None)
+    return presenter(ui, work) if presenter else work(lambda _line: False)
+
+
+def settle_library_plan(ui, service, preparation, target, *, load_target=None):
     """Fresh previews until no missing-package decision or unprepared package remains.
 
     Returns ``(target, plan, model)`` for a plan the user may review, or ``None``
@@ -21,13 +26,26 @@ def settle_library_plan(ui, service, preparation, target):
     anything, and the caller must review the resulting fresh plan.
     """
     while True:
-        plan = call('install.preview', lambda: service.preview(target))
-        def convert_plan():
-            repository_current = call('install.plan_conversion.repository_current', lambda: tuple(
-                aid for aid, choice in target.choices if choice is DecisionChoice.INSTALL_CURRENT))
-            return ReviewViewModel.from_plan(plan, fully_listed=True,
-                                             repository_current=repository_current, diagnostic=emit)
-        model = call('install.plan_conversion', convert_plan)
+        def preview(stage):
+            current = load_target() if load_target is not None else target
+            if stage(33079):
+                return None
+            plan = call('install.preview', lambda: service.preview(current))
+            if stage(33080):
+                return None
+
+            def convert_plan():
+                repository_current = call('install.plan_conversion.repository_current', lambda: tuple(
+                    aid for aid, choice in current.choices if choice is DecisionChoice.INSTALL_CURRENT))
+                return ReviewViewModel.from_plan(plan, fully_listed=True,
+                                                 repository_current=repository_current, diagnostic=emit)
+            return current, plan, call('install.plan_conversion', convert_plan)
+
+        checked = check_preview(ui, preview)
+        if checked is None:
+            return None
+        target, plan, model = checked
+        load_target = None
         if plan.state is PlanState.DECISION_REQUIRED:
             if not model.decisions:
                 ui.install_message(32814)
@@ -84,12 +102,14 @@ class InstallWorkflow:
         profile = call('install.profile_selection', lambda: ui.choose_install_profile(entry.device_profiles))
         if profile is None:
             return
-        target = call('install.target', lambda: self.library.plan_target(entry.entry_id, profile))
+        target = None
+        load_target = lambda: call('install.target', lambda: self.library.plan_target(entry.entry_id, profile))
         while True:
-            settled = settle_library_plan(ui, self.plan, self.preparation, target)
+            settled = settle_library_plan(ui, self.plan, self.preparation, target, load_target=load_target)
             if settled is None:
                 return
             target, plan, model = settled
+            load_target = None
             if plan.state is not PlanState.CHANGES_READY:
                 ui.show_install_review(model)
                 return
@@ -98,7 +118,10 @@ class InstallWorkflow:
                 return
             if not call('install.confirmation', lambda: ui.confirm_install(entry, profile, model)):
                 return
-            check = call('install.validation', lambda: self.plan.validate(target, plan.review))
+            check = check_preview(ui, lambda _stage: call(
+                'install.validation', lambda: self.plan.validate(target, plan.review)))
+            if check is None:
+                return
             if not check.is_current:
                 ui.install_message(32808)
                 continue  # fresh preview and a new explicit confirmation, never silent approval

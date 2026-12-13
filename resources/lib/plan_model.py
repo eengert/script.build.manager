@@ -400,16 +400,26 @@ class SkinPlan:
 
 @dataclass(frozen=True)
 class SettingsPlan:
-    """A count only: how many managed settings and files would be written."""
+    """Managed change count or value-free diagnostics for public settings."""
 
     kind: SettingsPlanKind
     changing: int = 0
+    read_issues: Tuple[Tuple[str, bool], ...] = ()
+    file_read_failed: bool = False
 
     def __post_init__(self) -> None:
         _require(isinstance(self.kind, SettingsPlanKind), "unsupported settings plan")
         _require(_is_count(self.changing), "unsupported settings count")
         _require((self.kind is SettingsPlanKind.CHANGES) == (self.changing > 0),
                  "settings plan and count disagree")
+        _require(type(self.file_read_failed) is bool and isinstance(self.read_issues, tuple),
+                 "invalid settings read diagnostics")
+        _require(not (self.read_issues or self.file_read_failed)
+                 or self.kind is SettingsPlanKind.UNAVAILABLE, "unexpected settings read diagnostics")
+        for label, uninitialized in self.read_issues:
+            _require(isinstance(label, str) and len(label) <= 140
+                     and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]* / [A-Za-z0-9._-]+", label)
+                     and type(uninitialized) is bool, "invalid public setting identity")
 
 
 @dataclass(frozen=True)

@@ -1,3 +1,7 @@
+# D-055 native preview corrections — 2026-12-13
+
+- Baseline `f12eb824267ca9218d9a04aa2b0492641746c49d`. Corrected preview feedback and the observed AF3 settings-read blocker. Both corrections await independent review before Test.app restaging or resumed Install qualification.
+
 # D-055 retained private-resource source correction — 2026-12-13
 
 - Corrected the held-resource blocker from independent review of `c1308cd5c4fe6e38b994f34acff17973b8cf50a6`. Offline evidence only. The next gate is independent re-review of the correction.

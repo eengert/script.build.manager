@@ -108,9 +108,9 @@ class AF3PrivatePolicyTests(unittest.TestCase):
         original = BuildPlanService._settings
         reached = []
 
-        def record_settings(service, desired, effective, actual_map, final_map, gaps, material):
+        def record_settings(service, desired, effective, actual_map, final_map, gaps, material, **kwargs):
             reached.append((final_map[AF3].version, desired.config.private_settings))
-            return original(service, desired, effective, actual_map, final_map, gaps, material)
+            return original(service, desired, effective, actual_map, final_map, gaps, material, **kwargs)
 
         with patch.object(BuildPlanService, '_settings', record_settings), h.instrumented():
             plan = service.preview(h.plan_target())

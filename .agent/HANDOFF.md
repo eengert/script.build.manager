@@ -1,3 +1,9 @@
+# D-055 native preview corrections — 2026-12-13
+
+- The shared Install and Update / Repair preview shows indeterminate stage text and closes before decisions, review and errors. Existing separate Apply approval and fresh validation still gate execution.
+- The AF3 3.3.12-to-3.7.3 plan defers an uninitialized public `HomeSwitcher.EnableIconText` only for the verified exact replacement. The public configuration apply path verifies persistence and readback when initializing that key on active 3.7.3. Genuine failures remain blocking.
+- The guarded affected run passed 897 tests and four in-memory fault probes were detected. The broader run was stopped without a final result. See `.qualification-evidence/d055-preview-correction-20261213/VALIDATION.md` for evidence. Independent review is the next gate. No Test.app mutation or restaging occurred.
+
 # D-055 retained private-resource source correction — 2026-12-13
 
 - Corrected the exact-only owner and Python provider gates on baseline `c1308cd5c4fe6e38b994f34acff17973b8cf50a6`. Kept archive and installed descriptor identities distinct.

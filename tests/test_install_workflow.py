@@ -14,6 +14,7 @@ from resources.lib.frozen_install import FrozenInstallResult
 from resources.lib.frozen_resolution import ResolutionChoice
 from resources.lib.repository_preparation import PreparationCode
 from resources.lib.ui.native_dialogs import NativeDialogs
+from resources.lib.ui.progress import ModalProgress
 from resources.lib.ui.controller import Route
 from tests.test_create_workflow import NativeDialog as BaseNativeDialog
 from resources.lib.ui.create_dialogs import CreateDialogs
@@ -121,6 +122,75 @@ class WorkflowTests(unittest.TestCase):
                 self.run_flow()
                 self.library.plan_target.assert_not_called()
                 self.assert_no_execution()
+
+    def test_native_preview_covers_target_load_and_repeated_review_and_always_closes(self):
+        handles = []
+
+        def open_dialog():
+            handle = Mock()
+            handle.iscanceled.return_value = False
+            handles.append(handle)
+            return handle
+
+        progress = ModalProgress(SimpleNamespace(DialogProgress=open_dialog), str, keeper=False)
+        native = NativeDialogs(Addon(), Mock(), lambda _: None, progress=progress)
+        native.choose_install_build = Mock(return_value=self.entry)
+        native.choose_install_profile = Mock(return_value="other")
+        native.show_install_review = Mock(side_effect=lambda _: self.assertFalse(progress.active))
+        for outcome in ("review", "cancel", "error", "review"):
+            def load(*_):
+                self.assertTrue(progress.active)
+                return self.target
+
+            def preview(_):
+                self.assertTrue(progress.active)
+                if outcome == "error":
+                    raise RuntimeError("fixture")
+                if outcome == "cancel":
+                    handles[-1].iscanceled.return_value = True
+                return plan(PlanState.NO_CHANGES)
+
+            self.library.plan_target.side_effect = load
+            self.service.preview.side_effect = preview
+            native.show_install_review.reset_mock()
+            if outcome == "error":
+                with self.assertRaises(RuntimeError):
+                    self.workflow.run(native)
+            else:
+                self.workflow.run(native)
+            self.assertFalse(progress.active)
+            handles[-1].close.assert_called_once()
+            self.assertTrue(all(c.args[0] == -1 for c in handles[-1].update.call_args_list))
+            self.assertIn((-1, "33078"), [c.args for c in handles[-1].update.call_args_list])
+            self.assertEqual(native.show_install_review.call_count, int(outcome == "review"))
+            if outcome == "review":
+                self.assertEqual([c.args[1] for c in handles[-1].update.call_args_list],
+                                 ["33078", "33079", "33080"])
+        self.assertEqual(len(handles), 4)
+        self.assert_no_execution()
+
+    def test_cancelling_current_revalidation_never_executes_an_approved_plan(self):
+        handle = Mock()
+        handle.iscanceled.return_value = False
+        progress = ModalProgress(SimpleNamespace(DialogProgress=lambda: handle), str, keeper=False)
+        native = NativeDialogs(Addon(), Mock(), lambda _: None, progress=progress)
+        native.choose_install_build = Mock(return_value=self.entry)
+        native.choose_install_profile = Mock(return_value="other")
+
+        def approve(*_):
+            self.assertFalse(progress.active)
+            return True
+
+        def validate(*_):
+            self.assertTrue(progress.active)
+            handle.iscanceled.return_value = True
+            return ReviewCheck(ReviewFreshness.CURRENT)
+
+        native.confirm_install = Mock(side_effect=approve)
+        self.service.validate.side_effect = validate
+        self.workflow.run(native)
+        self.assertFalse(progress.active)
+        self.assert_no_execution()
 
     def test_non_reviewable_states(self):
         for state in (PlanState.NO_CHANGES, PlanState.BLOCKED, PlanState.INCOMPLETE):

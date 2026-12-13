@@ -73,7 +73,7 @@ CHOICE_LABEL = {
 }
 
 PLAN_TEXT_IDS = frozenset(
-    [32606, S_CLOSE, S_MORE_ITEMS, S_CHECKED_AT, S_ADDONS, S_SKIN, S_SETTINGS, S_PRIVATE, S_RESTART,
+    [32606, 33081, 33082, 33083, S_CLOSE, S_MORE_ITEMS, S_CHECKED_AT, S_ADDONS, S_SKIN, S_SETTINGS, S_PRIVATE, S_RESTART,
      S_CURRENT_MANY, S_CURRENT_ONE, S_UNCHECKED_ADDON, S_ALL_MATCH, S_SETTINGS_MANY,
      S_SETTINGS_ONE, S_RESTART_EXPECTED, S_BLOCKER_GENERIC, S_DECISION_HEADING,
      S_CONFIRMATION_SUMMARY]
@@ -233,13 +233,19 @@ def _sections(plan, repository_current=(), fully_listed=False):
     if plan.state is PlanState.INCOMPLETE:
         lines = [Text(S_UNCHECKED_ADDON, name=r.label) for r in plan.software
                  if r.action is SoftwareAction.UNAVAILABLE]
+        has_read_details = bool(plan.settings.read_issues or plan.settings.file_read_failed)
         if plan.skin.kind is SkinPlanKind.UNAVAILABLE:
             lines.append(Text(SKIN_LINE[SkinPlanKind.UNAVAILABLE]))
         if plan.settings.kind is SettingsPlanKind.UNAVAILABLE:
             lines.append(Text(SETTINGS_LINE[SettingsPlanKind.UNAVAILABLE]))
+            lines.extend(Text(33081 if uninitialized else 33082, name=label)
+                         for label, uninitialized in plan.settings.read_issues)
+            if plan.settings.file_read_failed:
+                lines.append(Text(33083))
         if plan.private.kind is PrivatePlanKind.UNAVAILABLE:
             lines.append(Text(PRIVATE_LINE[PrivatePlanKind.UNAVAILABLE]))
-        lines += [Text(GAP_TEXT[g]) for g in plan.gaps if g in GAP_TEXT]
+        lines += [Text(GAP_TEXT[g]) for g in plan.gaps if g in GAP_TEXT
+                  and not (g is CheckGap.CONFIGURATION_UNAVAILABLE and has_read_details)]
         if not lines:
             lines.append(Text(GAP_TEXT[CheckGap.INSPECTION_FAILED]))
         return (ReviewSection(None, listed_lines(lines)),)

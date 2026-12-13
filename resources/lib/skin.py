@@ -62,6 +62,14 @@ class SkinError(Exception):
     """Base class for skin activation errors."""
 
 
+class SkinSettingUninitialized(SkinError):
+    """Kodi rejected the typed read and valid settings XML lacks this entry."""
+
+    def __init__(self, message, *, can_initialize=False):
+        super().__init__(message)
+        self.can_initialize = can_initialize
+
+
 class SkinValidationError(SkinError):
     """The requested skin add-on ID is malformed."""
 
@@ -746,12 +754,31 @@ class KodiRuntimeSkinSettingsBackend:
                     f"skin setting {addon_id}/{key} has an invalid persisted bool"
                 )
             return text
-        raise SkinError(
+        raise SkinSettingUninitialized(
             f"skin setting {addon_id}/{key} is not declared in persisted skin settings"
         )
 
+    def _fallback_eligible(self, addon_id: str, key: str, kind: str) -> bool:
+        """Check eligibility and return whether a verified target is uninitialized."""
+        try:
+            self._persisted_value(addon_id, key, kind)
+        except SkinSettingUninitialized:
+            from resources.lib.af3 import (
+                AF3_ENABLE_ICON_TEXT_KEY, AF3_ICON_TEXT_VERIFIED_VERSION, AF3_SKIN_ID,
+            )
+            if (addon_id, key, kind) != (AF3_SKIN_ID, AF3_ENABLE_ICON_TEXT_KEY, "bool"):
+                raise
+            import xbmcaddon
+            version = xbmcaddon.Addon(addon_id).getAddonInfo("version")
+            if version != AF3_ICON_TEXT_VERIFIED_VERSION:
+                raise
+            return True
+        return False
+
     def _fallback_read(self, addon_id: str, key: str, kind: str) -> object:
-        self._persisted_value(addon_id, key, kind)
+        if self._fallback_eligible(addon_id, key, kind):
+            # Skin.HasSetting can create an entry and schedule a save in Kodi.
+            raise SkinSettingUninitialized("skin setting is uninitialized", can_initialize=True)
         xbmc = self._xbmc()
         if kind == "bool":
             value = xbmc.getCondVisibility(f"Skin.HasSetting({key})")
@@ -832,8 +859,12 @@ class KodiRuntimeSkinSettingsBackend:
                 "Settings.SetSkinSettingValue", key, value=value,
             )
         except _SkinSettingUnavailable:
-            self._persisted_value(addon_id, key, kind)
-            self._execute_builtin(self._builtin_for_value(key, kind, value))
+            uninitialized = self._fallback_eligible(addon_id, key, kind)
+            command = (f"Skin.SetBool({key},false)" if uninitialized and value is False
+                       else self._builtin_for_value(key, kind, value))
+            self._execute_builtin(command)
+            if uninitialized:
+                self._wait_for_persistence(addon_id, key, kind, value)
             try:
                 verified = self._decode_value(
                     addon_id, key, kind,
@@ -845,7 +876,8 @@ class KodiRuntimeSkinSettingsBackend:
                 raise SkinError(
                     f"skin setting {addon_id}/{key} fallback read-back mismatched"
                 )
-            self._wait_for_persistence(addon_id, key, kind, value)
+            if not uninitialized:
+                self._wait_for_persistence(addon_id, key, kind, value)
             return
         # Kodi's SetSkinSettingValue returns the value it assigned, not an
         # ACK: a bool write of False answers False, and that is a successful

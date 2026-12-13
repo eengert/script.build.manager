@@ -2,6 +2,7 @@
 different revisions, route wiring and presentation safety. Every owner is a fake."""
 from pathlib import Path
 import re
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -19,6 +20,7 @@ from resources.lib.status_model import CheckGap, OperationKind
 from resources.lib.ui import repair_view as repair
 from resources.lib.ui.controller import Route
 from resources.lib.ui.native_dialogs import NativeDialogs
+from resources.lib.ui.progress import ModalProgress
 from resources.lib.ui.create_dialogs import CreateDialogs
 from resources.lib import update_repair_workflow
 from resources.lib.update_repair_workflow import UpdateRepairWorkflow
@@ -155,6 +157,31 @@ class RepairWorkflowTests(unittest.TestCase):
         UpdateRepairWorkflow(self.library, self.service, self.preparation, self.factory)
         self.factory.assert_not_called()
         self.library.current_selection.assert_not_called()
+
+    def test_shared_native_preview_closes_before_decision_and_opens_for_recheck(self):
+        events = []
+
+        def open_dialog():
+            handle = Mock()
+            handle.iscanceled.return_value = False
+            handle.create.side_effect = lambda title, line: events.append((title, line))
+            handle.close.side_effect = lambda: events.append("close")
+            return handle
+
+        addon = Addon()
+        progress = ModalProgress(SimpleNamespace(DialogProgress=open_dialog), addon.getLocalizedString,
+                                 keeper=False)
+        native = NativeDialogs(addon, Mock(), lambda _: None, progress=progress)
+        native.repair_choose_action = Mock(side_effect=["check", None])
+        native.choose_install_decision = Mock(side_effect=lambda _: (
+            events.append("decision") or DecisionChoice.SKIP))
+        native.repair_show_healthy = Mock(side_effect=lambda _: events.append("review"))
+        self.service.preview.side_effect = [plan(PlanState.DECISION_REQUIRED), plan(PlanState.NO_CHANGES)]
+        self.workflow.run(native)
+        opening = ("Build Manager", "Checking build…")
+        self.assertEqual(events, [opening, "close", "decision", opening, "close", "review"])
+        self.service.validate.assert_not_called()
+        self.factory.assert_not_called()
 
     def test_no_verified_association_has_no_fallback_and_no_work(self):
         self.library.associated_plan_target.return_value = None

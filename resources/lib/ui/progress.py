@@ -72,7 +72,7 @@ class ModalProgress:
             raise
         return dialog
 
-    def begin(self, title_id, line_id, cancellable=True):
+    def begin(self, title_id, line_id, cancellable=True, *, indeterminate=False):
         """Open the dialog and take ownership. Returns False, changing nothing, if an operation owns the modal.
         If anything fails, no dialog, keeper or ownership is left behind."""
         with self._lock:
@@ -84,14 +84,24 @@ class ModalProgress:
             self._op += 1
             self._suspension = None
             self._line, self._title_id, self._cancellable = line, title_id, cancellable
-            self._locked, self._cancel_requested, self._percent, self.ignored_cancels = False, False, 0, 0
+            self._locked, self._cancel_requested, self.ignored_cancels = False, False, 0
+            self._percent = -1 if indeterminate else 0
             try:
+                if indeterminate:
+                    self._push()
                 self._start_keeper()
             except BaseException:
                 self._close_dialog()
                 self._owned = False
                 raise
             return True
+
+    def activity(self, line_id):
+        """Update the description while preserving the current progress mode."""
+        with self._lock:
+            if self._dialog is not None and not self._cancel_requested:
+                self._line = self._text(line_id)
+                self._push()
 
     def update(self, percent, line):
         with self._lock:

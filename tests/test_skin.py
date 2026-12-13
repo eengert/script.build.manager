@@ -631,6 +631,47 @@ class TestKodiRuntimeSkinSettingsBackend(unittest.TestCase):
                 backend.get_setting("skin.foo", "Unknown.Setting", "bool")
         xbmc.getCondVisibility.assert_not_called()
 
+    def test_known_uninitialized_af3_bool_is_written_and_verified_only_during_apply(self):
+        from resources.lib.af3 import AF3_ENABLE_ICON_TEXT_KEY as key, AF3_SKIN_ID as skin
+        from resources.lib.config import (
+            ConfigOperationStatus, ConfigSetting, ConfigSettingType, ConfigTargetKind,
+            ConfigurationInspector, ConfigurationManager, EffectiveConfiguration,
+            KodiRuntimeConfigurationBackend, ReadOnlyConfigurationBackend,
+        )
+
+        for value in (False, True):
+            with self.subTest(value=value):
+                backend, xbmc = self._backend([self._missing()] * 14, active=skin)
+                xbmcvfs = self._vfs("<settings/>")
+                handle = xbmcvfs.File.return_value
+                xbmcaddon = MagicMock()
+                xbmcaddon.Addon.return_value.getAddonInfo.return_value = "3.7.3"
+                xbmc.getCondVisibility.return_value = value
+                xbmc.executebuiltin.side_effect = lambda *_: setattr(handle.read, "return_value", (
+                    f'<settings><setting id="{key.lower()}" type="bool">'
+                    f'{str(value).lower()}</setting></settings>'))
+                config_backend = KodiRuntimeConfigurationBackend(skin_settings_backend=backend)
+                setting = ConfigSetting(skin, key, ConfigSettingType.BOOL,
+                                        value, "pkg", ConfigTargetKind.SKIN)
+                effective = EffectiveConfiguration(("pkg",), (setting,), ())
+                inspector = ConfigurationInspector(ReadOnlyConfigurationBackend(config_backend))
+                manager = ConfigurationManager(config_backend)
+                with patch.dict(sys.modules, {"xbmc": xbmc, "xbmcvfs": xbmcvfs, "xbmcaddon": xbmcaddon}):
+                    self.assertEqual(inspector.inspect(effective).differing, 1)
+                    self.assertEqual(inspector.inspect_settings(
+                        (setting,), effective_identity=effective.identity).unreadable, 1)
+                    xbmcaddon.Addon.return_value.getAddonInfo.return_value = "3.3.12"
+                    refused = manager.apply(effective)
+                    self.assertIs(refused.results[0].status, ConfigOperationStatus.FAILED)
+                    xbmc.getCondVisibility.assert_not_called()
+                    xbmc.executebuiltin.assert_not_called()
+                    xbmcaddon.Addon.return_value.getAddonInfo.return_value = "3.7.3"
+                    result = manager.apply(effective)
+                self.assertIs(result.results[0].status, ConfigOperationStatus.UPDATED)
+                self.assertIsNone(result.results[0].previous_identity)
+                command = f"Skin.SetBool({key})" if value else f"Skin.SetBool({key},false)"
+                xbmc.executebuiltin.assert_called_once_with(command, True)
+
     def test_fallback_rejects_xml_type_mismatch(self):
         backend, xbmc = self._backend([self._missing(), self._missing()])
         xbmcvfs = self._vfs(

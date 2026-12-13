@@ -1740,3 +1740,27 @@ msgstr ""
 msgctxt "#33077"
 msgid "Keep installed %s and record it as compatible"
 msgstr ""
+
+msgctxt "#33078"
+msgid "Checking build…"
+msgstr ""
+
+msgctxt "#33079"
+msgid "Checking installed add-ons and settings…"
+msgstr ""
+
+msgctxt "#33080"
+msgid "Preparing the review…"
+msgstr ""
+
+msgctxt "#33081"
+msgid "Setting %s has no entry in the current skin settings. Check that this skin version provides it and initialize it there before checking again."
+msgstr ""
+
+msgctxt "#33082"
+msgid "Could not read setting %s. Check that its add-on or skin is working, then try again."
+msgstr ""
+
+msgctxt "#33083"
+msgid "Could not read a managed configuration file. Check that Kodi can access its profile, then try again."
+msgstr ""

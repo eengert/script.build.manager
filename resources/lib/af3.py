@@ -15,6 +15,7 @@ AF3_SKIN_ID = "skin.arctic.fuse.3"
 AF3_ENABLE_ICONS_KEY = "HomeSwitcher.EnableIcons"
 AF3_ENABLE_ICON_TEXT_KEY = "HomeSwitcher.EnableIconText"
 AF3_3312_VERSION = "3.3.12"
+AF3_ICON_TEXT_VERIFIED_VERSION = "3.7.3"
 AF3_3312_PACKAGE = "af3-3.3.12"
 AF3_3312_KEYS = frozenset((
     "HomeSwitcher.Vertical", "HomeSwitcher.EnableIcons",

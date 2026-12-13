@@ -671,6 +671,27 @@ class NativeDialogs:
             [self.text(CHOICE_LABEL[c]) for c in prompt.choices], 0)
         return prompt.choices[selected] if 0 <= selected < len(prompt.choices) else None
 
+    def check_preview(self, work):
+        if self.progress is None:
+            return work(lambda _line: False)
+        if not self.progress.begin(32000, 33078, indeterminate=True):
+            raise RuntimeError('another operation owns the progress dialog')
+
+        def stage(line_id):
+            if self.progress.cancelled():
+                return True
+            self.progress.activity(line_id)
+            return False
+
+        try:
+            if self.progress.cancelled():
+                return None
+            result = work(stage)
+            return None if self.progress.cancelled() else result
+        finally:
+            self.progress.end()
+            self.settle(200)
+
     def prepare_install(self, prepare):
         # Visible preparation label; this is retrieval, never an installation claim.
         self.viewer(self.text(32101), self.text(32803))
