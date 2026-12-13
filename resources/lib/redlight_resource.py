@@ -122,13 +122,17 @@ class RedLightSettingsAdapter(StructuredPrivateResourceAdapter):
         )
 
     def _validate_declaration(self, declaration: StructuredPrivateResourceDeclaration) -> None:
+        self.validate_source_declaration(declaration, self._addon_version)
+
+    @staticmethod
+    def validate_source_declaration(declaration: StructuredPrivateResourceDeclaration, version: str) -> None:
         if declaration.resource_id != REDLIGHT_RESOURCE_ID:
             raise PrivateResourceCompatibilityError("unsupported Red Light resource")
         if declaration.owner_addon_id != REDLIGHT_ADDON_ID:
             raise PrivateResourceCompatibilityError("unsupported Red Light owner")
         if declaration.schema_id != REDLIGHT_SCHEMA_ID:
             raise PrivateResourceCompatibilityError("unsupported Red Light schema")
-        if self._addon_version not in declaration.supported_versions:
+        if version != REDLIGHT_VERSION or version not in declaration.supported_versions:
             raise PrivateResourceCompatibilityError("unsupported Red Light version")
         if declaration.lifecycle != ResourceLifecycle.QUIESCED.value:
             raise PrivateResourceLifecycleError("Red Light resource must require quiesced lifecycle")

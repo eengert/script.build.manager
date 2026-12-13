@@ -1,3 +1,9 @@
+# D-055 retained private-resource source correction — 2026-12-13
+
+- Corrected the exact-only owner and Python provider gates on baseline `c1308cd5c4fe6e38b994f34acff17973b8cf50a6`. Kept archive and installed descriptor identities distinct.
+- The disposable restart test uses real Build Manager reconciliation, the Red Light adapter, and a mixed source closure. Unsupported retained sources stop before the hold and descriptor changes stop before import. Collect the re-review from the corrected local commit. No native Test.app work was performed.
+- 116 focused tests and 653 affected-subsystem tests passed. Five fault probes were detected. Evidence is in `.qualification-evidence/d055-retained-owner-20261213/VALIDATION.md`.
+
 # D-055 compatibility-first installation — 2026-12-12
 
 - Baseline `7294da854b6b7e7b39976fac7240c6bd87465162`. Install and Update / Repair retain compatible software and bind the actual versions to the applied resolution. Required exchanges continue through D-054 recovery and holds.

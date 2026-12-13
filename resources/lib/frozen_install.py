@@ -3264,6 +3264,7 @@ class FrozenInstallCoordinator:
         registry_backend=None,
         replacement_journal: Optional[ReplacementJournal] = None,
         rollback_root: Optional[Path] = None,
+        installed_addon_source_resolver=None,
     ):
         self.store = store
         self.artifact_store = artifact_store
@@ -3281,6 +3282,7 @@ class FrozenInstallCoordinator:
         self.resolution_decider = resolution_decider
         self.private_overlay_metadata_provider = private_overlay_metadata_provider
         self.registry_backend = registry_backend
+        self.installed_addon_source_resolver = installed_addon_source_resolver
 
     @staticmethod
     def _configuration_profile(configuration_manifest_path: str, device_profile_id: str):
@@ -4345,6 +4347,8 @@ class FrozenInstallCoordinator:
             addon_id for addon_id, record in records.items()
             if record.resolution is InstallResolution.SKIPPED
         )
+        operation_id = active.transaction_id if active_resume else _OPERATION_ID.get() or str(uuid.uuid4())
+
         def validate_execution_material(checked_manifest, checked_desired, checked_policies):
             if any(r.resolution is InstallResolution.REPOSITORY_CURRENT
                    and (r.state is ResolutionState.SELECTED or not r.resolved_version or not r.artifact_sha256)
@@ -4394,6 +4398,19 @@ class FrozenInstallCoordinator:
                 )
             self._check_private_ownership_compatibility(checked_desired, tuple(records.values()))
             if hold_ids:
+                if retained:
+                    from types import SimpleNamespace
+                    from resources.lib.build_manager import validate_retained_resource_sources
+                    from resources.lib.installed_addon_source import KodiInstalledAddonSourceResolver
+
+                    validate_retained_resource_sources(
+                        checked_manifest, SimpleNamespace(
+                            transaction_id=operation_id, manifest_fingerprint=checked_manifest.fingerprint()),
+                        tuple(item for item in checked_desired.config.structured_private_resources
+                              if item.configure_before_activation),
+                        records, self.installer,
+                        self.installed_addon_source_resolver or KodiInstalledAddonSourceResolver(),
+                    )
                 private_overlay_id, private_overlay_fingerprint, private_overlay_required = (
                     self._private_overlay_metadata(
                         checked_desired, checked_manifest.fingerprint()
@@ -4496,7 +4513,7 @@ class FrozenInstallCoordinator:
             else:
                 original = AddonUpdatePolicy(self.policy_backend.get_policy())
                 transaction = FrozenInstallTransaction(
-                    transaction_id=_OPERATION_ID.get() or str(uuid.uuid4()),
+                    transaction_id=operation_id,
                     library_target=library_target,
                     build_id=manifest.build_id,
                     manifest_path=manifest_path,

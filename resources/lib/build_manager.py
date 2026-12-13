@@ -404,6 +404,7 @@ def _verified_python_dependency_sources(
     records_by_id: dict[str, InstallResolutionRecord],
     actual_by_id: dict[str, object],
     source_resolver: object,
+    preflight: bool = False,
 ) -> tuple:
     """Resolve only the required Python-module subtree of a frozen owner."""
     if not isinstance(frozen_manifest, FrozenBuildManifest):
@@ -414,102 +415,97 @@ def _verified_python_dependency_sources(
     nodes_by_id = {node.addon_id: node for node in nodes}
     if len(nodes_by_id) != len(nodes):
         raise ValueError("frozen dependency graph contains duplicate add-ons")
-    owner = nodes_by_id.get(owner_addon_id)
-    owner_record = records_by_id.get(owner_addon_id)
-    owner_registered = actual_by_id.get(owner_addon_id)
-    if (
-        owner is None
-        or owner.system
-        or owner.status is not CaptureStatus.COMPLETE
-        or owner.artifact is None
-        or owner_record is None
-        or owner_record.resolution is not InstallResolution.EXACT
-        or owner_record.state is not ResolutionState.INSTALLED
-        or owner_record.captured_version != owner.version
-        or owner_record.resolved_version != owner.version
-        or owner_record.artifact_sha256 != owner.artifact.sha256
-        or owner_record.artifact_size != owner.artifact.size
-        or owner_record.desired_enabled is not owner.desired_enabled
-        or owner_registered is None
-        or owner_registered.version != owner_record.resolved_version
-    ):
-        raise ValueError("frozen resource owner is missing from the dependency graph")
+    sources = {}
 
-    requested_roots = tuple(sorted(set(required_module_providers.values())))
-    for dependency_id in requested_roots:
-        if not any(
-            edge.addon_id == dependency_id and not edge.optional
-            for edge in owner.dependency_edges
-        ):
-            raise ValueError("required Python module is not a required owner dependency")
-
-    visited = set()
-    dependency_ids = set()
-    pending = list(reversed(requested_roots))
-    while pending:
-        addon_id = pending.pop()
-        if addon_id in visited:
-            continue
-        visited.add(addon_id)
-        node = nodes_by_id.get(addon_id)
-        if node is None and _is_system_dependency(addon_id):
-            continue
-        if node is None:
-            raise ValueError("frozen Python dependency is absent from the dependency graph")
-        if node.system:
-            continue
-        if node.platform_provided:
-            # Kodi supplies a platform-provided module, so it has no managed source. Its
-            # managed dependencies remain part of the required subtree (D-028).
-            for edge in reversed(node.dependency_edges):
-                if not edge.optional:
-                    pending.append(edge.addon_id)
-            continue
-        if (
-            node.status is not CaptureStatus.COMPLETE
-            or node.artifact is None
-            or not node.artifact.sha256
-            or node.artifact.size <= 0
-        ):
-            raise ValueError("frozen Python dependency has no complete exact artifact")
+    def managed_edges(node, *, owner=False):
+        addon_id = node.addon_id
         record = records_by_id.get(addon_id)
         registered = actual_by_id.get(addon_id)
         if (
             record is None
-            or record.resolution is not InstallResolution.EXACT
-            or record.state is not ResolutionState.INSTALLED
             or record.captured_version != node.version
+            or record.desired_enabled is not node.desired_enabled
+            or (not owner and not record.desired_enabled)
+            or record.state not in (
+                (ResolutionState.SELECTED, ResolutionState.INSTALLED)
+                if preflight else (ResolutionState.INSTALLED,)
+            )
+        ):
+            raise ValueError("installed Python dependency state differs from the frozen graph")
+        identity = ManagedAddonSourceIdentity.from_resolution(record, transaction)
+        if record.resolution is InstallResolution.EXACT and (
+            node.status is not CaptureStatus.COMPLETE
+            or node.artifact is None
             or record.resolved_version != node.version
             or record.artifact_sha256 != node.artifact.sha256
             or record.artifact_size != node.artifact.size
-            or record.desired_enabled is not node.desired_enabled
-            or registered is None
-            or registered.version != record.resolved_version
-            or registered.enabled is not record.desired_enabled
         ):
-            raise ValueError(
-                "installed Python dependency state differs from the exact frozen graph"
-            )
-        dependency_ids.add(addon_id)
-        for edge in reversed(node.dependency_edges):
+            raise ValueError("exact Python dependency source differs from the frozen graph")
+        if not preflight or record.resolution is InstallResolution.RETAINED:
+            if (
+                registered is None
+                or getattr(registered, "broken", False)
+                or registered.version != record.resolved_version
+                or (not owner and registered.enabled is not record.desired_enabled)
+            ):
+                raise ValueError("installed Python dependency state differs from the frozen graph")
+        if record.resolution is InstallResolution.RETAINED:
+            source = source_resolver.resolve(identity)
+            sources[addon_id] = source
+            return source.dependency_edges()
+        return node.dependency_edges
+
+    owner = nodes_by_id.get(owner_addon_id)
+    if owner is None or owner.system or owner.platform_provided or owner.is_absent_optional_dependency:
+        raise ValueError("frozen resource owner is missing from the dependency graph")
+    owner_edges = managed_edges(owner, owner=True)
+    requested_roots = frozenset(required_module_providers.values())
+    if not requested_roots.issubset(edge.addon_id for edge in owner_edges if not edge.optional):
+        raise ValueError("required Python module is not a required owner dependency")
+
+    dependency_ids = set()
+    visited, visiting = set(), {owner_addon_id}
+
+    def visit(addon_id):
+        if addon_id in visiting:
+            raise ValueError("frozen Python dependency graph contains a cycle")
+        if addon_id in visited or _is_system_dependency(addon_id):
+            return
+        visited.add(addon_id)
+        node = nodes_by_id.get(addon_id)
+        if node is None or node.is_absent_optional_dependency:
+            raise ValueError("frozen Python dependency is absent from the dependency graph")
+        if node.system:
+            return
+        if node.platform_provided:
+            edges = node.dependency_edges
+        else:
+            edges = managed_edges(node)
+            dependency_ids.add(addon_id)
+        visiting.add(addon_id)
+        for edge in edges:
             if not edge.optional:
-                pending.append(edge.addon_id)
+                visit(edge.addon_id)
+        visiting.remove(addon_id)
+
+    for addon_id in sorted(requested_roots):
+        visit(addon_id)
+    if not requested_roots.issubset(dependency_ids):
+        raise ValueError("required Python dependency source is unavailable")
+
+    from resources.lib.verified_addon_imports import AUDITED_REQUESTS_VERSION, _root_modules
+    if (required_module_providers.get("requests") == "script.module.requests"
+            and records_by_id["script.module.requests"].resolved_version != AUDITED_REQUESTS_VERSION):
+        raise ValueError("Red Light requires the audited Requests version")
 
     resolved = []
     for addon_id in sorted(dependency_ids):
-        record = records_by_id[addon_id]
-        identity = ManagedAddonSourceIdentity(
-            addon_id=addon_id,
-            version=record.resolved_version,
-            artifact_sha256=record.artifact_sha256,
-            artifact_size=record.artifact_size,
-            frozen_transaction_id=transaction.transaction_id,
-            manifest_fingerprint=transaction.manifest_fingerprint,
-        )
-        source = source_resolver.resolve(identity)
-        # A required root must expose its provider from the verified Kodi
-        # module extension. Other exact graph nodes are included only when
-        # their installed metadata declares Python modules.
+        source = sources.get(addon_id)
+        if source is None:
+            if preflight:
+                continue  # the selected exact archive has not necessarily been installed yet
+            source = source_resolver.resolve(ManagedAddonSourceIdentity.from_resolution(
+                records_by_id[addon_id], transaction))
         try:
             roots = source.python_module_roots()
         except Exception as exc:
@@ -522,12 +518,37 @@ def _verified_python_dependency_sources(
             if addon_id in requested_roots:
                 raise ValueError("required Python dependency root is unavailable")
             continue
+        if preflight:
+            names = {name for root in roots for name in _root_modules(root)}
+            if any(name not in names for name, provider in required_module_providers.items()
+                   if provider == addon_id):
+                raise ValueError("required managed Python module is unavailable")
         resolved.append(source)
-
-    resolved_ids = {source.addon_id for source in resolved}
-    if not set(requested_roots).issubset(resolved_ids):
-        raise ValueError("required Python dependency source is unavailable")
     return tuple(resolved)
+
+
+def validate_retained_resource_sources(manifest, transaction, declarations, records, installer, source_resolver):
+    """Check retained source paths and adapter requirements before creating a hold."""
+    actual = {aid: installer.get_addon_details(aid) for aid, record in records.items()
+              if record.resolution is InstallResolution.RETAINED}
+    for declaration in declarations:
+        record = records.get(declaration.owner_addon_id)
+        if record is None or record.resolved_version not in declaration.supported_versions:
+            raise ValueError("selected resource owner version is unsupported")
+        providers = _RESOURCE_REQUIRED_PYTHON_MODULES.get(declaration.adapter_id)
+        if providers:
+            from resources.lib.redlight_resource import RedLightSettingsAdapter
+
+            RedLightSettingsAdapter.validate_source_declaration(declaration, record.resolved_version)
+        if record.resolution is InstallResolution.RETAINED:
+            owner = source_resolver.resolve(ManagedAddonSourceIdentity.from_resolution(record, transaction))
+            if providers:
+                owner.resources_lib_root()
+        if providers:
+            _verified_python_dependency_sources(
+                frozen_manifest=manifest, transaction=transaction, owner_addon_id=record.addon_id,
+                required_module_providers=providers, records_by_id=records, actual_by_id=actual,
+                source_resolver=source_resolver, preflight=True)
 
 
 def _canonical_json(value: object) -> str:
@@ -989,17 +1010,11 @@ class BuildManager:
                 }
                 for declaration in lifecycle_resources:
                     owner_id = declaration.owner_addon_id
-                    if owner_id in owner_contexts:
-                        continue
                     record = records_by_id.get(owner_id)
                     registered = actual_map.get(owner_id)
                     if (
                         record is None
                         or record.state is not ResolutionState.INSTALLED
-                        or record.resolution is InstallResolution.SKIPPED
-                        or not record.resolved_version
-                        or not record.artifact_sha256
-                        or record.artifact_size is None
                         or registered is None
                         or registered.enabled is not False
                         or registered.version != record.resolved_version
@@ -1008,15 +1023,7 @@ class BuildManager:
                         raise ValueError(
                             "held resource owner registry state differs from its frozen resolution"
                         )
-                    identity = ManagedAddonSourceIdentity(
-                        addon_id=record.addon_id,
-                        version=record.resolved_version,
-                        artifact_sha256=record.artifact_sha256,
-                        artifact_size=record.artifact_size,
-                        frozen_transaction_id=transaction.transaction_id,
-                        manifest_fingerprint=transaction.manifest_fingerprint,
-                    )
-                    source = source_resolver.resolve(identity)
+                    source = source_resolver.resolve(ManagedAddonSourceIdentity.from_resolution(record, transaction))
                     required_module_providers = _RESOURCE_REQUIRED_PYTHON_MODULES.get(
                         declaration.adapter_id, {}
                     )
@@ -1040,6 +1047,10 @@ class BuildManager:
                             actual_by_id=actual_map,
                             source_resolver=source_resolver,
                         )
+                    previous_context = owner_contexts.get(owner_id)
+                    if previous_context is not None:
+                        dependency_sources = tuple({item.addon_id: item for item in (
+                            *previous_context.python_dependency_sources, *dependency_sources)}.values())
                     owner_contexts[owner_id] = PrivateResourceOwnerContext(
                         owner_addon_id=owner_id,
                         expected_version=record.resolved_version,

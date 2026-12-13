@@ -8,11 +8,15 @@ ID; public manifest data never supplies an executable path.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import os
 import re
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Callable, Optional
 import xml.etree.ElementTree as ET
+
+from resources.lib.readonly_io import read_regular_file
 
 
 _ADDON_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -38,31 +42,47 @@ class ManagedAddonSourceIdentity:
     addon_id: str
     version: str
     artifact_sha256: str
-    artifact_size: int
+    artifact_size: Optional[int]
     frozen_transaction_id: str
     manifest_fingerprint: str
+    installed_metadata_sha256: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.addon_id, str) or not _ADDON_ID.fullmatch(self.addon_id):
             raise ValueError("managed source add-on ID is invalid")
         if not isinstance(self.version, str) or not self.version or len(self.version) > 128:
             raise ValueError("managed source version is invalid")
-        if not isinstance(self.artifact_sha256, str) or not _SHA256.fullmatch(self.artifact_sha256):
-            raise ValueError("managed source artifact digest is invalid")
-        if isinstance(self.artifact_size, bool) or not isinstance(self.artifact_size, int) or self.artifact_size <= 0:
-            raise ValueError("managed source artifact size is invalid")
+        if self.installed_metadata_sha256 != "":
+            if (not isinstance(self.installed_metadata_sha256, str)
+                    or not _SHA256.fullmatch(self.installed_metadata_sha256)
+                    or self.artifact_sha256 != "" or self.artifact_size is not None):
+                raise ValueError("retained source descriptor identity is invalid")
+        elif (not isinstance(self.artifact_sha256, str) or not _SHA256.fullmatch(self.artifact_sha256)
+              or type(self.artifact_size) is not int or self.artifact_size <= 0):
+            raise ValueError("managed source artifact identity is invalid")
         if not isinstance(self.frozen_transaction_id, str) or not _UUID.fullmatch(self.frozen_transaction_id):
             raise ValueError("managed source transaction identity is invalid")
         if not isinstance(self.manifest_fingerprint, str) or not _FINGERPRINT.fullmatch(self.manifest_fingerprint):
             raise ValueError("managed source manifest identity is invalid")
 
+    @classmethod
+    def from_resolution(cls, record, transaction):
+        from resources.lib.frozen_resolution import InstallResolution
+
+        if (record.resolution not in (InstallResolution.EXACT, InstallResolution.RETAINED)
+                or (record.resolution is InstallResolution.RETAINED and record.installed_origin != "home")):
+            raise ValueError("managed source resolution does not identify a home add-on")
+        return cls(record.addon_id, record.resolved_version, record.artifact_sha256, record.artifact_size,
+                   transaction.transaction_id, transaction.manifest_fingerprint,
+                   record.installed_metadata_sha256)
+
 
 @dataclass(frozen=True, repr=False)
 class VerifiedInstalledAddonSource:
-    """Canonical Kodi add-on source tied to a frozen artifact record.
+    """Canonical Kodi add-on source tied to the transaction's resolution.
 
-    ``artifact_sha256`` identifies the exact archive recorded by BM-022. It is
-    deliberately not described as a hash of the installed directory.
+    An exact source carries the archive identity recorded by BM-022. A
+    retained source carries the verified installed descriptor identity.
     """
 
     addon_id: str
@@ -70,17 +90,19 @@ class VerifiedInstalledAddonSource:
     installed_root: Path
     addons_root: Path
     artifact_sha256: str
-    artifact_size: int
+    artifact_size: Optional[int]
     frozen_transaction_id: str
     manifest_fingerprint: str
     _verification_token: object = field(default=None, repr=False, compare=False)
+    installed_metadata_sha256: str = ""
+    _descriptor_xml: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def verified(self) -> bool:
         return self._verification_token is _SOURCE_VERIFICATION_TOKEN
 
     def safe_dict(self) -> dict:
-        return {
+        result = {
             "addon_id": self.addon_id,
             "version": self.version,
             "artifact_sha256": self.artifact_sha256,
@@ -89,6 +111,9 @@ class VerifiedInstalledAddonSource:
             "manifest_fingerprint": self.manifest_fingerprint,
             "verified": self.verified,
         }
+        if self.installed_metadata_sha256:
+            result["installed_metadata_sha256"] = self.installed_metadata_sha256
+        return result
 
     def revalidate(self) -> "VerifiedInstalledAddonSource":
         """Repeat path and add-on metadata checks immediately before import."""
@@ -103,8 +128,15 @@ class VerifiedInstalledAddonSource:
             self.artifact_size,
             self.frozen_transaction_id,
             self.manifest_fingerprint,
+            self.installed_metadata_sha256,
         )
-        return _resolve_under_root(identity, self.addons_root)
+        return _resolve_under_root(identity, self.addons_root, canonical_root=self.addons_root)
+
+    def dependency_edges(self):
+        """Use the same verified descriptor bytes that established source identity."""
+        from resources.lib.frozen import _parse_dependency_edges
+
+        return _parse_dependency_edges(self.revalidate()._descriptor_xml, self.addon_id)
 
     def python_module_roots(self) -> tuple[Path, ...]:
         """Return Python module roots declared by this verified package.
@@ -114,22 +146,7 @@ class VerifiedInstalledAddonSource:
         root. Public manifest paths are never involved.
         """
         verified = self.revalidate()
-        addon_xml = verified.installed_root / "addon.xml"
-        try:
-            metadata = ET.fromstring(addon_xml.read_bytes())
-        except (OSError, ET.ParseError, ValueError) as exc:
-            raise InstalledAddonSourceError(
-                "INSTALLED_ADDON_XML_INVALID", "managed add-on metadata is invalid"
-            ) from exc
-        if (
-            metadata.tag != "addon"
-            or metadata.get("id") != verified.addon_id
-            or metadata.get("version") != verified.version
-        ):
-            raise InstalledAddonSourceError(
-                "INSTALLED_ADDON_METADATA_CHANGED",
-                "managed add-on metadata changed before import-root resolution",
-            )
+        metadata = ET.fromstring(verified._descriptor_xml)
         roots = []
         for extension in metadata.findall("extension"):
             if extension.get("point") != "xbmc.python.module":
@@ -170,6 +187,8 @@ class VerifiedInstalledAddonSource:
 def _resolve_under_root(
     identity: ManagedAddonSourceIdentity,
     addons_root: Path,
+    *,
+    canonical_root: Optional[Path] = None,
 ) -> VerifiedInstalledAddonSource:
     try:
         root_text = str(addons_root)
@@ -180,7 +199,7 @@ def _resolve_under_root(
         raise InstalledAddonSourceError(
             "KODI_ADDONS_ROOT_UNAVAILABLE", "Kodi add-ons root is unavailable"
         ) from exc
-    if not root.is_dir():
+    if not root.is_dir() or (canonical_root is not None and root != canonical_root):
         raise InstalledAddonSourceError(
             "KODI_ADDONS_ROOT_UNAVAILABLE", "Kodi add-ons root is unavailable"
         )
@@ -210,16 +229,24 @@ def _resolve_under_root(
                 "INSTALLED_ADDON_XML_OUTSIDE_ROOT",
                 "managed add-on metadata is outside its installed root",
             )
-        if not addon_xml.is_file():
+        from resources.lib.frozen import _open_canonical_directory
+
+        fd = _open_canonical_directory(installed_root)
+        try:
+            raw_xml = read_regular_file("addon.xml", limit=_MAX_ADDON_XML_BYTES, dir_fd=fd)
+        finally:
+            os.close(fd)
+        if raw_xml is None:
             raise InstalledAddonSourceError(
                 "INSTALLED_ADDON_XML_INVALID", "managed add-on metadata is unavailable"
             )
-        raw_xml = addon_xml.read_bytes()
-        if len(raw_xml) > _MAX_ADDON_XML_BYTES:
+        if (identity.installed_metadata_sha256
+                and hashlib.sha256(raw_xml).hexdigest() != identity.installed_metadata_sha256):
             raise InstalledAddonSourceError(
-                "INSTALLED_ADDON_XML_INVALID", "managed add-on metadata is too large"
+                "INSTALLED_ADDON_METADATA_CHANGED", "retained add-on descriptor differs from the frozen record"
             )
-        metadata = ET.fromstring(raw_xml)
+        from resources.lib.addon_zip import _NoDTD
+        metadata = ET.fromstring(raw_xml, parser=ET.XMLParser(target=_NoDTD()))
     except InstalledAddonSourceError:
         raise
     except (OSError, RuntimeError, ET.ParseError, ValueError) as exc:
@@ -230,7 +257,12 @@ def _resolve_under_root(
         raise InstalledAddonSourceError(
             "INSTALLED_ADDON_ID_MISMATCH", "installed add-on ID does not match the frozen record"
         )
-    if metadata.get("version") != identity.version:
+    from resources.lib.kodi_version import versions_equal
+    declared_version = metadata.get("version")
+    version_matches = (versions_equal(declared_version, identity.version)
+                       if identity.installed_metadata_sha256
+                       else declared_version == identity.version)
+    if not version_matches:
         raise InstalledAddonSourceError(
             "INSTALLED_ADDON_VERSION_MISMATCH",
             "installed add-on version does not match the frozen record",
@@ -245,6 +277,8 @@ def _resolve_under_root(
         identity.frozen_transaction_id,
         identity.manifest_fingerprint,
         _SOURCE_VERIFICATION_TOKEN,
+        identity.installed_metadata_sha256,
+        raw_xml,
     )
 
 

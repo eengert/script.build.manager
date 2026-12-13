@@ -1,3 +1,7 @@
+# D-055 retained private-resource source correction — 2026-12-13
+
+- Corrected the held-resource blocker from independent review of `c1308cd5c4fe6e38b994f34acff17973b8cf50a6`. Offline evidence only. The next gate is independent re-review of the correction.
+
 # D-055 compatibility-first installation — 2026-12-12
 
 - Implemented against `7294da854b6b7e7b39976fac7240c6bd87465162`. Offline only. The next gate is independent review, followed by separate native authorization if accepted.

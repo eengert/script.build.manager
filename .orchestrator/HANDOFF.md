@@ -1,4 +1,11 @@
-# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-12)
+# Current Handoff — Build Manager Manual Mode (refreshed 2026-12-13)
+
+## December 13 checkpoint — D-055 retained private-resource source correction
+
+- The independent review of `c1308cd5c4fe6e38b994f34acff17973b8cf50a6` found one material blocker after 535 targeted tests passed. Held-resource configuration still required exact ZIP identities for retained owners and Python providers.
+- The correction binds retained home sources to the recorded descriptor identity and the active frozen transaction. Configuration follows installed dependency declarations for retained sources and revalidates their paths and descriptors before import. Unsupported versions and unavailable retained module sources are refused before a hold starts.
+- A disposable test runs real Build Manager reconciliation and the Red Light adapter after a simulated Kodi restart, with retained Red Light and Requests and exact providers. It verifies the private resource, releases the hold, restores the updater setting, and clears the transaction. Independent re-review and native qualification remain open. Validation is under `.qualification-evidence/d055-retained-owner-20261213/`.
+- The focused run passed 116 tests and the affected-subsystem run passed 653. Five in-memory fault probes checked the exact-only owner and provider guards, use of installed dependency declarations, pre-hold validation, and descriptor revalidation before import.
 
 ## December 12 checkpoint — D-055 compatibility-first Install and Update / Repair
 

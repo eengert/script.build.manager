@@ -76,7 +76,7 @@ _REQUESTS_COMPATIBILITY_PROVIDERS = {
     "idna": "script.module.idna",
     "chardet": "script.module.chardet",
 }
-_REQUESTS_COMPATIBILITY_VERSION = "2.31.0"
+AUDITED_REQUESTS_VERSION = "2.31.0"
 
 
 def _root_modules(root: Path) -> dict[str, Path]:
@@ -225,7 +225,7 @@ def _assert_module_owned(
         if (
             requests_provider != "script.module.requests"
             or versions_by_provider.get(requests_provider)
-            != _REQUESTS_COMPATIBILITY_VERSION
+            != AUDITED_REQUESTS_VERSION
         ):
             raise VerifiedAddonImportError(
                 "Requests compatibility alias has no audited Requests provider",

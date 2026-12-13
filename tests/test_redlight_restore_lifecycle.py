@@ -6,23 +6,28 @@ configuration runner uses the production Red Light adapter, structured-resource
 manager and protected overlay store against disposable profiles with fake values.
 """
 import json
+import io
 import sqlite3
 import tempfile
 import unittest
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
 from resources.lib.artifacts import ArtifactStore
 from resources.lib.config import ConfigurationManager
 from resources.lib.frozen import (
-    AddonCaptureNode, CaptureStatus, FrozenBuildManifest, ProvenanceStatus,
+    AddonCaptureNode, CaptureStatus, FrozenBuildManifest, InstalledMetadata, InstalledOrigin, ProvenanceStatus,
+    _parse_dependency_edges,
 )
 from resources.lib.frozen_install import (
-    FrozenInstallCoordinator, FrozenInstallPhase, FrozenInstallStore, FrozenLifecycleStage,
+    FrozenInstallCoordinator, FrozenInstallPhase, FrozenInstallStore, FrozenInstalledAddon, FrozenLifecycleStage,
     active_activation_hold_ids,
 )
+from resources.lib.frozen_resolution import InstallResolution
 from resources.lib.private_overlay import (
     PrivateOverlay, PrivateOverlayManager, PrivateOverlayMetadata, PrivateOverlayStore,
 )
@@ -35,6 +40,7 @@ from resources.lib.redlight_resource import (
     redlight_declaration,
 )
 from resources.lib.update_guard import AddonUpdatePolicy
+from resources.lib.transaction import TransactionStore
 from tests.builtin_evidence import SyntheticBuiltinBackend
 from tests.test_frozen_install import (
     FakePolicy, InMemoryRegistryBackend, SESSION_A, SESSION_B, _zip,
@@ -148,6 +154,207 @@ class RedLightRestoreLifecycleTests(unittest.TestCase):
     def resume(self, session=SESSION_B):
         with patch.object(FrozenInstallCoordinator, "_configuration_profile", return_value=self.profile):
             return self.coordinator(session).resume_after_restart(current_session_id=session)
+
+    def real_reconcile_lifecycle(self, *, requests_version="2.31.0", owner_version="2.6.8"):
+        """Run BM-022 with production BuildManager, resource adapter, and real source files."""
+        from resources.lib.addon_zip import publish_package
+        from resources.lib.build_manager import BuildManager
+        from resources.lib.dependencies import DependencyResolver
+        from resources.lib.inspector import InstalledAddon, KodiState
+        from resources.lib.installed_addon_source import InstalledAddonSourceResolver
+        from resources.lib.manifest import AddonEntry, BuildInfo, ConfigDeclarations, PrivateOverlayRef
+        from resources.lib.restart_coordinator import RestartCapability, RestartCoordinator
+        from tests.test_build_manager import _Owners, _desired
+
+        sources = _fake_redlight_package(self.root)
+        restart_store = TransactionStore(str(self.profile_root))
+        self.store = FrozenInstallStore(restart_store.directory)
+        addons_root = sources.installed_source.addons_root
+        requests = "script.module.requests"
+        changed = {REDLIGHT_ADDON_ID: (owner_version, "2.6.7"), requests: (requests_version, "2.30.0")}
+        imports = {
+            REDLIGHT_ADDON_ID: ((requests, "2.19.1"),),
+            requests: (("script.module.urllib3", "1.26.16"), ("script.module.idna", "3.4.0"),
+                       ("script.module.chardet", "5.1.0")),
+        }
+        packed = self.root / "packed-fixtures"
+        packed.mkdir()
+        nodes = []
+        for source in (sources.installed_source, *sources.python_dependency_sources):
+            aid = source.addon_id
+            descriptor = source.installed_root / "addon.xml"
+            xml = ET.fromstring(descriptor.read_bytes())
+            if aid in imports:
+                requires = ET.SubElement(xml, "requires")
+                for child, version in imports[aid]:
+                    ET.SubElement(requires, "import", addon=child, version=version)
+            current, saved = changed.get(aid, (source.version, source.version))
+            xml.set("version", current)
+            descriptor.write_bytes(ET.tostring(xml))
+            if aid in changed:
+                self.backend.installed[aid] = FrozenInstalledAddon(aid, current, True)
+            if aid == requests:
+                # The retained provider requires one module its saved version did not.
+                requires = xml.find("requires")
+                requires.remove(next(item for item in requires if item.get("addon") == "script.module.chardet"))
+            xml.set("version", saved)
+            saved_xml = ET.tostring(xml)
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                for path in sorted(source.installed_root.rglob("*")):
+                    if path.is_file():
+                        archive.writestr(path.relative_to(addons_root).as_posix(),
+                                         saved_xml if path == descriptor else path.read_bytes())
+            artifact = self.artifacts.import_zip(data.getvalue(), expected_addon_id=aid, expected_version=saved)
+            nodes.append(AddonCaptureNode(
+                aid, saved, "xbmc.python.module", True, ProvenanceStatus.VERIFIED_REPOSITORY,
+                artifact=artifact, dependency_edges=_parse_dependency_edges(saved_xml, aid)))
+            if aid not in changed:
+                source.installed_root.rename(packed / aid)
+
+        def read_metadata(aid):
+            if aid not in self.backend.installed:
+                return None
+            return InstalledMetadata((addons_root / aid / "addon.xml").read_bytes(), InstalledOrigin.HOME)
+
+        self.backend.read_installed_metadata = read_metadata
+        register = self.backend.install_exact
+
+        def install_package(aid, version, archive):
+            if aid not in self.backend.installed:
+                publish_package(archive, aid, addons_root / aid, version)
+            return register(aid, version, archive)
+
+        self.backend.install_exact = install_package
+        self.manifest = replace(self.manifest, addons=tuple(nodes))
+        self.overlay = replace(self.overlay, target_build_id=f"sha256:{self.manifest.fingerprint()}")
+        self.overlay_store.save(self.overlay)
+        self.meta = replace(self.meta, fingerprint=self.overlay.fingerprint)
+        self.profile = replace(
+            _desired(addons=tuple(AddonEntry(n.addon_id, "enabled") for n in nodes),
+                     private=PrivateOverlayRef("local_file", overlay_id="restore-overlay", required=True)),
+            build=BuildInfo(self.manifest.build_id, "1.0.0"),
+            config=ConfigDeclarations(structured_private_resources=(self.declaration,)),
+        )
+        owners = _Owners(self.profile, (), (), {}).owners
+
+        def inspect():
+            return KodiState("macos", "21.3", "", tuple(
+                InstalledAddon(a.addon_id, a.enabled, a.version)
+                for a in self.backend.installed.values()))
+
+        resolver = InstalledAddonSourceResolver(lambda: addons_root)
+        manager = ConfigurationManager(NullBackend())
+        adapter = self._adapter()
+        overlay_manager = PrivateOverlayManager(
+            manager, store=self.overlay_store,
+            structured_resource_manager=StructuredPrivateResourceManager({adapter.adapter_id: adapter}))
+        build_manager = BuildManager(replace(
+            owners, inspector=SimpleNamespace(inspect=inspect), config_manager=manager,
+            dependency_resolver=DependencyResolver(SimpleNamespace(
+                get_addon_details=self.backend.get_addon_details,
+                read_addon_xml=lambda aid: read_metadata(aid).xml_bytes if aid in self.backend.installed else None)),
+            private_overlay_manager=overlay_manager, installed_addon_source_resolver=resolver,
+            frozen_manifest_loader=lambda _path: self.manifest))
+        root_patch = patch("resources.lib.frozen_install.default_frozen_install_root", return_value=self.store.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        self.coordinator = lambda session: FrozenInstallCoordinator(
+            store=self.store, artifact_store=self.artifacts, policy_backend=self.policy, installer=self.backend,
+            manifest_loader=lambda _path: self.manifest, session_id_provider=lambda: session,
+            configuration_runner=RestartCoordinator(
+                build_manager, store=restart_store,
+                capability_resolver=lambda: RestartCapability.MANUAL_APP_RESTART_REQUIRED,
+                session_id_provider=lambda: session).reconcile,
+            registry_backend=InMemoryRegistryBackend(self.backend),
+            installed_addon_source_resolver=resolver,
+            private_overlay_metadata_provider=lambda _p, _f: (
+                self.meta.overlay_id, self.meta.fingerprint, self.meta.required))
+        return addons_root, overlay_manager
+
+    def test_retained_owner_and_requests_with_exact_provider_reconcile_through_restart(self):
+        _, manager = self.real_reconcile_lifecycle()
+        for node in self.manifest.addons:
+            if node.addon_id in (REDLIGHT_ADDON_ID, "script.module.requests"):
+                self.artifacts.artifact_path(node.artifact.sha256).unlink()
+        first = self.install()
+        self.assertEqual(first.outcome, "awaiting_restart", first)
+        self.assertFalse(self.db.exists())
+        self.assertFalse(self.backend.installed[REDLIGHT_ADDON_ID].enabled)
+        records = {r.addon_id: r for r in first.transaction.resolution_records}
+        for aid in (REDLIGHT_ADDON_ID, "script.module.requests"):
+            self.assertIs(records[aid].resolution, InstallResolution.RETAINED)
+            self.assertEqual(records[aid].artifact_sha256, "")
+        self.assertIs(records["script.module.urllib3"].resolution, InstallResolution.EXACT)
+        with patch.object(manager, "apply", wraps=manager.apply) as apply:
+            result = self.resume()
+        self.assertEqual(result.outcome, "complete", (result.code, result.message))
+        context = apply.call_args.kwargs["owner_contexts"][REDLIGHT_ADDON_ID]
+        self.assertEqual(context.installed_source.frozen_transaction_id, first.transaction.transaction_id)
+        self.assertEqual(context.installed_source.artifact_sha256, "")
+        self.assertIn("script.module.urllib3", self.backend.install_calls)
+        self.assertEqual(
+            {item.addon_id: bool(item.installed_metadata_sha256) for item in context.python_dependency_sources},
+            {"script.module.requests": True, "script.module.urllib3": False,
+             "script.module.idna": False, "script.module.chardet": False})
+        self.assertEqual(_rows(self.db)["trakt.token"], FAKE)
+        prepared = manager.prepare(
+            self.profile.private_overlay, (), resource_declarations=(self.declaration,),
+            source_software_fingerprint=self.manifest.fingerprint())
+        self.assertTrue(manager.verify_configured_resources(prepared))
+        self.assertTrue(self.backend.installed[REDLIGHT_ADDON_ID].enabled)
+        self.assertEqual(active_activation_hold_ids(self.store), frozenset())
+        self.assertEqual(self.policy.calls, [AddonUpdatePolicy.NEVER_CHECK, AddonUpdatePolicy.NOTIFY_ONLY])
+        self.assertIsNone(self.store.inspect())
+        self.assertIsNone(TransactionStore(str(self.profile_root)).inspect())
+        self.assertIsNone(self.coordinator(SESSION_B).replacement_journal.load())
+
+    def test_unsupported_retained_requests_refuses_before_creating_hold(self):
+        self.real_reconcile_lifecycle(requests_version="2.32.0")
+        result = self.install()
+        self.assertEqual(result.outcome, "failed", result)
+        self.assertIsNone(self.store.inspect())
+        self.assertEqual(self.policy.calls, [])
+        self.assertEqual(self.backend.enable_calls, [])
+        self.assertEqual(self.backend.install_calls, [])
+        self.assertFalse(self.db.exists())
+
+    def test_unsupported_resource_owner_refuses_before_creating_hold(self):
+        self.real_reconcile_lifecycle(owner_version="2.7.0")
+        result = self.install()
+        self.assertEqual(result.outcome, "failed", result)
+        self.assertIsNone(self.store.inspect())
+        self.assertEqual(self.policy.calls, [])
+        self.assertEqual(self.backend.enable_calls, [])
+        self.assertFalse(self.db.exists())
+
+    def test_unavailable_retained_module_root_refuses_before_creating_hold(self):
+        addons_root, _ = self.real_reconcile_lifecycle()
+        (addons_root / "script.module.requests" / "lib" / "requests").rename(self.root / "displaced")
+        result = self.install()
+        self.assertEqual(result.outcome, "failed", result)
+        self.assertIsNone(self.store.inspect())
+        self.assertEqual(self.policy.calls, [])
+        self.assertEqual(self.backend.enable_calls, [])
+
+    def test_changed_retained_descriptor_after_reconcile_preflight_cannot_be_imported(self):
+        addons_root, manager = self.real_reconcile_lifecycle()
+        first = self.install()
+        self.assertEqual(first.outcome, "awaiting_restart", first)
+        real_apply = manager.apply
+
+        def change_descriptor(*args, **kwargs):
+            path = addons_root / "script.module.requests" / "addon.xml"
+            path.write_bytes(path.read_bytes() + b"\n")
+            return real_apply(*args, **kwargs)
+
+        with patch.object(manager, "apply", side_effect=change_descriptor) as apply:
+            result = self.resume()
+        apply.assert_called_once()
+        self.assertEqual(result.outcome, "needs_attention", result)
+        self.assertFalse(self.db.exists())
+        self.assertEqual(active_activation_hold_ids(self.store), frozenset({REDLIGHT_ADDON_ID}))
+        self.assertEqual(self.policy.policy, AddonUpdatePolicy.NEVER_CHECK)
 
     # -- scenarios ------------------------------------------------------------------
     def test_fresh_install_holds_owner_disabled_and_checkpoints_before_any_configuration(self):
