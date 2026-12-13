@@ -1,7 +1,7 @@
 {
   "agent": "codex",
-  "active_agent": "codex",
-  "status": "ready_for_independent_review",
+  "active_agent": "claude",
+  "status": "idle",
   "task": "BM-D055-NATIVE-PREVIEW",
   "baseline": "f12eb824267ca9218d9a04aa2b0492641746c49d",
   "report": ".qualification-evidence/d055-preview-correction-20261213/VALIDATION.md",
@@ -1580,8 +1580,8 @@
     }
   },
   "reason": null,
-  "last_commit": "e1ea4e7",
+  "last_commit": "28d9ec6",
   "matrix_sha": "66b0fd8a123ef778b23ba42703937b07eefc4e6f",
   "next_agent": null,
-  "updated_at": "2026-12-11T21:52:31Z"
+  "updated_at": "2026-12-13T14:48:03Z"
 }
